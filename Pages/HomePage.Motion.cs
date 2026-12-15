@@ -74,6 +74,70 @@ public sealed partial class HomePage
         storyboard.Begin();
     }
 
+    private void UpdateSideNavigation(bool canGoPrevious, bool canGoNext)
+    {
+        // Reveal a newly available set of arrows, but keep them hidden on
+        // keyboard navigation and background folder refreshes after idle.
+        var wasAvailable = _canShowSideNavigation;
+        _canShowSideNavigation = canGoPrevious || canGoNext;
+        SidePreviousImageButton.Visibility = BoolToVisibility(canGoPrevious);
+        SideNextImageButton.Visibility = BoolToVisibility(canGoNext);
+        if (!_canShowSideNavigation)
+        {
+            _sideNavigationHideTimer.Stop();
+            SetSideNavigationVisible(false, animate: false);
+        }
+        else if (!wasAvailable || SideNavigationOverlay.IsHitTestVisible)
+        {
+            ShowSideNavigationTemporarily();
+        }
+    }
+
+    private void ShowSideNavigationTemporarily()
+    {
+        if (!_canShowSideNavigation) return;
+        if (!SideNavigationOverlay.IsHitTestVisible) SetSideNavigationVisible(true);
+        _sideNavigationHideTimer.Stop();
+        _sideNavigationHideTimer.Start();
+    }
+
+    private void SideNavigationHideTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (SidePreviousImageButton.IsPressed || SideNextImageButton.IsPressed
+            || SidePreviousImageButton.FocusState == FocusState.Keyboard || SideNextImageButton.FocusState == FocusState.Keyboard)
+        {
+            sender.Start();
+            return;
+        }
+
+        SetSideNavigationVisible(false);
+    }
+
+    private void SetSideNavigationVisible(bool visible, bool animate = true)
+    {
+        // Stop restores the base value. Preserve the in-flight opacity when
+        // pointer input reverses a fade and stop intercepting clicks on exit.
+        var opacity = SideNavigationOverlay.Opacity;
+        SideNavigationFadeIn.Stop();
+        SideNavigationFadeOut.Stop();
+        SideNavigationOverlay.IsHitTestVisible = visible;
+        if (!animate || !_motionSettings.AnimationsEnabled)
+        {
+            SideNavigationOverlay.Opacity = visible ? 1 : 0;
+            SideNavigationOverlay.Visibility = BoolToVisibility(visible);
+            return;
+        }
+
+        SideNavigationOverlay.Opacity = opacity;
+        SideNavigationOverlay.Visibility = Visibility.Visible;
+        (visible ? SideNavigationFadeIn : SideNavigationFadeOut).Begin();
+    }
+
+    private void SideNavigationFadeOut_Completed(object sender, object e)
+    {
+        if (!SideNavigationOverlay.IsHitTestVisible) SideNavigationOverlay.Visibility = Visibility.Collapsed;
+    }
+
     private bool ViewerChromeHasKeyboardFocus()
     {
         if (FocusManager.GetFocusedElement(XamlRoot) is not Control { FocusState: FocusState.Keyboard or FocusState.Programmatic } focused)

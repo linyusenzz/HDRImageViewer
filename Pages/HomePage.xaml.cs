@@ -106,6 +106,9 @@ public sealed partial class HomePage : Page
     private Storyboard? _viewerChromeStoryboard;
     private bool _isPointerOverViewerChrome;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _viewerChromeHideTimer;
+    private bool _canShowSideNavigation;
+    private Windows.Foundation.Point? _lastSideNavigationPointerPosition;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _sideNavigationHideTimer;
     private Storyboard? _inspectorStoryboard;
     private bool _isViewerChromeVisible = true;
     private bool _hasAppliedInspectorLayout;
@@ -195,6 +198,10 @@ public sealed partial class HomePage : Page
         _viewerChromeHideTimer = DispatcherQueue.CreateTimer();
         _viewerChromeHideTimer.Interval = TimeSpan.FromMilliseconds(ViewerChromeAutoHideMilliseconds);
         _viewerChromeHideTimer.Tick += ViewerChromeHideTimer_Tick;
+        _sideNavigationHideTimer = DispatcherQueue.CreateTimer();
+        _sideNavigationHideTimer.Interval = _viewerChromeHideTimer.Interval;
+        _sideNavigationHideTimer.IsRepeating = false;
+        _sideNavigationHideTimer.Tick += SideNavigationHideTimer_Tick;
         UpdateFolderNavigationOverlay();
         UpdateZoomControls();
         Loaded += HomePage_Loaded;
@@ -570,6 +577,9 @@ public sealed partial class HomePage : Page
         CancelAndDispose(ref _fullResolutionUpgradeCts);
         _actualSizeCts?.Cancel();
         _viewerChromeHideTimer?.Stop();
+        _sideNavigationHideTimer.Stop();
+        SideNavigationFadeIn.Stop();
+        SideNavigationFadeOut.Stop();
         if (App.MainWindow is MainWindow mainWindow && _isImmersiveEventAttached)
         {
             mainWindow.ImmersiveViewingChanged -= MainWindow_ImmersiveViewingChanged;
@@ -1137,16 +1147,15 @@ public sealed partial class HomePage : Page
         FilmstripToggleButton.IsChecked = _settings.ShowFilmstrip;
         FilmstripToggleButton.IsEnabled = _folderImagePaths.Count > 1 && !_isCropModeEnabled;
         var hasImage = _folderImagePaths.Count > 0 && _currentFolderIndex >= 0;
+        var canGoPrevious = hasImage && _currentFolderIndex > 0;
+        var canGoNext = hasImage && _currentFolderIndex < _folderImagePaths.Count - 1;
+        PreviousImageButton.IsEnabled = canGoPrevious;
+        NextImageButton.IsEnabled = canGoNext;
+        UpdateSideNavigation(canGoPrevious && !_isCropModeEnabled, canGoNext && !_isCropModeEnabled);
         if (!hasImage)
         {
             _viewerChromeHideTimer?.Stop();
             SetViewerChromeVisible(true, animate: false);
-            PreviousImageButton.IsEnabled = false;
-            NextImageButton.IsEnabled = false;
-            SidePreviousImageButton.IsEnabled = false;
-            SideNextImageButton.IsEnabled = false;
-            SidePreviousImageButton.Visibility = Visibility.Collapsed;
-            SideNextImageButton.Visibility = Visibility.Collapsed;
             FilmstripRow.Visibility = Visibility.Collapsed;
             StopFilmstripThumbnailLoads();
             ImageFilmstrip.SelectedIndex = -1;
@@ -1158,14 +1167,6 @@ public sealed partial class HomePage : Page
             return;
         }
 
-        var canGoPrevious = _currentFolderIndex > 0;
-        var canGoNext = _currentFolderIndex < _folderImagePaths.Count - 1;
-        PreviousImageButton.IsEnabled = canGoPrevious;
-        NextImageButton.IsEnabled = canGoNext;
-        SidePreviousImageButton.IsEnabled = canGoPrevious;
-        SideNextImageButton.IsEnabled = canGoNext;
-        SidePreviousImageButton.Visibility = canGoPrevious ? Visibility.Visible : Visibility.Collapsed;
-        SideNextImageButton.Visibility = canGoNext ? Visibility.Visible : Visibility.Collapsed;
         var showFilmstrip = _settings.ShowFilmstrip && _folderImagePaths.Count > 1 && !_isCropModeEnabled && !IsImmersiveViewer;
         FilmstripRow.Visibility = showFilmstrip ? Visibility.Visible : Visibility.Collapsed;
         if (!showFilmstrip) StopFilmstripThumbnailLoads();
@@ -1909,6 +1910,7 @@ public sealed partial class HomePage : Page
             return;
         }
 
+        ShowSideNavigationTemporarily();
         var point = e.GetCurrentPoint(PreviewSurface);
         // Touch/pen belong to ScrollViewer's native pan/pinch recognizer.
         if (point.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse
@@ -1945,12 +1947,19 @@ public sealed partial class HomePage : Page
         UpdatePixelSample(e);
         ShowViewerChromeTemporarily();
 
+        // WinUI can report pointer movement while the cursor is stationary.
+        var point = e.GetCurrentPoint(PreviewSurface);
+        if (!e.IsGenerated && _lastSideNavigationPointerPosition != point.Position)
+        {
+            _lastSideNavigationPointerPosition = point.Position;
+            ShowSideNavigationTemporarily();
+        }
+
         if (!_isPanning || e.Pointer.PointerId != _panPointerId || ImageScroller is null)
         {
             return;
         }
 
-        var point = e.GetCurrentPoint(PreviewSurface);
         var deltaX = _panStartPointerPosition.X - point.Position.X;
         var deltaY = _panStartPointerPosition.Y - point.Position.Y;
         if (!_panHasMoved

@@ -348,30 +348,42 @@
                         </Border>
                     </Grid>
                 </Border>
-                <Button
-                    x:Name="SidePreviousImageButton"
-                    Margin="20,0,0,0"
-                    HorizontalAlignment="Left"
-                    VerticalAlignment="Center"
-                    AutomationProperties.AutomationId="SidePreviousImageButton"
-                    Click="PreviousImage_Click"
-                    Style="{StaticResource SideNavigationButtonStyle}">
-                    <FontIcon
-                        FontSize="16"
-                        Glyph="&#xE76B;" />
-                </Button>
-                <Button
-                    x:Name="SideNextImageButton"
-                    Margin="0,0,20,0"
-                    HorizontalAlignment="Right"
-                    VerticalAlignment="Center"
-                    AutomationProperties.AutomationId="SideNextImageButton"
-                    Click="NextImage_Click"
-                    Style="{StaticResource SideNavigationButtonStyle}">
-                    <FontIcon
-                        FontSize="16"
-                        Glyph="&#xE76C;" />
-                </Button>
+                <Grid x:Name="SideNavigationOverlay" IsHitTestVisible="False" Opacity="0" Visibility="Collapsed">
+                    <Grid.Resources>
+                        <Storyboard x:Name="SideNavigationFadeIn">
+                            <DoubleAnimationUsingKeyFrames Storyboard.TargetName="SideNavigationOverlay" Storyboard.TargetProperty="Opacity">
+                                <SplineDoubleKeyFrame KeyTime="{StaticResource ControlNormalAnimationDuration}"
+                                                      KeySpline="{StaticResource ControlFastOutSlowInKeySpline}" Value="1" />
+                            </DoubleAnimationUsingKeyFrames>
+                        </Storyboard>
+                        <Storyboard x:Name="SideNavigationFadeOut" Completed="SideNavigationFadeOut_Completed">
+                            <DoubleAnimationUsingKeyFrames Storyboard.TargetName="SideNavigationOverlay" Storyboard.TargetProperty="Opacity">
+                                <SplineDoubleKeyFrame KeyTime="{StaticResource ControlFastAnimationDuration}"
+                                                      KeySpline="1,0,1,1" Value="0" />
+                            </DoubleAnimationUsingKeyFrames>
+                        </Storyboard>
+                    </Grid.Resources>
+                    <Button
+                        x:Name="SidePreviousImageButton"
+                        Margin="20,0,0,0"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Center"
+                        AutomationProperties.AutomationId="SidePreviousImageButton"
+                        Click="PreviousImage_Click"
+                        Style="{StaticResource SideNavigationButtonStyle}">
+                        <FontIcon FontSize="16" Glyph="&#xE76B;" />
+                    </Button>
+                    <Button
+                        x:Name="SideNextImageButton"
+                        Margin="0,0,20,0"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Center"
+                        AutomationProperties.AutomationId="SideNextImageButton"
+                        Click="NextImage_Click"
+                        Style="{StaticResource SideNavigationButtonStyle}">
+                        <FontIcon FontSize="16" Glyph="&#xE76C;" />
+                    </Button>
+                </Grid>
                 <Border
                     x:Name="LivePhotoOverlay"
                     Margin="16"

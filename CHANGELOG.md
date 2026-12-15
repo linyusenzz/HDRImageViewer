@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.50.0 - 2026-12-15
+
+- Side navigation arrows now fade out when idle and return on pointer movement or a press in the image area. They stay visible while pressed or keyboard-focused, and the transition respects the Windows animation setting.
+- Hide the side arrows while cropping and stop invisible arrows from intercepting clicks on the image.
+
 ## 1.0.49.0 - 2026-11-24
 
 - Added a luminance heatmap with a localized, eight-band nit legend. The overlay uses the same displayed luminance as the pixel probe, including for HDR, SDR and gain-map images.
