@@ -44,7 +44,13 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml
 cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Cargo.toml -- -D warnings
 ```
 
-默认测试包括 D3D11 纹理回读、增益图三种模式、PQ 和 HLG 亮度、线性光缩小、文件导航、缓存预算和解码边界。下列可选测试需要本地样图。缓存测试用两张按文件名自然排序时相邻的 BT.2020 10 位不透明测试图。单独运行 `bench::decode_and_upload` 时可以将 `HDR_VIEWER_BENCH_INPUT` 设为分号分隔的其他图片路径。
+默认测试包括 D3D11 纹理回读、四种显示模式、PQ 和 HLG 亮度、线性光缩小、缩放、滚轮、文件导航、缓存预算和解码边界。桌面交互回归另需 Windows App Development CLI、PowerShell 7 和正式版集成测试样片。运行时脚本会启动两个先后打开的测试窗口并发送鼠标和键盘输入。测试样片与偏好使用独立临时目录。
+
+```powershell
+.\rust\test-ui.ps1 -Integration .\artifacts\integration-1.0.50
+```
+
+下列可选测试需要本地样图。缓存测试用两张按文件名自然排序时相邻的 BT.2020 10 位不透明测试图。单独运行 `bench::decode_and_upload` 时可以将 `HDR_VIEWER_BENCH_INPUT` 设为分号分隔的其他图片路径。
 
 ```powershell
 $env:HDR_VIEWER_HEIF_SAMPLES = (Resolve-Path '.\test\heif').Path
