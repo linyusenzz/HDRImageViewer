@@ -13,6 +13,7 @@ pub enum Page {
 #[derive(Clone, Copy)]
 pub enum Change {
     Theme(Option<usize>),
+    Language(Option<usize>),
     Wheel(Option<usize>),
     Pinch(bool),
     Inspector(bool),
@@ -72,6 +73,11 @@ impl Viewer {
         let mut p = self.controls.prefs;
         match change {
             Change::Theme(Some(i)) if i < THEMES.len() => p.theme = THEMES[i],
+            Change::Language(Some(i)) => {
+                if let Some(lang) = crate::i18n::Language::choice(i) {
+                    p.language = lang;
+                }
+            }
             Change::Wheel(Some(i)) => p.wheel_zoom = i == 1,
             Change::Pinch(v) => p.pinch = v,
             Change::Inspector(v) => p.inspector = v,
@@ -96,8 +102,11 @@ impl Viewer {
         if p.theme != self.controls.prefs.theme {
             self.batch.theme(p.theme);
         }
+        p.save()
+            .map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
         self.controls.prefs = p;
-        p.save().map_err(|e| format!("保存设置失败。{e}"))
+        self.error = None;
+        Ok(())
     }
 
     pub(super) fn page_title(&self, ctx: &ViewContext<Self>) -> TitleBar {
@@ -110,11 +119,11 @@ impl Viewer {
                     .spacing(12.)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
-                        chrome::icon("\u{e72b}", "返回", "SettingsBackButton")
+                        chrome::icon("\u{e72b}", tr!(Back), "SettingsBackButton")
                             .on_click(ctx.callback(|()| Message::Action(Action::Page(Page::Image))))
-                            .tooltip("返回 (Esc)"),
+                            .tooltip(tr!(BackShortcut)),
                         TextBlock::new()
-                            .text("HDR 图片查看器")
+                            .text(tr!(AppTitle))
                             .font_size(12.)
                             .vertical_alignment(VerticalAlignment::Center),
                     )),
@@ -127,22 +136,42 @@ impl Viewer {
         let mut groups = vec![View::from(
             TextBlock::new()
                 .text(if self.page == Page::About {
-                    "关于"
+                    tr!(NavAbout)
                 } else {
-                    "设置"
+                    tr!(NavSettings)
                 })
                 .font_size(28.)
                 .font_weight(FontWeight::SEMI_BOLD),
         )];
         if self.page == Page::About {
-            groups.push(StackPanel::new().spacing(12.).max_width(720.).horizontal_alignment(HorizontalAlignment::Left)
-                .children((
-                    TextBlock::new().text("HDR 图片查看器").font_size(20.).font_weight(FontWeight::SEMI_BOLD),
-                    TextBlock::new().text(concat!("Rust 预览版 ",env!("CARGO_PKG_VERSION")," · Windows x64")).opacity(0.75),
-                    TextBlock::new().text("基于 Windows Reactor、WinUI 3 和 Direct3D 11，支持增益图与单层 HDR 图片的独立解码和显示映射。").text_wrapping(TextWrapping::Wrap),
-                    HyperlinkButton::new().automation_id("WeiboProfileLink").content("微博主页").navigate_uri("https://weibo.com/u/6864619718").expect("valid built-in URI"),
-                    inspector::caption("本产品包含 Adobe 授权的 Gain Map 技术。"),
-                )).into());
+            groups.push(
+                StackPanel::new()
+                    .spacing(12.)
+                    .max_width(720.)
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .children((
+                        TextBlock::new()
+                            .text(tr!(AppTitle))
+                            .font_size(20.)
+                            .font_weight(FontWeight::SEMI_BOLD),
+                        TextBlock::new()
+                            .text(format!(
+                                "Rust Preview {} · Windows x64",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .opacity(0.75),
+                        TextBlock::new()
+                            .text(tr!(AboutDescription_Text))
+                            .text_wrapping(TextWrapping::Wrap),
+                        HyperlinkButton::new()
+                            .automation_id("WeiboProfileLink")
+                            .content(tr!(AboutWeiboLink_Content))
+                            .navigate_uri("https://weibo.com/u/6864619718")
+                            .expect("valid built-in URI"),
+                        inspector::caption(tr!(AboutAdobeNotice_Text)),
+                    ))
+                    .into(),
+            );
         } else {
             let card = |glyph: &'static str,
                         title: &'static str,
@@ -221,7 +250,7 @@ impl Viewer {
                           change: fn(Option<usize>) -> Change| {
                 View::from(
                     ComboBox::new()
-                        .width(180.)
+                        .width(216.)
                         .automation_id(id)
                         .automation_name(label)
                         .items_source(items.iter().copied())
@@ -237,86 +266,128 @@ impl Viewer {
                         .automation_id(id)
                         .automation_name(label)
                         .is_on(on)
-                        .off_content("关闭")
-                        .on_content("开启")
+                        .off_content(tr!(SettingsToggleOff))
+                        .on_content(tr!(SettingsToggleOn))
                         .on_toggled(ctx.callback(move |v| Message::Preference(change(v)))),
                 )
             };
             let p = self.controls.prefs;
             groups.push(section(
-                "个性化",
-                vec![card(
-                    "\u{e790}",
-                    "主题",
-                    "选择应用使用的颜色主题。",
-                    select(
-                        "ThemeSelector",
-                        "主题",
-                        &["跟随系统", "亮色", "暗色"],
-                        THEMES
-                            .iter()
-                            .position(|&t| t == p.theme)
-                            .unwrap_or_default(),
-                        Change::Theme,
+                tr!(SettingsInterfaceExpander_Header),
+                vec![
+                    card(
+                        "\u{e790}",
+                        tr!(SettingsThemeSelector_Header),
+                        tr!(SettingsThemeDescription),
+                        select(
+                            "ThemeSelector",
+                            tr!(SettingsThemeSelector_Header),
+                            &[
+                                tr!(SettingsThemeSystem),
+                                tr!(SettingsThemeLight),
+                                tr!(SettingsThemeDark),
+                            ],
+                            THEMES
+                                .iter()
+                                .position(|&t| t == p.theme)
+                                .unwrap_or_default(),
+                            Change::Theme,
+                        ),
                     ),
-                )],
+                    card(
+                        "\u{e774}",
+                        tr!(SettingsLanguageSelector_Header),
+                        tr!(SettingsLanguageRestartTip_Text),
+                        select(
+                            "LanguageSelector",
+                            tr!(SettingsLanguageSelector_Header),
+                            &crate::i18n::Language::names().collect::<Vec<_>>(),
+                            p.language.index(),
+                            Change::Language,
+                        ),
+                    ),
+                ],
             ));
+            if p.language != crate::i18n::preference() {
+                groups.push(
+                    StackPanel::new()
+                        .spacing(8.)
+                        .automation_id("LanguageRestartInfoBar")
+                        .children((
+                            InfoBar::new()
+                                .is_open(true)
+                                .is_closable(false)
+                                .message(tr!(SettingsLanguageRestartTip_Text)),
+                            Button::new()
+                                .style(ButtonStyle::Accent)
+                                .automation_id("RestartNowButton")
+                                .content(tr!(SettingsRestartNow_Content))
+                                .on_click(ctx.callback(|()| Message::Restart)),
+                        ))
+                        .into(),
+                );
+            }
             groups.push(section(
-                "交互",
+                tr!(SettingsInteractionExpander_Header),
                 vec![
                     card(
                         "\u{e962}",
-                        "鼠标滚轮",
-                        "选择滚轮的看图操作。按住 Ctrl 时始终缩放。",
+                        tr!(SettingsMouseWheelBehaviorSelector_Header),
+                        tr!(SettingsWheelDescription),
                         select(
                             "MouseWheelBehaviorSelector",
-                            "鼠标滚轮",
-                            &["前后切图", "放大缩小"],
+                            tr!(SettingsMouseWheelBehaviorSelector_Header),
+                            &[tr!(SettingsMouseWheelNavigate), tr!(SettingsMouseWheelZoom)],
                             p.wheel_zoom as usize,
                             Change::Wheel,
                         ),
                     ),
                     card(
                         "\u{eda4}",
-                        "触控缩放",
-                        "在图片上用两根手指捏合或张开以缩放。",
-                        toggle("TouchpadGesturesToggle", "触控缩放", p.pinch, Change::Pinch),
+                        tr!(TouchLabel),
+                        tr!(SettingsTouchDescription),
+                        toggle(
+                            "TouchpadGesturesToggle",
+                            tr!(TouchLabel),
+                            p.pinch,
+                            Change::Pinch,
+                        ),
                     ),
                 ],
             ));
             groups.push(section(
-                "查看",
+                tr!(SettingsDisplayExpander_Header),
                 vec![
                     card(
                         "\u{e946}",
-                        "右侧信息栏",
-                        "查看文件信息、HDR 显示控制和分析工具。",
+                        tr!(SettingsShowInspectorPanelToggle_Header),
+                        tr!(SettingsInspectorDescription),
                         toggle(
                             "ShowInspectorPanelToggle",
-                            "右侧信息栏",
+                            tr!(SettingsShowInspectorPanelToggle_Header),
                             p.inspector,
                             Change::Inspector,
                         ),
                     ),
                     card(
                         "\u{e8b9}",
-                        "底部胶片条",
-                        "在图片下方显示同一目录的缩略图。",
+                        tr!(SettingsShowFilmstripToggle_Header),
+                        tr!(SettingsFilmstripDescription),
                         toggle(
                             "ShowFilmstripToggle",
-                            "底部胶片条",
+                            tr!(SettingsShowFilmstripToggle_Header),
                             p.filmstrip,
                             Change::Filmstrip,
                         ),
                     ),
                     card(
                         "\u{e2b1}",
-                        "色彩管理策略",
-                        "选择图片颜色与显示器色域的匹配方式。",
+                        tr!(SettingsColorGamutMappingModeSelector_Header),
+                        tr!(SettingsGamutDescription),
                         select(
                             "ColorGamutMappingModeSelector",
-                            "色彩管理策略",
-                            &["色彩管理映射", "色域硬切"],
+                            tr!(SettingsColorGamutMappingModeSelector_Header),
+                            &[tr!(SettingsGamutManaged), tr!(SettingsGamutClip)],
                             p.clip as usize,
                             Change::Gamut,
                         ),
@@ -324,26 +395,26 @@ impl Viewer {
                 ],
             ));
             groups.push(section(
-                "性能",
+                tr!(SettingsPerformanceExpander_Header),
                 vec![
                     card(
                         "\u{e945}",
-                        "预加载相邻图片",
-                        "提前加载相邻图片，减少切换等待。",
+                        tr!(SettingsPreloadAdjacentImagesToggle_Header),
+                        tr!(SettingsPreloadDescription),
                         toggle(
                             "PreloadAdjacentImagesToggle",
-                            "预加载相邻图片",
+                            tr!(SettingsPreloadAdjacentImagesToggle_Header),
                             p.loading.preload,
                             Change::Preload,
                         ),
                     ),
                     card(
                         "\u{e8f1}",
-                        "预加载范围",
-                        "每个方向最多 1 至 12 张，合计使用不超过 256 MiB 的纹理缓存。",
+                        tr!(SettingsAdjacentPreloadRadiusBox_Header),
+                        tr!(SettingsRadiusDescription),
                         NumberBox::new()
                             .width(160.)
-                            .automation_name("预加载范围")
+                            .automation_name(tr!(SettingsAdjacentPreloadRadiusBox_Header))
                             .automation_id("AdjacentPreloadRadiusBox")
                             .minimum(1.)
                             .maximum(MAX_RADIUS as f64)
@@ -358,11 +429,11 @@ impl Viewer {
                     ),
                     card(
                         "\u{e753}",
-                        "避免下载云端文件",
-                        "开启后，预加载和胶片栏会跳过尚未下载的云端文件。手动打开时仍会按需下载。",
+                        tr!(SettingsSkipCloudPlaceholdersToggle_Header),
+                        tr!(SettingsSkipCloudPlaceholdersDescription),
                         toggle(
                             "SkipCloudPlaceholdersToggle",
-                            "避免下载云端文件",
+                            tr!(SettingsSkipCloudPlaceholdersToggle_Header),
                             p.loading.skip_cloud,
                             Change::SkipCloud,
                         ),
@@ -370,14 +441,14 @@ impl Viewer {
                 ],
             ));
             groups.push(section(
-                "系统",
+                tr!(SettingsSystemExpander_Header),
                 vec![card(
                     "\u{e713}",
-                    "默认应用",
-                    "在 Windows 设置中选择默认图片查看器。",
+                    tr!(SettingsDefaultAppsText_Text),
+                    tr!(SettingsDefaultAppsDescription),
                     HyperlinkButton::new()
                         .automation_id("OpenDefaultAppsSettingsButton")
-                        .content("打开默认应用设置")
+                        .content(tr!(SettingsOpenDefaultAppsButton_AutomationProperties_Name))
                         .navigate_uri("ms-settings:defaultapps")
                         .expect("valid built-in URI")
                         .into(),

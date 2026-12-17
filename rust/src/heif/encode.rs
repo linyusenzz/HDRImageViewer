@@ -21,14 +21,14 @@ unsafe fn unpack(image: Bitmap, planes: [PlaneMut; 3]) -> Result<[u16; 2], Strin
         || !(1..=16384).contains(&image.height)
         || image.pixels.len() != width * image.height as usize * 8
     {
-        return Err("无效的 YUV 图像尺寸".into());
+        return Err(tr!(YuvSize).into());
     }
     if planes.iter().any(|p| {
         p.data.is_null()
             || p.pitch < width * 2
             || p.pitch > isize::MAX as usize / image.height as usize
     }) {
-        return Err("无效的 YUV 平面".into());
+        return Err(tr!(YuvPlane).into());
     }
     let mut peak = 0;
     let mut luminance = 0u64;
@@ -83,7 +83,7 @@ unsafe extern "C" fn write(_: Handle, data: *const u8, len: usize, user: Handle)
         sink.error = match result {
             Ok(Ok(())) => None,
             Ok(Err(e)) => Some(e.to_string()),
-            Err(_) => Some("写入 HEIC 失败".into()),
+            Err(_) => Some(tr!(HeicWrite).into()),
         };
     }
     if sink.error.is_some() {
@@ -141,7 +141,7 @@ pub fn heic(out: &mut impl Write, image: Bitmap, transfer: u8) -> Result<(), Str
         let levels = unpack(image, planes)?;
         let profile = (enc.heif_nclx_color_profile_alloc)();
         if profile.is_null() {
-            return Err("无法创建 HEIC 色彩配置".into());
+            return Err(tr!(HeicProfile).into());
         }
         (*profile).primaries = 9;
         (*profile).transfer = transfer.into();

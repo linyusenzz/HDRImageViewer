@@ -32,7 +32,7 @@ impl Error {
         }
         // libheif owns the NUL-terminated message. Copy it before the next call.
         let message = if self.message.is_null() {
-            "图像处理失败".into()
+            tr!(HeifProcessing).into()
         } else {
             unsafe { CStr::from_ptr(self.message) }.to_string_lossy()
         };
@@ -97,7 +97,7 @@ struct Owned(Handle, unsafe extern "C" fn(Handle));
 impl Owned {
     fn new(ptr: Handle, release: unsafe extern "C" fn(Handle)) -> Result<Self, String> {
         if ptr.is_null() {
-            return Err("libheif 返回空对象".into());
+            return Err(tr!(NoHeifObject).into());
         }
         Ok(Self(ptr, release))
     }
@@ -151,7 +151,8 @@ fn dimensions(w: i32, h: i32, pixel_size: usize, stride: usize) -> Result<(), St
         || stride > MAX_BYTES / h as usize
     {
         return Err(format!(
-            "HEIF 图像尺寸或行跨度无效（{w} × {h}，{stride} 字节）"
+            "HEIF · {} ({w} × {h}, stride = {stride} B)",
+            tr!(InvalidData)
         ));
     }
     Ok(())
@@ -160,7 +161,7 @@ fn dimensions(w: i32, h: i32, pixel_size: usize, stride: usize) -> Result<(), St
 pub fn decode(path: &Path) -> Result<Image, String> {
     let api = Api::get()?;
     // libheif's Windows file reader accepts UTF-8, including Chinese paths.
-    let file = CString::new(path.to_str().ok_or("无法转换图片路径")?).map_err(|e| e.to_string())?;
+    let file = CString::new(path.to_str().ok_or(tr!(BadPath))?).map_err(|e| e.to_string())?;
     // SAFETY: all calls use matching live libheif handles, initialized output
     // pointers and null/default option structs. No pixel bytes are read here.
     unsafe {
@@ -348,7 +349,7 @@ fn decode_plane(api: &Api, handle: &Owned) -> Result<Image, String> {
         let (chroma, size) = match depth {
             8 => (RGBA8, 4),
             9..=16 => (RGBA16_LE, 8),
-            _ => return Err(format!("不支持的 HEIF 位深：{depth}")),
+            _ => return Err(format!("HEIF · {} ({depth} bit)", tr!(BadImage))),
         };
         let w = (api.heif_image_handle_get_width)(handle.0);
         let h = (api.heif_image_handle_get_height)(handle.0);
@@ -369,7 +370,10 @@ fn decode_plane(api: &Api, handle: &Owned) -> Result<Image, String> {
             || !matches!((bits, storage), (8, 32) | (9..=16, 64))
             || storage != (size * 8) as i32
         {
-            return Err(format!("无效的 HEIF RGBA 缓冲区（{bits}/{storage} 位）"));
+            return Err(format!(
+                "HEIF RGBA · {} ({bits}/{storage} bit)",
+                tr!(InvalidData)
+            ));
         }
 
         let mut profile = ptr::null_mut();

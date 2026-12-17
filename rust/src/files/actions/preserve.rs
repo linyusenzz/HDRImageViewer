@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) fn write(out: &mut impl Write, source: &Path, crop: JpegCrop) -> Result<(), String> {
     let (meta, [base_icc, map_icc]) =
-        crate::gain::jpeg_profiles(source).ok_or("原文件没有支持保真裁剪的 JPEG 增益图")?;
+        crate::gain::jpeg_profiles(source).ok_or(tr!(NoGainSource))?;
     let base = encode_plane(crop.base, &base_icc)?;
     let gain = encode_plane(crop.gain, &map_icc)?;
     crate::gain::pack_jpeg(out, &base, &gain, meta)
@@ -17,7 +17,7 @@ fn encode_plane(mut plane: Bitmap, profile: &[u8]) -> Result<Vec<u8>, String> {
     }
     let mut bytes = Vec::new();
     write_image(&mut bytes, plane)?;
-    restore_icc(bytes, profile).ok_or_else(|| "裁剪后 JPEG 颜色配置写入失败".into())
+    restore_icc(bytes, profile).ok_or_else(|| tr!(JpegProfile).into())
 }
 
 // Keep only the source ICC APP2s. Never copy EXIF orientation or MPF offsets

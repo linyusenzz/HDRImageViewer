@@ -123,14 +123,14 @@ impl Navigation {
                 0,
                 HorizontalAlignment::Left,
                 "\u{e76b}",
-                "上一张",
+                tr!(NavPrevious),
                 "SidePreviousImageButton",
             ),
             (
                 1,
                 HorizontalAlignment::Right,
                 "\u{e76c}",
-                "下一张",
+                tr!(NavNext),
                 "SideNextImageButton",
             ),
         ] {

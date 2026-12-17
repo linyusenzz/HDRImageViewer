@@ -99,11 +99,11 @@ fn natural(left: &HSTRING, right: &HSTRING) -> Ordering {
 }
 
 fn scan(dir: &Path, cancelled: impl Fn() -> bool) -> Result<Arc<[PathBuf]>, String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("无法读取文件夹：{e}"))?;
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{} · {e}", tr!(FolderReadError)))?;
     let mut names = Vec::new();
     for (index, entry) in entries.flatten().enumerate() {
         if index % 64 == 0 && cancelled() {
-            return Err("已取消目录扫描".into());
+            return Err(tr!(ScanCancelled).into());
         }
         let name = entry.file_name();
         if !supported(Path::new(&name))
@@ -121,7 +121,7 @@ fn scan(dir: &Path, cancelled: impl Fn() -> bool) -> Result<Arc<[PathBuf]>, Stri
         }
     }
     if cancelled() {
-        return Err("已取消目录扫描".into());
+        return Err(tr!(ScanCancelled).into());
     }
     names.sort_unstable_by(natural);
     Ok(names

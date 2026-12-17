@@ -1,0 +1,117 @@
+# Key|Translation source|Template|Optional Chinese wording
+BatchTiff|CropFormatTiffSdr|{}|TIFF · 16 位 SDR
+BadExr|InvalidData|OpenEXR · RGBA16F · {}|OpenEXR 像素缓冲区无效
+EmptyExr|MissingData|OpenEXR · RGBA16F · {}|OpenEXR 返回空像素
+OutputFolder|BatchExportSelectFolder_Text|{}|选择输出文件夹
+HeifProcessing|DecodeFailed|HEIF · {}|图像处理失败
+NoHeifObject|MissingData|libheif · nullptr · {}|libheif 返回空对象
+BadPath|InvalidData|{} · UTF-8|无法转换图片路径
+JxlDecoder|DecoderError|JPEG XL · {}|无法创建 JPEG XL 解码器
+JxlLength|InvalidData|JPEG XL · JxlDecoderImageOutBufferSize · {}|JPEG XL 输出长度无效
+JxlPixels|MissingData|JPEG XL · RGBA · {}|JPEG XL 缺少像素
+JxlLimit|TooLarge|JPEG XL · {}|JPEG XL 文件超过预览限制
+AppDir|MissingData|{} · current_exe()|无法定位程序目录
+GainSuffix|HdrPreviewModeGainMap| {}|
+LinearScRgb|Linear|{} scRGB|
+LinearHdr|Linear|16 bit · {} HDR|
+AppleGain|HdrPreviewModeGainMap|Apple {}|
+AdaptiveHdr|HdrPreviewModeAdaptive|{} HDR|自适应 HDR
+FullHdr|HdrPreviewModeAlternate|{}|完整 HDR
+OpenShortcut|ToolbarOpenImage|{} (Ctrl+O)|
+ViewerArea|SurfaceImageCanvas|{}|图片查看区
+WaitExport|BatchStateWaiting|{}|等待导出
+WaitRetry|BatchStateWaiting|{}|等待重试
+CancelWrite|StatusSaveAsCancelled|{}|已取消，未写入文件
+Decoding|ExportOverlayTitle_Text|{}|正在解码并导出…
+Copying|ExportOverlayPreparing_Text|{}|正在复制…
+RemoveShortcut|BatchExportRemoveToolTip|{} (Delete)|
+BatchPq10|-|10-bit PQ · BT.2020|10 位 PQ，BT.2020 色彩。
+BatchHlg|BatchFormatNoteHlg|{} (1000 nits)|16 位 HLG，BT.2020 色彩，1000 尼特参考峰值。
+Adding|ExportOverlayPreparing_Text|{}…|正在添加图片…
+Canceling|StatusExportCancelling|{}|正在取消…
+DropToAdd|BatchExportAddToolTip|{}|添加到导出队列
+ScanCancelled|LoadingCancelled|{}|已取消目录扫描
+BadGainSize|InvalidSize|Gain Map · {}|无效的增益图尺寸
+GainEncoder|EncoderError|Gain Map · {}|无法创建增益图编码器
+NoGainData|NoOutput|Gain Map · {}|增益图编码器没有返回文件
+BadGainData|InvalidData|Gain Map · {}|无效的增益图编码数据
+CannotPreserve|StatusGainMapCropUnavailable|{}|此增益图不支持保真裁剪
+LostGain|MissingData|JPEG Gain Map · {}|封装后的 JPEG 缺少可用的增益图
+YuvSize|InvalidSize|YUV · {}|无效的 YUV 图像尺寸
+YuvPlane|InvalidData|YUV · {}|无效的 YUV 平面
+HeicWrite|ExportError|HEIC · {}|写入 HEIC 失败
+HeicProfile|ProfileFailed|HEIC · {}|无法创建 HEIC 色彩配置
+JxlThreads|CreateFailed|JPEG XL · JxlThreadParallelRunner · {}|无法创建 JPEG XL 工作线程
+JxlEncoder|EncoderError|JPEG XL · {}|无法创建 JPEG XL 编码器
+JxlFrame|CreateFailed|JPEG XL · JxlEncoderFrameSettings · {}|无法创建 JPEG XL 帧
+JxlEmpty|NoOutput|JPEG XL · {}|JPEG XL 编码器没有输出数据
+OriginalGain|SaveAsModeGainMapPreserve|JPEG · {}|JPEG · 保留原增益图
+SdrTiff|-|SDR TIFF (16-bit)|SDR TIFF (16 位)
+HdrTiff|FloatType|HDR TIFF (32-bit {})|HDR TIFF (32 位浮点)
+HdrExr|FloatType|OpenEXR (16-bit {})|OpenEXR (16 位浮点)
+HdrJxr|FloatType|JPEG XR (16-bit {})|JPEG XR (16 位浮点)
+SaveMenu|ContextMenuSaveAs|{}…    Ctrl+S|
+CopyMenu|ContextMenuCopy|{}    Ctrl+C|复制图像    Ctrl+C
+CopyPathMenu|ContextMenuCopyPath|{}    Ctrl+Shift+C|复制路径    Ctrl+Shift+C
+RevealMenu|ContextMenuShowInExplorer|{}    Ctrl+E|
+InfoMenu|ContextMenuFileInfo|{}    I|
+DeleteMenu|ContextMenuDelete|{}    Delete|
+AutoPercent|SaveAsAutoEstimateFormat|{}|自动参考 {0}%（匹配当前预览）
+GainRgb|HdrPreviewModeGainMap|{} · RGB|增益图模式 · RGB
+GainMono|SaveAsGainMapMonoLabel|Gain Map · {}|增益图模式 · 单色
+HlgPeak|SaveAsDialogHlgPeak|{} (nits)|HLG 峰值（尼特）
+ExportTiff|ViewerCommandExport|{} TIFF|
+ExportExr|ViewerCommandExport|{} EXR|
+ExportJxr|ViewerCommandExport|{} JXR|
+ExportJxl|ViewerCommandExport|{} JXL|
+ExportAvif|ViewerCommandExport|{} AVIF|
+ExportHeic|ViewerCommandExport|{} HEIC|
+SaveGain|SaveAsModeGainMapPreserve|{}|保真另存为
+ExportJpeg|ViewerCommandExport|{} JPEG|
+ExportPng|ViewerCommandExport|{} PNG|
+KeepOriginal|BatchFormatNoteOriginal|{}|完整复制原 JPEG 和增益图，不重新编码。
+MakeGain|SaveAsGamutDisplayP3AutoToneMapping|{} · Gain Map|Display P3（自动色调映射）。将根据当前 HDR 图像重新生成增益图。
+NotePng|KeepAlpha|8-bit sRGB · {}|8 位 sRGB，保留透明度。
+NoteTiff|KeepAlpha|16-bit sRGB · {}|16 位 sRGB，保留透明度。
+NoteJpeg|BlackAlpha|8-bit sRGB · {}|8 位 sRGB，透明区域合成到黑底。
+NoteHalf|BlackAlpha|16-bit FP · scRGB · {}|16 位半精度浮点，线性 scRGB，透明区域合成到黑底。
+NoteFloat|BlackAlpha|32-bit FP · scRGB · {}|32 位浮点，线性 scRGB，透明区域合成到黑底。
+NotePq10|Opaque|10-bit BT.2020 PQ · {}|10 位 BT.2020 PQ，不保留透明度。
+NoteHlg10|Opaque|10-bit BT.2020 HLG (400–1000 nits) · {}|10 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。
+NotePq16|Opaque|16-bit BT.2020 PQ · {}|16 位 BT.2020 PQ，不保留透明度。
+NoteHlg16|Opaque|16-bit BT.2020 HLG (400–1000 nits) · {}|16 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。
+ExportImage|ViewerCommandExport|{}|导出图片
+SampleValues|PixelSampleFormat|{}|预览像素 ({0}, {1}) · {2} 尼特\nscRGB  {3}  {4}  {5}
+HeatScale|AnalysisLuminanceHeatmapScale|{}|亮度范围（尼特）
+ExitCrop|CropExit|{}|退出裁剪
+ExitCropShortcut|CropExit|{} (Esc)|退出裁剪 (Esc)
+SaveShortcut|ContextMenuSaveAs|{} (Ctrl+S)|
+InspectorShortcut|ToolbarToggleInspector|{} (I)|
+ReloadShortcut|ToolbarReload|{} (F5)|刷新 (F5)
+StripShortcut|ViewerFilmstripToggle|{}|胶片栏 (B)
+ModeShortcut|InspectorSectionDisplayMode_Header|{} (G)|切换显示模式 (G)
+FullscreenShortcut|ToolbarFullScreen|{} (F11)|
+PrevShortcut|NavPrevious|{} (←)|
+NextShortcut|NavNext|{} (→)|
+HideShortcut|ViewerCloseInspector|{} (I)|
+ReadingExif|ExifReading|{}|正在读取…
+PeakSource|InspectorHeadroomSource|{}|峰值亮度来源
+TargetNits|InspectorTargetHeadroom|{} (nits)|目标峰值（尼特）
+WhiteNits|White|{} (nits)|参考白（尼特）
+TurnPage|SettingsMouseWheelNavigate|{}|翻图
+PlaybackError|StatusLivePhotoPlaybackFailed|{}|无法播放动态照片。{0}
+BackShortcut|Back|{} (Esc)|
+FitShortcut|ToolbarZoomWindow|{} (0)|适应窗口 (0)
+ActualShortcut|ToolbarZoomActual|{} (Ctrl+1)|
+FillCanvas|ToolbarZoomFillCanvas|{}|填充窗口
+FitCanvas|ToolbarZoomWindow|{}|适应窗口
+ZoomOutShortcut|ToolbarZoomOut|{} (-)|
+ZoomPercent|ViewerZoom|{} (%)|缩放百分比
+ZoomInShortcut|ToolbarZoomIn|{} (+)|
+ExitFullShortcut|ToolbarExitFullScreen|{} (Esc)|
+AvifEmpty|NoOutput|AVIF · {}|AVIF 编码器没有输出数据
+NoGainSource|StatusGainMapCropUnavailable|{}|原文件没有支持保真裁剪的 JPEG 增益图
+JpegProfile|ProfileWriteFailed|JPEG · ICC · {}|裁剪后 JPEG 颜色配置写入失败
+TiffBuffer|InvalidData|TIFF · RGBA32F · {}|浮点 TIFF 像素缓冲区无效
+TouchLabel|SettingsTouchpadGesturesToggle_Header|{}|触控缩放
+RustTitle|AppTitle|{} · Rust|

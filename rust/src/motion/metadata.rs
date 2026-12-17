@@ -32,7 +32,7 @@ impl Video {
             if luma == chroma {
                 parts.push(format!("{luma} bit"));
             } else {
-                parts.push(format!("亮度 {luma} bit，色度 {chroma} bit"));
+                parts.push(tr!(VideoDepth, luma, chroma));
             }
         }
         if let Some([primaries, transfer, matrix]) = self.color {
@@ -58,7 +58,14 @@ impl Video {
             parts.push(format!("CICP {primaries}/{transfer}/{matrix}"));
         }
         if let Some(full) = self.full {
-            parts.push(if full { "全范围" } else { "有限范围" }.into());
+            parts.push(
+                if full {
+                    tr!(FullRange)
+                } else {
+                    tr!(LimitedRange)
+                }
+                .into(),
+            );
         }
         parts.join(" · ")
     }

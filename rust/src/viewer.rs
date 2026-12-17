@@ -23,8 +23,6 @@ use std::{path::PathBuf, sync::Arc};
 use windows_reactor::*;
 use zoom::Zoom;
 
-pub const TITLE: &str = "HDR Image Viewer · Rust";
-
 #[derive(Clone, Copy)]
 pub enum Action {
     Page(Page),
@@ -56,6 +54,7 @@ pub enum Action {
 pub enum Message {
     Live(u64, live::Update),
     Preference(pages::Change),
+    Restart,
     Scheme(ColorScheme),
     Window(isize),
     Crop(crop::Update),
@@ -97,6 +96,7 @@ pub struct Viewer {
     visuals: WindowVisuals,
     scheme: ColorScheme,
     page: Page,
+    restarting: bool,
     viewport: (f64, f64),
     current: Option<Key>,
     cache: Cache,
@@ -197,11 +197,11 @@ impl Viewer {
                 .panel
                 .request_set_swap_chain(renderer.swap_chain(), move |result| {
                     _ = sender.send(Message::Attached(
-                        result.map_err(|e| format!("绑定显示表面失败：{e:?}")),
+                        result.map_err(|e| format!("{} · {e:?}", tr!(SurfaceHdrHost))),
                     ));
                 })
             {
-                return Err("显示表面尚未就绪".into());
+                return Err(tr!(ExceptionImageDisplayAreaNotReady).into());
             }
             self.binding = Some(binding);
         }
@@ -364,7 +364,10 @@ impl Viewer {
         };
         let (width, height) = texture.dimensions();
         self.status = format!("{} · {width} × {height} · {size}", self.format);
-        let renderer = self.renderer.as_mut().ok_or("显示表面尚未就绪")?;
+        let renderer = self
+            .renderer
+            .as_mut()
+            .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
         let last = renderer.select(texture);
         let path = key.path.clone();
         if let (Some(old), Some(previous)) = (self.current.replace(key), last)
@@ -381,8 +384,8 @@ impl Viewer {
         self.schedule_neighbours(ctx, path);
         self.live.probe(ctx, self.current.as_ref().unwrap().clone());
         if let Some(last) = self.skipped.last() {
-            self.error = Some(format!(
-                "已跳过 {} 张无法打开的图片，最后一张为 {}",
+            self.error = Some(tr!(
+                SkippedImages,
                 self.skipped.len(),
                 last.file_name().unwrap_or_default().to_string_lossy()
             ));
@@ -445,6 +448,33 @@ impl Viewer {
             Message::Action(_) | Message::Drag(_) | Message::Wheel(..) | Message::Selected(_)
                 if self.crop.is_some() => {}
             Message::Scheme(scheme) => self.scheme = scheme,
+            Message::Restart => {
+                if self.page != Page::Settings
+                    || self.restarting
+                    || self.controls.prefs.language == crate::i18n::preference()
+                {
+                    return Ok(());
+                }
+                if self.batch.busy() {
+                    return Err(tr!(CloseBatch).into());
+                }
+                if self.file_actions.busy() {
+                    return Err(tr!(StatusExportAlreadyInProgress).into());
+                }
+                let launch = || -> std::io::Result<()> {
+                    let mut process = std::process::Command::new(std::env::current_exe()?);
+                    if let Some(key) = &self.current
+                        && key.path.is_file()
+                    {
+                        process.arg(&key.path);
+                    }
+                    process.spawn()?;
+                    Ok(())
+                };
+                launch().map_err(|e| format!("{} · {e}", tr!(RestartError)))?;
+                self.restarting = true;
+                _ = ctx.close_window();
+            }
             Message::Preference(change) => {
                 if self.page == Page::Settings {
                     self.change_preference(change)?;
@@ -576,7 +606,7 @@ impl Viewer {
                 if !ctx
                     .run_window(|window| Message::Selected(files::pick(window.as_raw() as isize)))
                 {
-                    return Err("无法打开文件选择器".into());
+                    return Err(tr!(PickerError).into());
                 }
             }
             Message::Selected(result) => {
@@ -599,7 +629,7 @@ impl Viewer {
             {
                 self.chrome
                     .toggle(self.window)
-                    .map_err(|e| format!("无法切换全屏：{e}"))?;
+                    .map_err(|e| format!("{} · {e}", tr!(ToolbarFullScreen)))?;
                 self.navigation.immersive = self.chrome.fullscreen();
                 self.navigation.hover = false;
                 self.navigation.focused = false;
@@ -643,14 +673,11 @@ impl Viewer {
                 };
                 if !files::supported(&key.path) {
                     self.loading = false;
-                    return Err("暂不支持此图片格式".into());
+                    return Err(tr!(BadImage).into());
                 }
                 if self.skipped.last() == Some(&key.path) {
                     self.loading = false;
-                    return Err(format!(
-                        "已到达边界，跳过 {} 张无法打开的图片",
-                        self.skipped.len()
-                    ));
+                    return Err(tr!(SkippedEnd, self.skipped.len()));
                 }
                 if !self.reload && self.current.as_ref() == Some(&key) {
                     // A step beyond the end keeps the active texture and zoom.
@@ -884,7 +911,7 @@ impl Viewer {
                         self.controls
                             .prefs
                             .save()
-                            .map_err(|e| format!("保存显示偏好失败：{e}"))?;
+                            .map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
                     }
                 }
             }
@@ -955,10 +982,10 @@ pub(crate) fn window_visuals() -> WindowVisuals {
 }
 
 impl Component for Viewer {
-    type Input = Vec<PathBuf>;
+    type Input = (Vec<PathBuf>, Preferences);
     type Message = Message;
 
-    fn create(path: &Self::Input, ctx: &ComponentContext<Self>) -> Self {
+    fn create((path, preferences): &Self::Input, ctx: &ComponentContext<Self>) -> Self {
         let visuals = window_visuals();
         let navigation = navigation::Navigation::default();
         let file_actions = actions::FileActions::default();
@@ -986,7 +1013,7 @@ impl Component for Viewer {
             navigation,
             strip: filmstrip::Strip::new(ctx),
             controls: Controls {
-                prefs: Preferences::load(),
+                prefs: *preferences,
                 ..Controls::default()
             },
             visuals,
@@ -1019,7 +1046,7 @@ impl Component for Viewer {
                 let text = files::exif(&key.path)
                     .ok()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "未读到拍摄参数".into());
+                    .unwrap_or_else(|| tr!(ExifNoMetadata).into());
                 Message::Exif(key, text)
             }));
         }
@@ -1030,8 +1057,8 @@ impl Component for Viewer {
             .current
             .as_ref()
             .and_then(|p| p.path.file_name())
-            .map(|name| format!("{}   —   {TITLE}", name.to_string_lossy()))
-            .unwrap_or_else(|| TITLE.into());
+            .map(|name| format!("{}   —   {}", name.to_string_lossy(), tr!(RustTitle)))
+            .unwrap_or_else(|| tr!(RustTitle).into());
         ctx.window_visuals(self.visuals.clone().theme(self.controls.prefs.theme));
         ctx.on_color_scheme(ctx.callback(Message::Scheme));
         ctx.window_title(title);
@@ -1052,17 +1079,17 @@ impl Component for Viewer {
                         .font_size(46.0)
                         .opacity(0.75),
                     TextBlock::new()
-                        .text("将图片拖到此处")
+                        .text(tr!(DropImage))
                         .font_size(21.0)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .horizontal_alignment(HorizontalAlignment::Center),
                     Button::new()
                         .style(ButtonStyle::Accent)
-                        .content("打开图片")
+                        .content(tr!(ToolbarOpenImage))
                         .padding(Thickness::xy(30.0, 7.0))
                         .horizontal_alignment(HorizontalAlignment::Center)
                         .on_click(action(Action::Open))
-                        .tooltip("打开图片 (Ctrl+O)"),
+                        .tooltip(tr!(OpenShortcut)),
                 ));
             surface.push(intro.into());
         }
@@ -1074,7 +1101,7 @@ impl Component for Viewer {
                 .error
                 .as_deref()
                 .or(self.file_actions.notice.as_deref())
-                .unwrap_or("正在打开图片…");
+                .unwrap_or(tr!(Opening));
             surface.push(
                 Border::new()
                     .corner_radius(7.0)
@@ -1105,7 +1132,7 @@ impl Component for Viewer {
             .is_tab_stop(viewing)
             .is_hit_test_visible(viewing)
             .focus_on_pointer_release(true)
-            .automation_name("图片查看区")
+            .automation_name(tr!(ViewerArea))
             .content(Grid::new().children(surface))
             .capture_pointer_on_press(true)
             .on_pointer_pressed(ctx.callback(|p: PointerEventInfo| {
@@ -1163,53 +1190,52 @@ impl Component for Viewer {
         }
         let key_sender = ctx.sender();
         let modal = self.file_actions.modal();
-        let body =
-            Border::new()
-                .on_preview_key_down(RoutedCallback::new(move |key| {
-                    !modal
-                        && shortcut(key).is_some_and(|a| {
-                            matches!(
-                                a,
-                                Action::Inspector
-                                    | Action::Page(_)
-                                    | Action::Fullscreen
-                                    | Action::Escape
-                                    | Action::Filmstrip
-                                    | Action::Reload
-                                    | Action::GainMode
-                                    | Action::Open
-                                    | Action::File(
-                                        actions::Command::Delete
-                                            | actions::Command::Save
-                                            | actions::Command::Path
-                                            | actions::Command::Reveal
-                                    )
-                                    | Action::Scale(Zoom::Pixels(_))
-                            ) && key_sender.send(Message::Action(a))
-                        })
-                }))
-                .drop_policy(DragDropPolicy::new().storage_items(
-                    DragDropAction::new(DragDropOperation::Copy).caption("打开图片"),
-                ))
-                .on_drop(ctx.callback(|data| {
-                    let paths = match data {
-                        DroppedData::StorageItems(items) => {
-                            files::selection(items.into_iter().map(|item| PathBuf::from(item.path)))
-                        }
-                        _ => Vec::new(),
-                    };
-                    Message::Selected(if paths.is_empty() {
-                        Err("请拖入支持的图片".into())
-                    } else {
-                        Ok(paths)
+        let body = Border::new()
+            .on_preview_key_down(RoutedCallback::new(move |key| {
+                !modal
+                    && shortcut(key).is_some_and(|a| {
+                        matches!(
+                            a,
+                            Action::Inspector
+                                | Action::Page(_)
+                                | Action::Fullscreen
+                                | Action::Escape
+                                | Action::Filmstrip
+                                | Action::Reload
+                                | Action::GainMode
+                                | Action::Open
+                                | Action::File(
+                                    actions::Command::Delete
+                                        | actions::Command::Save
+                                        | actions::Command::Path
+                                        | actions::Command::Reveal
+                                )
+                                | Action::Scale(Zoom::Pixels(_))
+                        ) && key_sender.send(Message::Action(a))
                     })
-                }))
-                .content(
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
-                        .children(content),
-                );
+            }))
+            .drop_policy(DragDropPolicy::new().storage_items(
+                DragDropAction::new(DragDropOperation::Copy).caption(tr!(ToolbarOpenImage)),
+            ))
+            .on_drop(ctx.callback(|data| {
+                let paths = match data {
+                    DroppedData::StorageItems(items) => {
+                        files::selection(items.into_iter().map(|item| PathBuf::from(item.path)))
+                    }
+                    _ => Vec::new(),
+                };
+                Message::Selected(if paths.is_empty() {
+                    Err(tr!(NoInput).into())
+                } else {
+                    Ok(paths)
+                })
+            }))
+            .content(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+                    .children(content),
+            );
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
             .children((

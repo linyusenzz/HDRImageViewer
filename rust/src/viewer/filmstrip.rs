@@ -274,7 +274,7 @@ impl Strip {
                         .stretch(Stretch::Uniform)
                         .width(size - 18.)
                         .height(46.)
-                        .automation_name(format!("预览 {name}")),
+                        .automation_name(tr!(PreviewFile, name)),
                 ),
                 None => View::from(FontIcon::new().font_size(16.).opacity(0.65).glyph(
                     if state.is_none() {
@@ -321,7 +321,7 @@ impl Strip {
         ScrollView::new()
             .element_ref(&self.scroll)
             .automation_id("ImageFilmstrip")
-            .automation_name("胶片栏")
+            .automation_name(tr!(Strip))
             .grid_row(1)
             .height(64.)
             .margin(Thickness::xy(16., 8.))

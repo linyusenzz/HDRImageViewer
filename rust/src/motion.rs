@@ -152,7 +152,7 @@ pub struct Clip {
 impl Clip {
     pub fn summary(&self) -> String {
         let source = if let Some(range) = self.embedded {
-            format!("{} · 内嵌视频，{} 字节", self.kind, range.len)
+            format!("{} · {}", self.kind, tr!(EmbeddedClip, range.len))
         } else {
             format!(
                 "{} · {}",
@@ -165,7 +165,7 @@ impl Clip {
             )
         };
         if self.offline {
-            format!("{source}\n播放时下载云端视频")
+            format!("{source}\n{}", tr!(CloudClip))
         } else if let Some(v) = &self.video {
             format!("{source}\n{}", v.summary())
         } else {
@@ -188,7 +188,7 @@ impl Clip {
         let _apt = crate::files::actions::Apartment::enter().map_err(|e| e.to_string())?;
         let path = &self.file.path;
         if Key::read(path.clone())? != self.file {
-            return Err("动态照片文件已更改，请刷新后重试".into());
+            return Err(tr!(FileChanged).into());
         }
         let source = stream::source(path, self.embedded).map_err(|e| e.to_string())?;
         if self.offline {
@@ -258,7 +258,7 @@ fn locate(
             kind: if suffix == "mov" && (is_jpeg || is_heif) {
                 "Apple Live Photo"
             } else {
-                "同名视频"
+                tr!(CompanionClip)
             },
             video: None,
             offline,

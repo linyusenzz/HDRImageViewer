@@ -66,7 +66,7 @@ pub fn encode(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), S
     let count = pixel_count(width, height, 8)?;
     let pixels = rgba.as_ptr().cast::<u16>();
     if count * 8 != rgba.len() || !pixels.is_aligned() {
-        return Err("OpenEXR 像素缓冲区无效".into());
+        return Err(tr!(BadExr).into());
     }
     let api = Api::get()?;
     let wide = HSTRING::from(path);
@@ -107,7 +107,7 @@ pub fn decode(path: &Path) -> Result<Image, String> {
     check(status, &error)?;
     let (width, height) = (output.width as u32, output.height as u32);
     let mut plane = Plane {
-        pixels: NonNull::new(output.rgba).ok_or("OpenEXR 返回空像素")?,
+        pixels: NonNull::new(output.rgba).ok_or(tr!(EmptyExr))?,
         free: api.hdriv_exr_free,
         gamut: 0.0,
         white: 1.0,

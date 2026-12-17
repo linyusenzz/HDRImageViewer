@@ -67,7 +67,7 @@ pub fn avif(out: &mut impl Write, image: Bitmap, transfer: u8) -> Result<(), Str
                 Ok(())
             } else {
                 let msg = CStr::from_ptr((api.avifResultToString)(status)).to_string_lossy();
-                Err(format!("AVIF 编码失败 ({status}) {msg}"))
+                Err(format!("AVIF · {} ({status}) {msg}", tr!(EncodeFailed)))
             }
         };
         let input = Owned::new(
@@ -98,7 +98,7 @@ pub fn avif(out: &mut impl Write, image: Bitmap, transfer: u8) -> Result<(), Str
         let status = (api.avifEncoderWrite)(encoder.0, input.0, &mut data);
         let result = check(status).and_then(|()| {
             if data.data.is_null() || data.size == 0 {
-                return Err("AVIF 编码器没有输出数据".into());
+                return Err(tr!(AvifEmpty).into());
             }
             out.write_all(std::slice::from_raw_parts(data.data, data.size))
                 .map_err(|e| e.to_string())

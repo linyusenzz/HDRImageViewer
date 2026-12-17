@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 
+[build-dependencies]
+roxmltree = "0.21.2"
+
 [dependencies]
 png = "0.18.1"
 roxmltree = "0.21.2"

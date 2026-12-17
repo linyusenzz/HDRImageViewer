@@ -109,7 +109,18 @@ impl Viewer {
     }
 
     pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> TitleBar {
-        let wide = self.chrome.width >= 640.;
+        // Reserve more room for long translations (including the exit-crop
+        // label). Keep every command accessible in icon-only mode.
+        let long_labels = [
+            tr!(ViewerCommandOpen),
+            tr!(ExitCrop),
+            tr!(ViewerCommandExport),
+            tr!(ViewerCommandInfo),
+            tr!(ViewerCommandAnalysis),
+        ]
+        .iter()
+        .any(|label| label.chars().count() > 4);
+        let wide = self.chrome.width >= if long_labels { 1024. } else { 640. };
         let action = |a| ctx.callback(move |()| Message::Action(a));
         let command = |glyph: &'static str,
                        label: &'static str,
@@ -151,53 +162,57 @@ impl Viewer {
             primary.push(
                 command(
                     "\u{e8e5}",
-                    "打开",
+                    tr!(ViewerCommandOpen),
                     "OpenImageButton",
-                    "打开图片 (Ctrl+O)",
+                    tr!(OpenShortcut),
                     Action::Open,
                     false,
                 )
                 .is_enabled(!cropping)
-                .tooltip("打开图片 (Ctrl+O)"),
+                .tooltip(tr!(OpenShortcut)),
             );
         }
         if !compact || cropping {
             primary.push(
                 command(
                     "\u{e7a8}",
-                    if cropping { "退出裁剪" } else { "裁剪" },
+                    if cropping {
+                        tr!(ExitCrop)
+                    } else {
+                        tr!(ViewerCommandCrop)
+                    },
                     "TopCropButton",
-                    "裁剪",
+                    tr!(ViewerCommandCrop),
                     Action::Crop,
                     cropping,
                 )
                 .is_enabled(loaded)
                 .tooltip(if cropping {
-                    "退出裁剪 (Esc)"
+                    tr!(ExitCropShortcut)
                 } else {
-                    "裁剪"
+                    tr!(ViewerCommandCrop)
                 }),
             );
             primary.push(
                 command(
                     "\u{e74e}",
-                    "导出",
+                    tr!(ViewerCommandExport),
                     "SingleLayerHdrSaveAsButton",
-                    "另存为 (Ctrl+S)",
+                    tr!(SaveShortcut),
                     Action::File(actions::Command::Save),
                     false,
                 )
                 .is_enabled(loaded)
-                .tooltip("另存为 (Ctrl+S)"),
+                .tooltip(tr!(SaveShortcut)),
             );
         } else if loaded {
             overflow.extend([
-                MenuItem::item("crop", "裁剪"),
-                MenuItem::item("save", "另存为 (Ctrl+S)"),
+                MenuItem::item("crop", tr!(ViewerCommandCrop)),
+                MenuItem::item("save", tr!(SaveShortcut)),
             ]);
         }
         if !cropping {
-            overflow.push(MenuItem::item("batch", "批量导出"));
+            overflow.push(MenuItem::item("batch", tr!(ToolbarBatchExport)));
         }
         if !compact {
             primary.push(
@@ -213,48 +228,48 @@ impl Viewer {
             primary.push(
                 command(
                     "\u{e946}",
-                    "信息",
+                    tr!(ViewerCommandInfo),
                     "TopInspectorToggleButton",
-                    "切换详情栏 (I)",
+                    tr!(InspectorShortcut),
                     Action::Inspector,
                     self.inspector_visible(),
                 )
                 .is_enabled(loaded && !cropping)
-                .tooltip("切换详情栏 (I)"),
+                .tooltip(tr!(InspectorShortcut)),
             );
         }
         if !compact {
             primary.push(
                 command(
                     "\u{e9d9}",
-                    "分析",
+                    tr!(ViewerCommandAnalysis),
                     "ViewerToolsButton",
-                    "亮度分析",
+                    tr!(ToolbarViewerTools),
                     Action::Analysis,
                     false,
                 )
                 .is_enabled(loaded && !cropping)
-                .tooltip("亮度分析与 HDR 对比"),
+                .tooltip(tr!(ToolbarViewerToolsToolTip)),
             );
         } else if loaded {
-            overflow.push(MenuItem::item("analysis", "亮度分析"));
+            overflow.push(MenuItem::item("analysis", tr!(ToolbarViewerTools)));
         }
         if loaded {
             overflow.extend([
-                MenuItem::item("reload", "刷新 (F5)"),
-                MenuItem::item("filmstrip", "胶片栏 (B)"),
-                MenuItem::item("mode", "切换显示模式 (G)"),
-                MenuItem::item("fullscreen", "全屏 (F11)"),
+                MenuItem::item("reload", tr!(ReloadShortcut)),
+                MenuItem::item("filmstrip", tr!(StripShortcut)),
+                MenuItem::item("mode", tr!(ModeShortcut)),
+                MenuItem::item("fullscreen", tr!(FullscreenShortcut)),
                 MenuItem::separator("before-settings"),
             ]);
         }
         overflow.extend([
-            MenuItem::item("settings", "设置"),
-            MenuItem::item("about", "关于"),
+            MenuItem::item("settings", tr!(NavSettings)),
+            MenuItem::item("about", tr!(NavAbout)),
         ]);
         if !compact || !cropping {
             primary.push(
-                icon("\u{e712}", "更多选项", "ViewerMoreButton")
+                icon("\u{e712}", tr!(More), "ViewerMoreButton")
                     .is_enabled(!cropping)
                     .menu(Menu::new(
                         overflow,
@@ -285,7 +300,7 @@ impl Viewer {
             .as_ref()
             .and_then(|k| k.path.file_name())
             .map(|n| n.to_string_lossy())
-            .unwrap_or_else(|| TITLE.into());
+            .unwrap_or_else(|| tr!(RustTitle).into());
         let name = TextBlock::new()
             .grid_column(1)
             .text(&filename)
@@ -320,21 +335,21 @@ impl Viewer {
         };
         let arrows = self.chrome.width >= 480.;
         let mut tools = vec![
-            icon("\u{e7aa}", "胶片栏 (B)", "FilmstripToggleButton")
+            icon("\u{e7aa}", tr!(StripShortcut), "FilmstripToggleButton")
                 .style(if self.controls.prefs.filmstrip {
                     ButtonStyle::Accent
                 } else {
                     ButtonStyle::Subtle
                 })
                 .on_click(action(Action::Filmstrip))
-                .tooltip("胶片栏 (B)"),
+                .tooltip(tr!(StripShortcut)),
         ];
         if arrows {
             tools.push(
-                icon("\u{e76b}", "上一张 (←)", "PreviousImageButton")
+                icon("\u{e76b}", tr!(PrevShortcut), "PreviousImageButton")
                     .is_enabled(self.navigation.available[0])
                     .on_click(action(Action::Step(-1)))
-                    .tooltip("上一张 (←)"),
+                    .tooltip(tr!(PrevShortcut)),
             );
         }
         tools.push(
@@ -349,10 +364,10 @@ impl Viewer {
         );
         if arrows {
             tools.push(
-                icon("\u{e76c}", "下一张 (→)", "NextImageButton")
+                icon("\u{e76c}", tr!(NextShortcut), "NextImageButton")
                     .is_enabled(self.navigation.available[1])
                     .on_click(action(Action::Step(1)))
-                    .tooltip("下一张 (→)"),
+                    .tooltip(tr!(NextShortcut)),
             );
         }
         let left = StackPanel::new()

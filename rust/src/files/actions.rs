@@ -117,7 +117,7 @@ pub fn image_package(path: &Path, bitmap: Option<Bitmap>) -> WinResult<CopyData>
 
 fn unchanged(key: &Key) -> Result<(), String> {
     if Key::read(key.path.clone())? != *key {
-        return Err("文件已更改，请刷新后重试".into());
+        return Err(tr!(FileChanged).into());
     }
     Ok(())
 }
@@ -152,11 +152,11 @@ pub fn choose_destination(
     let description = if let Some(t) = format {
         t.label().to_string()
     } else {
-        format!("原始文件 ({ext})")
+        format!("{} ({ext})", tr!(Original))
     };
     let description = HSTRING::from(description);
     let pattern = HSTRING::from(format!("*.{ending}"));
-    let suffix = format.map_or("副本", ExportFormat::suffix);
+    let suffix = format.map_or(tr!(CopySuffix), ExportFormat::suffix);
     let name = format!(
         "{}-{suffix}.{ending}",
         path.file_stem().unwrap_or_default().to_string_lossy()
@@ -233,7 +233,7 @@ fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
         || (image.format.hdr()
             && image.pixels.len() != image.width as usize * image.height as usize * 8)
     {
-        return Err("无效的输出尺寸".into());
+        return Err(tr!(InvalidSize).into());
     }
     if let ExportFormat::Gain(codec, rgb) = image.format {
         return crate::gain::encode(output, image, codec, rgb);
@@ -309,7 +309,7 @@ impl Commit<'_> {
         if let Self::New(cancelled) = self
             && cancelled()
         {
-            return Err(io::Error::other("已取消导出"));
+            return Err(io::Error::other(tr!(BatchStateCanceled)));
         }
         Ok(())
     }
@@ -351,10 +351,10 @@ fn save_inner(
         SaveData::Original => None,
         SaveData::Rendered(b) if b.format != ExportFormat::Preserve => Some(b.format),
         SaveData::Crop(_) => Some(ExportFormat::Preserve),
-        _ => return Err("保留增益图需要两个 JPEG 图层".into()),
+        _ => return Err(tr!(NeedsPlanes).into()),
     };
     if dest.format != actual {
-        return Err("输出格式与像素数据不匹配".into());
+        return Err(tr!(PixelMismatch).into());
     }
     let expected = if let Some(format) = dest.format {
         std::ffi::OsStr::new(format.extension())
@@ -365,7 +365,7 @@ fn save_inner(
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
     {
-        return Err("文件扩展名与输出格式不匹配".into());
+        return Err(tr!(ExtensionMismatch).into());
     }
     match fs::canonicalize(&path) {
         Ok(existing) => {
@@ -374,7 +374,7 @@ fn save_inner(
                 .as_os_str()
                 .eq_ignore_ascii_case(existing.as_os_str())
             {
-                return Err("请另选文件名，不能覆盖原图".into());
+                return Err(tr!(ProtectSource).into());
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -414,7 +414,7 @@ fn save_inner(
                 let mut input = fs::File::open(&key.path).map_err(|e| e.to_string())?;
                 let n = io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
                 if n != key.length {
-                    return Err("复制期间源文件大小发生变化".into());
+                    return Err(tr!(SizeChanged).into());
                 }
             }
         }

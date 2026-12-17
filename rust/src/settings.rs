@@ -39,9 +39,9 @@ impl Mode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Sdr => "SDR",
-            Self::Adaptive => "自适应 HDR",
-            Self::Alternate => "完整 HDR",
-            Self::Gain => "增益图",
+            Self::Adaptive => tr!(AdaptiveHdr),
+            Self::Alternate => tr!(FullHdr),
+            Self::Gain => tr!(HdrPreviewModeGainMap),
         }
     }
 
@@ -80,6 +80,7 @@ pub enum Headroom {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preferences {
+    pub language: crate::i18n::Language,
     pub theme: WindowTheme,
     pub loading: Loading,
     pub mode: Mode,
@@ -119,6 +120,7 @@ impl Controls {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            language: Default::default(),
             theme: WindowTheme::System,
             loading: Loading::default(),
             mode: Mode::Adaptive,
@@ -151,6 +153,7 @@ impl Preferences {
         let mut result = Self::default();
         for (key, value) in s.lines().filter_map(|line| line.split_once('=')) {
             match key {
+                "language" => result.language = crate::i18n::Language::parse(value),
                 "theme" => {
                     result.theme = match value {
                         "light" => WindowTheme::Light,
@@ -206,13 +209,14 @@ impl Preferences {
         fs::write(
             &temp,
             format!(
-                "theme={theme}\npreload={preload}\nradius={radius}\nskip_cloud={skip_cloud}\nmode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\npinch={}\n",
+                "theme={theme}\npreload={preload}\nradius={radius}\nskip_cloud={skip_cloud}\nmode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\npinch={}\nlanguage={}\n",
                 self.mode as u8,
                 self.clip,
                 self.inspector,
                 self.wheel_zoom,
                 self.filmstrip,
-                self.pinch
+                self.pinch,
+                self.language.tag()
             ),
         )?;
         fs::rename(temp, path)
@@ -234,6 +238,7 @@ mod tests {
     fn settings_round_trip_and_corrupt_values() {
         let path = std::env::temp_dir().join(format!("hdr-viewer-{}-test.ini", std::process::id()));
         let prefs = Preferences {
+            language: crate::i18n::Language::parse("ja-JP"),
             theme: WindowTheme::Light,
             loading: Loading {
                 preload: false,

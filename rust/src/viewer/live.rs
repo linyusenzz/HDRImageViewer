@@ -186,11 +186,12 @@ impl Viewer {
             }
             Update::Prepared(result) => {
                 self.live.job = None;
-                let (clip, source) = *result.map_err(|s| format!("无法打开动态照片。{s}"))?;
+                let (clip, source) =
+                    *result.map_err(|s| tr!(StatusLivePhotoVideoUnavailable, s))?;
                 self.live.clip = Some(clip);
                 self.live.player = Some(
                     Playback::start(source, !self.live.sound, generation, ctx)
-                        .map_err(|e| format!("无法播放动态照片。{e}"))?,
+                        .map_err(|e| tr!(PlaybackError, e))?,
                 );
             }
             Update::Mute(muted) => {
@@ -215,7 +216,7 @@ impl Viewer {
                         }
                         Err(e) => {
                             self.stop_live()?;
-                            return Err(format!("无法显示动态照片。{e}"));
+                            return Err(tr!(PlaybackError, e));
                         }
                     }
                 }
@@ -223,7 +224,7 @@ impl Viewer {
             Update::Finished => self.stop_live()?,
             Update::Failed(detail) => {
                 self.stop_live()?;
-                return Err(format!("无法播放动态照片。{detail}"));
+                return Err(tr!(PlaybackError, detail));
             }
         }
         Ok(())
@@ -232,11 +233,11 @@ impl Viewer {
     pub(super) fn live_overlay(&self, ctx: &ViewContext<Self>) -> Option<View> {
         let clip = self.live.clip.as_ref()?;
         let label = if self.live.player.is_some() {
-            "停止动态照片"
+            tr!(LivePhotoStop)
         } else if self.live.active() {
-            "取消加载动态照片"
+            tr!(CancelPhoto)
         } else {
-            "播放动态照片"
+            tr!(LivePhotoPlay)
         };
         let circle = |d| {
             Ellipse::new()
@@ -279,19 +280,19 @@ impl Viewer {
                             .children(dots)
                             .vertical_alignment(VerticalAlignment::Center),
                         TextBlock::new()
-                            .text("动态")
+                            .text(tr!(InspectorLabelLive_Text))
                             .font_size(13.)
                             .vertical_alignment(VerticalAlignment::Center),
                     )),
             )
             .on_click(ctx.callback(|()| Message::Action(Action::PlayMotion)))
-            .tooltip(format!("{label} (空格)\n{}", clip.summary()));
+            .tooltip(format!("{label} ({})\n{}", tr!(SpaceKey), clip.summary()));
         let generation = self.live.generation;
         let muted = !self.live.sound;
         let mute_label = if muted {
-            "取消动态照片静音"
+            tr!(UnmutePhoto)
         } else {
-            "动态照片静音"
+            tr!(LivePhotoMute)
         };
         let mute = ToggleButton::new()
             .width(32.)

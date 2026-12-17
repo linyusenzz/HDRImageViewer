@@ -37,12 +37,12 @@ pub fn encode(out: &mut impl Write, mut image: Bitmap, transfer: u8) -> Result<(
     unsafe {
         let pool = (t.JxlThreadParallelRunnerCreate)(ptr::null_mut(), threads);
         if pool.is_null() {
-            return Err("无法创建 JPEG XL 工作线程".into());
+            return Err(tr!(JxlThreads).into());
         }
         let pool = Owned(pool, t.JxlThreadParallelRunnerDestroy);
         let raw = (api.JxlEncoderCreate)(ptr::null_mut());
         if raw.is_null() {
-            return Err("无法创建 JPEG XL 编码器".into());
+            return Err(tr!(JxlEncoder).into());
         }
         let _encoder = Owned(raw, api.JxlEncoderDestroy);
         let check = |code: i32| {
@@ -50,7 +50,8 @@ pub fn encode(out: &mut impl Write, mut image: Bitmap, transfer: u8) -> Result<(
                 Ok(())
             } else {
                 Err(format!(
-                    "JPEG XL 编码失败 ({})",
+                    "JPEG XL · {} ({})",
+                    tr!(EncodeFailed),
                     (api.JxlEncoderGetError)(raw)
                 ))
             }
@@ -77,7 +78,7 @@ pub fn encode(out: &mut impl Write, mut image: Bitmap, transfer: u8) -> Result<(
         check((api.JxlEncoderSetColorEncoding)(raw, &profile))?;
         let frame = (api.JxlEncoderFrameSettingsCreate)(raw, ptr::null_mut());
         if frame.is_null() {
-            return Err("无法创建 JPEG XL 帧".into());
+            return Err(tr!(JxlFrame).into());
         }
         check((api.JxlEncoderFrameSettingsSetOption)(frame, 0, 7))?;
         check((api.JxlEncoderSetFrameDistance)(frame, 1.))?;
@@ -101,7 +102,7 @@ pub fn encode(out: &mut impl Write, mut image: Bitmap, transfer: u8) -> Result<(
             let mut left = buffer.len();
             let status = (api.JxlEncoderProcessOutput)(raw, &mut next, &mut left);
             if left >= buffer.len() && status == 2 {
-                return Err("JPEG XL 编码器没有输出数据".into());
+                return Err(tr!(JxlEmpty).into());
             }
             out.write_all(&buffer[..buffer.len() - left])
                 .map_err(|e| e.to_string())?;

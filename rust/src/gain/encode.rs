@@ -43,7 +43,9 @@ impl Status {
             0
         };
         Err(format!(
-            "增益图编码失败 ({}) {}",
+            "{} · {} ({}) {}",
+            tr!(HdrPreviewModeGainMap),
+            tr!(EncodeFailed),
             self.code,
             String::from_utf8_lossy(&self.detail[..end])
         ))
@@ -84,7 +86,7 @@ pub fn encode(
         || !(1..=16384).contains(&h)
         || image.pixels.len() != w as usize * h as usize * 8
     {
-        return Err("无效的增益图尺寸".into());
+        return Err(tr!(BadGainSize).into());
     }
     let mut owner = Encoder::new()?;
     let (enc, api) = (owner.0, owner.1);
@@ -125,7 +127,7 @@ impl Encoder {
         let api = Api::get()?;
         let enc = unsafe { (api.uhdr_create_encoder)() };
         if enc.is_null() {
-            return Err("无法创建增益图编码器".into());
+            return Err(tr!(GainEncoder).into());
         }
         Ok(Self(enc, api))
     }
@@ -136,13 +138,13 @@ impl Encoder {
             (api.uhdr_encode)(enc).check()?;
             let result = (api.uhdr_get_encoded_stream)(enc)
                 .as_ref()
-                .ok_or("增益图编码器没有返回文件")?;
+                .ok_or(tr!(NoGainData))?;
             if result.data.is_null()
                 || result.size == 0
                 || result.size > result.capacity
                 || result.size > isize::MAX as usize
             {
-                return Err("无效的增益图编码数据".into());
+                return Err(tr!(BadGainData).into());
             }
             Ok(std::slice::from_raw_parts(result.data, result.size))
         }
@@ -167,7 +169,7 @@ pub fn pack_jpeg(
     meta: super::Metadata,
 ) -> Result<(), String> {
     if meta.apple || meta.headroom[0] > meta.headroom[1] {
-        return Err("此增益图不支持保真裁剪".into());
+        return Err(tr!(CannotPreserve).into());
     }
     let mut owner = Encoder::new()?;
     let (enc, api) = (owner.0, owner.1);
@@ -204,8 +206,7 @@ pub fn pack_jpeg(
         (api.uhdr_enc_set_gainmap_image)(enc, &mut second, &mut params).check()?;
     }
     let bytes = owner.finish()?;
-    let (actual, _, _) =
-        super::jpeg_layout(std::io::Cursor::new(bytes)).ok_or("封装后的 JPEG 缺少可用的增益图")?;
+    let (actual, _, _) = super::jpeg_layout(std::io::Cursor::new(bytes)).ok_or(tr!(LostGain))?;
     let same = |a: f32, b: f32| (a - b).abs() < 0.0005;
     if actual.apple
         || actual.use_base != meta.use_base
@@ -222,7 +223,7 @@ pub fn pack_jpeg(
             .zip(meta.params)
             .all(|(a, b)| (0..3).all(|i| same(a[i], b[i])))
     {
-        return Err("封装后的增益图参数或色域与原图不符".into());
+        return Err(tr!(GainMismatch).into());
     }
     out.write_all(bytes).map_err(|e| e.to_string())
 }

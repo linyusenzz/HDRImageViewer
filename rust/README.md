@@ -13,6 +13,10 @@
 
 运行 `.\rust\package-preview.ps1` 可在 `artifacts` 下生成本地测试 ZIP。脚本要求 PowerShell 7.3 或更高版本、完整编解码库和已编译的 OpenEXR 原生桥接库，会新建暂存目录并逐文件验证归档 SHA-256。解压后直接运行 `hdr-image-viewer.exe`。此包依赖已安装的 Windows App Runtime，不含运行库安装程序，未签名。
 
+「更多选项」→「设置」支持跟随系统或选择正式版的 12 种语言。修改后可立即重启并恢复当前图片，或在下次启动时生效。设置保存在 Rust 版独立的 viewer.ini 中。Windows 文件选择器、部分系统控件和编解码库返回的诊断信息可能使用其他语言。
+
+构建时从项目的 `Strings/<语言>/Resources.resw` 读取正式版资源。`rust/strings/languages.txt` 定义顺序，`viewer.txt` 存放 Rust 新增文案，`labels.txt` 从译文生成快捷键及带格式名称的标签。构建会检查每种语言是否缺少条目、占位符是否一致，Rust 编译器会检查调用时的参数数量。预览包无需附带 XML。
+
 指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片或按 0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或在信息栏里更改显示模式，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
 
 左上角出现「动态」时点击或按空格键播放，再按一次停止。每张图默认静音。支持同名 MOV、MP4、M4V，以及 JPEG、HEIC、HEIF 和 AVIF 的内嵌视频。详情面板列出视频来源与可识别的编码参数。需要可用的 Windows 媒体解码器。视频当前按 SDR 显示，播放结束后恢复原图。
@@ -65,6 +69,7 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 
 ```powershell
 .\rust\test-ui.ps1 -Integration .\artifacts\integration-1.0.50
+.\rust\test-languages.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-export.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-batch.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-motion.ps1

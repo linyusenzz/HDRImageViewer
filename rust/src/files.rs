@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{
     Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
     FOS_NOCHANGEDIR, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR};
 
 pub const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jpe", "png", "bmp", "tiff", "tif", "gif", "hdr", "rgbe", "jxr", "hdp", "wdp",
@@ -30,7 +30,7 @@ pub fn supported(path: &Path) -> bool {
 
 /// Called on the WinUI STA. Cancelling the dialog leaves the current image alone.
 pub fn pick(owner: isize) -> Result<Vec<PathBuf>, String> {
-    pick_image(HWND(owner as *mut _)).map_err(|error| format!("无法选择图片：{error}"))
+    pick_image(HWND(owner as *mut _)).map_err(|error| format!("{} · {error}", tr!(PickerError)))
 }
 
 pub fn pick_directory(owner: isize) -> windows::core::Result<Option<PathBuf>> {
@@ -45,7 +45,7 @@ pub fn pick_directory(owner: isize) -> windows::core::Result<Option<PathBuf>> {
                 | FOS_PATHMUSTEXIST
                 | FOS_NOCHANGEDIR,
         )?;
-        dialog.SetTitle(w!("选择输出文件夹"))?;
+        dialog.SetTitle(&HSTRING::from(tr!(OutputFolder)))?;
         if let Err(error) = dialog.Show(Some(HWND(owner as _))) {
             return if error.code() == ERROR_CANCELLED.to_hresult() {
                 Ok(None)
@@ -74,8 +74,9 @@ fn pick_image(owner: HWND) -> windows::core::Result<Vec<PathBuf>> {
                 | FOS_FILEMUSTEXIST
                 | FOS_NOCHANGEDIR,
         )?;
+        let label = HSTRING::from(tr!(ImagesFilter));
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: w!("支持的图片"),
+            pszName: PCWSTR(label.as_ptr()),
             pszSpec: PCWSTR(pattern.as_ptr()),
         }])?;
         if let Err(error) = dialog.Show(Some(owner)) {
@@ -144,15 +145,15 @@ pub fn exif(path: &Path) -> windows::core::Result<String> {
         let store: IPropertyStore =
             SHGetPropertyStoreFromParsingName(&HSTRING::from(path), None, GPS_DEFAULT)?;
         for (name, key) in [
-            ("拍摄时间", PKEY_Photo_DateTaken),
-            ("制造商", PKEY_Photo_CameraManufacturer),
-            ("相机", PKEY_Photo_CameraModel),
-            ("镜头", PKEY_Photo_LensModel),
-            ("光圈", PKEY_Photo_FNumber),
-            ("快门", PKEY_Photo_ExposureTime),
+            (tr!(ExifDateTaken), PKEY_Photo_DateTaken),
+            (tr!(Manufacturer), PKEY_Photo_CameraManufacturer),
+            (tr!(ExifCamera), PKEY_Photo_CameraModel),
+            (tr!(ExifLens), PKEY_Photo_LensModel),
+            (tr!(Aperture), PKEY_Photo_FNumber),
+            (tr!(Shutter), PKEY_Photo_ExposureTime),
             ("ISO", PKEY_Photo_ISOSpeed),
-            ("焦距", PKEY_Photo_FocalLength),
-            ("曝光补偿", PKEY_Photo_ExposureBias),
+            (tr!(Focal), PKEY_Photo_FocalLength),
+            (tr!(ExposureBias), PKEY_Photo_ExposureBias),
         ] {
             let Ok(mut value) = store.GetValue(&key) else {
                 continue;

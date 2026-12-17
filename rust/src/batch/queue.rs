@@ -28,11 +28,11 @@ pub enum State {
 impl State {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Pending => "等待",
-            Self::Running => "导出中",
-            Self::Completed => "已完成",
-            Self::Failed => "失败",
-            Self::Canceled => "已取消",
+            Self::Pending => tr!(BatchStateWaiting),
+            Self::Running => tr!(BatchStateRunning),
+            Self::Completed => tr!(BatchStateCompleted),
+            Self::Failed => tr!(BatchStateFailed),
+            Self::Canceled => tr!(BatchStateCanceled),
         }
     }
 }
@@ -92,7 +92,7 @@ impl Queue {
                 self.items.push(Item {
                     source,
                     state: State::Pending,
-                    detail: "等待导出".into(),
+                    detail: tr!(WaitExport).into(),
                 });
                 self.counts.pending += 1;
             }
@@ -115,7 +115,7 @@ impl Queue {
                 self.counts.adjust(item.state, -1);
                 self.counts.pending += 1;
                 item.state = State::Pending;
-                item.detail = "等待重试".into();
+                item.detail = tr!(WaitRetry).into();
             }
         }
     }
@@ -144,9 +144,9 @@ impl Queue {
                     State::Failed
                 };
                 item.detail = if canceled {
-                    "已取消，未写入文件"
+                    tr!(CancelWrite)
                 } else {
-                    "处理意外中止"
+                    tr!(BatchStateFailed)
                 }
                 .into();
                 self.counts.adjust(item.state, 1);
@@ -222,14 +222,14 @@ impl Names {
     ) -> Result<PathBuf, String> {
         let stem = source
             .file_stem()
-            .ok_or("源文件缺少名称")?
+            .ok_or(tr!(MissingName))?
             .to_string_lossy();
         let ext = match format {
             Some(kind) => kind.extension(),
             None => source
                 .extension()
                 .and_then(|s| s.to_str())
-                .ok_or("源文件缺少扩展名")?,
+                .ok_or(tr!(StatusSaveAsNoExtension))?,
         };
         let next = self
             .0
@@ -237,7 +237,7 @@ impl Names {
             .or_default();
         loop {
             if canceled() {
-                return Err("已取消".into());
+                return Err(tr!(BatchStateCanceled).into());
             }
             *next += 1;
             let suffix = if *next == 1 {
@@ -276,13 +276,13 @@ impl Encoder {
             let r = self.0.as_mut().unwrap();
             let prepared = key
                 .prepare(&r.uploader(), None, canceled)?
-                .ok_or("无法加载图片")?;
+                .ok_or(tr!(BatchStateFailed))?;
             let texture = r.finish(prepared);
             if format.hdr() && !texture.is_hdr() {
-                return Err("这张图片没有可导出的 HDR 数据".into());
+                return Err(tr!(NoHdr).into());
             }
             if canceled() {
-                return Err("已取消".into());
+                return Err(tr!(BatchStateCanceled).into());
             }
             r.select(texture);
             let result = r.batch_output(format);
@@ -340,9 +340,9 @@ pub fn run(
                 index,
                 state: State::Running,
                 detail: if format.is_some() {
-                    "正在解码并导出…"
+                    tr!(Decoding)
                 } else {
-                    "正在复制…"
+                    tr!(Copying)
                 }
                 .into(),
             });
@@ -350,7 +350,7 @@ pub fn run(
                 path.and_then(|p| encoder.export(source, &p, format, &canceled).map(|_| p));
             let (state, detail) = match result {
                 Ok(path) => (State::Completed, path.display().to_string()),
-                Err(_) if canceled() => (State::Canceled, "已取消，未写入文件".to_owned()),
+                Err(_) if canceled() => (State::Canceled, tr!(CancelWrite).to_owned()),
                 Err(e) => (State::Failed, e),
             };
             report(Change {

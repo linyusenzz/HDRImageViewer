@@ -33,14 +33,14 @@ impl Key {
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<Prepared>, String> {
         if cancelled() {
-            return Err("已取消加载".into());
+            return Err(tr!(LoadingCancelled).into());
         }
         if matches!(limit, Some((_, true))) && !files::can_read_background(&self.path) {
             return Ok(None);
         }
         let image = decode::load_with_scratch(&self.path, &device.scratch)?;
         if cancelled() || Self::read(self.path.clone())? != *self {
-            return Err("图片已更改或已取消加载".into());
+            return Err(tr!(ChangedOrCancelled).into());
         }
         if limit.is_some_and(|(available, _)| image.texture_bytes() > available) {
             return Ok(None);

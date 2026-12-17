@@ -96,9 +96,9 @@ impl Viewer {
         };
         let menu = Menu::new(
             [
-                MenuItem::item("fit", "适应窗口 (0)"),
-                MenuItem::item("actual", "实际大小 (Ctrl+1)"),
-                MenuItem::item("fill", "填充窗口"),
+                MenuItem::item("fit", tr!(FitShortcut)),
+                MenuItem::item("actual", tr!(ActualShortcut)),
+                MenuItem::item("fill", tr!(FillCanvas)),
                 MenuItem::separator("sep"),
                 MenuItem::item("25", "25%"),
                 MenuItem::item("50", "50%"),
@@ -125,7 +125,7 @@ impl Viewer {
         let mut tools = vec![
             button(
                 "\u{e9a6}",
-                "适应窗口",
+                tr!(FitCanvas),
                 "ZoomFitButton",
                 Action::Scale(Zoom::Fit),
                 self.magnification != Zoom::Fit,
@@ -133,7 +133,7 @@ impl Viewer {
             DropDownButton::new()
                 .width(104.)
                 .height(32.)
-                .automation_name(format!("缩放 {label}"))
+                .automation_name(format!("{} {label}", tr!(ViewerZoom)))
                 .automation_id("ZoomMenuButton")
                 .content(TextBlock::new().text(label).font_size(12.))
                 .menu(menu),
@@ -142,7 +142,7 @@ impl Viewer {
         if width >= 560. {
             tools.push(button(
                 "\u{e71f}",
-                "缩小 (-)",
+                tr!(ZoomOutShortcut),
                 "ZoomOutButton",
                 Action::Zoom(-1),
                 percentage > 1.01,
@@ -158,7 +158,7 @@ impl Viewer {
                     .value(percentage.clamp(1., 800.) as f64)
                     .vertical_alignment(VerticalAlignment::Center)
                     .automation_id("ZoomSlider")
-                    .automation_name("缩放百分比")
+                    .automation_name(tr!(ZoomPercent))
                     .on_value_changed(ctx.callback(|v: f64| {
                         Message::Action(Action::Scale(Zoom::Pixels(v as f32 / 100.)))
                     }))
@@ -168,16 +168,16 @@ impl Viewer {
         if width >= 560. {
             tools.push(button(
                 "\u{e8a3}",
-                "放大 (+)",
+                tr!(ZoomInShortcut),
                 "ZoomInButton",
                 Action::Zoom(1),
                 percentage < 799.99,
             ));
         }
         let (glyph, label) = if self.chrome.fullscreen() {
-            ("\u{e73f}", "退出全屏 (Esc)")
+            ("\u{e73f}", tr!(ExitFullShortcut))
         } else {
-            ("\u{e740}", "全屏 (F11)")
+            ("\u{e740}", tr!(FullscreenShortcut))
         };
         tools.push(button(
             glyph,

@@ -137,7 +137,7 @@ impl Crop {
                     .background(Color::argb(1, 0, 0, 0)),
                 (0, 0),
                 "CropFrame",
-                "移动裁剪框",
+                tr!(MoveCrop),
             )
             .into(),
         );
@@ -154,14 +154,14 @@ impl Crop {
             }
         }
         for (a, b, id, label) in [
-            (0, -1, "CropTopThumb", "上边"),
-            (0, 1, "CropBottomThumb", "下边"),
-            (-1, 0, "CropLeftThumb", "左边"),
-            (1, 0, "CropRightThumb", "右边"),
-            (-1, -1, "CropTopLeftThumb", "左上角"),
-            (1, -1, "CropTopRightThumb", "右上角"),
-            (-1, 1, "CropBottomLeftThumb", "左下角"),
-            (1, 1, "CropBottomRightThumb", "右下角"),
+            (0, -1, "CropTopThumb", tr!(CropHandleTop)),
+            (0, 1, "CropBottomThumb", tr!(CropHandleBottom)),
+            (-1, 0, "CropLeftThumb", tr!(CropHandleLeft)),
+            (1, 0, "CropRightThumb", tr!(CropHandleRight)),
+            (-1, -1, "CropTopLeftThumb", tr!(CropHandleTopLeft)),
+            (1, -1, "CropTopRightThumb", tr!(CropHandleTopRight)),
+            (-1, 1, "CropBottomLeftThumb", tr!(CropHandleBottomLeft)),
+            (1, 1, "CropBottomRightThumb", tr!(CropHandleBottomRight)),
         ] {
             let px = x + (1. + f64::from(a)) * cw / 2.;
             let py = y + (1. + f64::from(b)) * ch / 2.;
@@ -202,30 +202,30 @@ impl Crop {
         let [x, y, w, h] = self.rect;
         let info = StackPanel::new().spacing(12.).children((
             TextBlock::new()
-                .text("裁剪")
+                .text(tr!(ViewerCommandCrop))
                 .font_size(20.)
                 .font_weight(FontWeight::SEMI_BOLD),
-            caption("拖动裁剪框可移动选区，拖动边缘或四角可调整大小。"),
+            caption(tr!(ViewerCropHint)),
             TextBlock::new()
                 .automation_id("CropSize")
                 .text(format!("{w} × {h} px"))
                 .font_weight(FontWeight::SEMI_BOLD),
-            caption(format!("左侧 {x} px    顶部 {y} px")),
+            caption(tr!(CropOrigin, x, y)),
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.)
                 .children((
                     Button::new()
-                        .content("重置")
+                        .content(tr!(InspectorReset_Content))
                         .automation_id("CropReset")
                         .on_click(ctx.callback(|()| Message::Crop(Update::Reset))),
                     Button::new()
-                        .content("全选")
+                        .content(tr!(SelectAll))
                         .automation_id("CropAll")
                         .on_click(ctx.callback(|()| Message::Crop(Update::All))),
                 )),
             TextBlock::new()
-                .text("输出格式")
+                .text(tr!(OutputFormat))
                 .font_weight(FontWeight::SEMI_BOLD),
             viewer.output_selector(ctx),
         ));
@@ -235,18 +235,18 @@ impl Crop {
             StackPanel::new().spacing(6.).children((
                 TextBlock::new()
                     .automation_id("CropSize")
-                    .text(format!("裁剪   {w} × {h} px"))
+                    .text(format!("{}   {w} × {h} px", tr!(ViewerCommandCrop)))
                     .font_weight(FontWeight::SEMI_BOLD),
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
                     .spacing(8.)
                     .children((
                         Button::new()
-                            .content("重置")
+                            .content(tr!(InspectorReset_Content))
                             .automation_id("CropReset")
                             .on_click(ctx.callback(|()| Message::Crop(Update::Reset))),
                         Button::new()
-                            .content("全选")
+                            .content(tr!(SelectAll))
                             .automation_id("CropAll")
                             .on_click(ctx.callback(|()| Message::Crop(Update::All))),
                         caption(format!("X {x}    Y {y}"))
@@ -262,7 +262,7 @@ impl Crop {
             .children((
                 Button::new()
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .content("取消")
+                    .content(tr!(CropCancel))
                     .automation_id("CancelCropButton")
                     .margin(Thickness::new(0., 0., 4., 0.))
                     .on_click(ctx.callback(|()| Message::Action(Action::Crop))),
@@ -271,7 +271,7 @@ impl Crop {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .margin(Thickness::new(4., 0., 0., 0.))
                     .style(ButtonStyle::Accent)
-                    .content("另存为")
+                    .content(tr!(ContextMenuSaveAs))
                     .automation_id("ApplyCropButton")
                     .on_click(
                         ctx.callback(|()| Message::Action(Action::File(actions::Command::Save))),

@@ -12,9 +12,14 @@ pub(super) fn row(name: &'static str, value: String) -> Grid {
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .children((
-            TextBlock::new().text(name).opacity(0.8),
+            TextBlock::new()
+                .text(name)
+                .text_wrapping(TextWrapping::Wrap)
+                .opacity(0.8),
             TextBlock::new()
                 .text(value)
+                .max_width(172.)
+                .text_wrapping(TextWrapping::Wrap)
                 .grid_column(1)
                 .font_weight(FontWeight::SEMI_BOLD),
         ))
@@ -22,7 +27,11 @@ pub(super) fn row(name: &'static str, value: String) -> Grid {
 
 impl Viewer {
     pub(super) fn inspector(&self, ctx: &ViewContext<Self>) -> View {
-        let tabs = ["详情", "分析", "色域"];
+        let tabs = [
+            tr!(InspectorTabDetails_Text),
+            tr!(InspectorTabAnalysis_Text),
+            tr!(InspectorTabGamut_Text),
+        ];
         let ids = [
             "InspectorDetailsTab",
             "InspectorAnalysisTab",
@@ -34,7 +43,7 @@ impl Viewer {
             .children((
                 SelectorBar::new()
                     .automation_id("InspectorSectionSelector")
-                    .automation_name("详情与分析面板")
+                    .automation_name(tr!(InspectorSectionSelectorName))
                     .items(
                         tabs.into_iter()
                             .enumerate()
@@ -57,11 +66,15 @@ impl Viewer {
                             ))
                         },
                     )),
-                chrome::icon("\u{e711}", "关闭信息面板", "CloseInspectorButton")
-                    .grid_column(1)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .on_click(ctx.callback(|()| Message::Action(Action::Inspector)))
-                    .tooltip("关闭信息面板 (I)"),
+                chrome::icon(
+                    "\u{e711}",
+                    tr!(ViewerCloseInspector),
+                    "CloseInspectorButton",
+                )
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Center)
+                .on_click(ctx.callback(|()| Message::Action(Action::Inspector)))
+                .tooltip(tr!(HideShortcut)),
             ));
         let items = if self.tab == 0 {
             self.details(ctx)
@@ -149,7 +162,7 @@ impl Viewer {
         let mut details = vec![
             View::from(summary),
             group(
-                "文件",
+                tr!(InspectorSectionFile_Header),
                 "FileExpander",
                 true,
                 vec![
@@ -159,29 +172,29 @@ impl Viewer {
                         .font_weight(FontWeight::SEMI_BOLD)
                         .text_trimming(TextTrimming::CharacterEllipsis)
                         .tooltip(file.path.to_string_lossy()),
-                    row("格式", self.format.clone()).into(),
-                    row("解码", self.decoder.clone()).into(),
+                    row(tr!(InspectorLabelFormat_Text), self.format.clone()).into(),
+                    row(tr!(InspectorLabelDecoder_Text), self.decoder.clone()).into(),
                 ],
             ),
             Expander::new()
-                .header("拍摄参数 (EXIF)")
+                .header(tr!(InspectorSectionExifHeader))
                 .automation_id("ExifExpander")
-                .automation_name("拍摄参数 (EXIF)")
+                .automation_name(tr!(InspectorSectionExifHeader))
                 .is_expanded(self.exif_open)
                 .on_is_expanded_changed(ctx.callback(Message::ExifExpanded))
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Stretch)
                 .content(
-                    caption(self.exif.as_deref().unwrap_or("正在读取…"))
+                    caption(self.exif.as_deref().unwrap_or(tr!(ReadingExif)))
                         .is_text_selection_enabled(true),
                 )
                 .into(),
             group(
-                "HDR 信息",
+                tr!(InspectorSectionHdrInfoHeader),
                 "HdrInfoExpander",
                 true,
                 vec![
-                    row("类型", kind.into()).into(),
+                    row(tr!(InspectorSectionHdr_Header), kind.into()).into(),
                     caption(&self.info).is_text_selection_enabled(true).into(),
                     caption(&self.signal).into(),
                 ],
@@ -189,7 +202,7 @@ impl Viewer {
         ];
         if let Some(clip) = &self.live.clip {
             details.push(group(
-                "动态照片",
+                tr!(Photo),
                 "CompanionVideoExpander",
                 true,
                 vec![
@@ -204,7 +217,11 @@ impl Viewer {
             items.push(
                 ComboBox::new()
                     .automation_id("DisplayModeSelector")
-                    .automation_name(format!("显示模式 · {}", mode.label()))
+                    .automation_name(format!(
+                        "{} · {}",
+                        tr!(InspectorSectionDisplayMode_Header),
+                        mode.label()
+                    ))
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .items_source(
                         Mode::ALL
@@ -219,10 +236,14 @@ impl Viewer {
             if mode == Mode::Adaptive {
                 items.push(
                     ComboBox::new()
-                        .header("峰值亮度来源")
-                        .automation_name("峰值亮度来源")
+                        .header(tr!(PeakSource))
+                        .automation_name(tr!(PeakSource))
                         .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .items_source(["跟随系统", "手动设置", "模拟全屏亮度限制 (ABL)"])
+                        .items_source([
+                            tr!(SettingsThemeSystem),
+                            tr!(HdrHeadroomManualOverride),
+                            tr!(HdrHeadroomAblSimulation),
+                        ])
                         .selected_index(c.headroom as usize)
                         .on_selection_changed(
                             ctx.callback(|i| Message::Action(Action::Headroom(i))),
@@ -234,19 +255,22 @@ impl Viewer {
                         StackPanel::new()
                             .spacing(4.)
                             .children((
-                                row("目标峰值", format!("{:.0} 尼特", c.target())),
+                                row(
+                                    tr!(InspectorTargetHeadroom),
+                                    format!("{:.0} {}", c.target(), tr!(Nits)),
+                                ),
                                 Slider::new()
                                     .minimum(100.)
                                     .maximum(4000.)
                                     .step_frequency(10.)
                                     .value(c.target() as f64)
-                                    .automation_name("目标峰值（尼特）")
+                                    .automation_name(tr!(TargetNits))
                                     .on_value_changed(ctx.callback(|v: f64| {
                                         Message::Action(Action::Target(Some(v as f32)))
                                     })),
                                 Button::new()
-                                    .content("恢复屏幕峰值")
-                                    .automation_name("恢复屏幕峰值")
+                                    .content(tr!(InspectorResetToPeak))
+                                    .automation_name(tr!(InspectorResetToPeak))
                                     .on_click(
                                         ctx.callback(|()| Message::Action(Action::Target(None))),
                                     ),
@@ -255,7 +279,7 @@ impl Viewer {
                     );
                 }
                 if c.headroom == Headroom::Abl {
-                    items.push(caption("按可见区域的平均亮度模拟持续发光限制。").into());
+                    items.push(caption(tr!(AblHelp)).into());
                 }
             }
             if mode.uses_white() {
@@ -265,12 +289,12 @@ impl Viewer {
                     StackPanel::new()
                         .spacing(4.)
                         .children((
-                            row("参考白", format!("{nits:.0} 尼特")),
+                            row(tr!(White), format!("{nits:.0} {}", tr!(Nits))),
                             ToggleSwitch::new()
-                                .automation_name("自定义参考白")
+                                .automation_name(tr!(InspectorCustomWhiteNits))
                                 .is_on(c.white_nits.is_some())
-                                .off_content("自动")
-                                .on_content("自定义")
+                                .off_content(tr!(SdrWhiteAuto))
+                                .on_content(tr!(Override))
                                 .on_toggled(ctx.callback(move |on: bool| {
                                     Message::Action(Action::White(
                                         on.then_some(reference.clamp(80., 600.)),
@@ -286,7 +310,7 @@ impl Viewer {
                             .maximum(600.)
                             .step_frequency(1.)
                             .value(nits as f64)
-                            .automation_name("参考白（尼特）")
+                            .automation_name(tr!(WhiteNits))
                             .on_value_changed(
                                 ctx.callback(|v: f64| {
                                     Message::Action(Action::White(Some(v as f32)))
@@ -299,19 +323,19 @@ impl Viewer {
         }
         if self.hdr {
             let label = if self.has_gain {
-                "切换增益图模式"
+                tr!(ToggleGain)
             } else {
-                "切换 HDR 模式"
+                tr!(ToggleHdr)
             };
             items.push(
                 Button::new()
-                    .content("切换显示模式 (G)")
+                    .content(tr!(ModeShortcut))
                     .automation_name(label)
                     .on_click(ctx.callback(|()| Message::Action(Action::GainMode)))
                     .into(),
             );
             details.push(group(
-                "显示模式",
+                tr!(InspectorSectionDisplayMode_Header),
                 "DisplayModeExpander",
                 true,
                 std::mem::take(&mut items),
@@ -319,41 +343,41 @@ impl Viewer {
         }
         items.push(
             ToggleSwitch::new()
-                .header("色域映射")
-                .automation_name("裁剪色域")
+                .header(tr!(SettingsColorGamutMappingModeSelector_Header))
+                .automation_name(tr!(GamutClip))
                 .is_on(c.prefs.clip)
-                .off_content("保留宽色域")
-                .on_content("裁剪负值")
+                .off_content(tr!(WideGamut))
+                .on_content(tr!(ClipNegative))
                 .on_toggled(ctx.callback(|clip| Message::Action(Action::Clip(clip))))
                 .into(),
         );
         let output = if !self.display_known {
-            "未读取"
+            tr!(WorkspaceGainMapNotProbed)
         } else if screen.hdr {
-            "HDR 已开启"
+            tr!(HdrOn)
         } else {
             "SDR"
         };
         let nits = |v: f32| {
             if v > 0. {
-                format!("{:.0} 尼特", v * 80.)
+                format!("{:.0} {}", v * 80., tr!(Nits))
             } else {
-                "未报告".into()
+                tr!(UnknownDisplay).into()
             }
         };
         let mut facts = vec![
-            View::from(row("当前屏幕", output.into())),
-            row("SDR 白点", nits(screen.white)).into(),
+            View::from(row(tr!(Monitor), output.into())),
+            row(tr!(SdrWhite), nits(screen.white)).into(),
         ];
         if screen.hdr {
-            facts.push(row("峰值亮度", nits(screen.peak)).into());
-            facts.push(row("全屏持续亮度", nits(screen.sustained)).into());
+            facts.push(row(tr!(HistogramPeakLuminance_Text), nits(screen.peak)).into());
+            facts.push(row(tr!(Sustained), nits(screen.sustained)).into());
         }
         facts.push(
             Button::new()
                 .style(ButtonStyle::Subtle)
-                .content("重新检测屏幕")
-                .automation_name("重新检测屏幕")
+                .content(tr!(DetectDisplay))
+                .automation_name(tr!(DetectDisplay))
                 .on_click(ctx.callback(|()| Message::Action(Action::Refresh)))
                 .into(),
         );
@@ -367,16 +391,21 @@ impl Viewer {
         );
         items.push(
             ToggleSwitch::new()
-                .header("鼠标滚轮")
-                .automation_name("滚轮缩放")
+                .header(tr!(SettingsMouseWheelBehaviorSelector_Header))
+                .automation_name(tr!(WheelZoom))
                 .is_enabled(self.wheel.is_some())
                 .is_on(c.prefs.wheel_zoom)
-                .off_content("翻图")
-                .on_content("缩放")
+                .off_content(tr!(TurnPage))
+                .on_content(tr!(ViewerZoom))
                 .on_toggled(ctx.callback(|zoom| Message::Action(Action::WheelZoom(zoom))))
                 .into(),
         );
-        details.push(group("显示设置", "DisplaySettingsExpander", true, items));
+        details.push(group(
+            tr!(DisplaySettings),
+            "DisplaySettingsExpander",
+            true,
+            items,
+        ));
         details
     }
 }

@@ -14,5 +14,6 @@ JPEG、HEIC、AVIF 的增益图导出会从 HDR 画面重新生成 Display P3 �
 SDR PNG 和 16 位 SDR TIFF 支持透明度，其他转换格式将透明区域合成到黑底。转换为其他格式不会保留原增益图、EXIF 和动态片段。
 Delete 确认后删除原文件，能否恢复取决于所在位置。测试请用副本。
 
-此预览版暂未包含正式版的全部功能。多语言和文件关联等仍有缺口。
+「更多选项」→「设置」中可以跟随系统或选择 12 种界面语言。切换后选择「立即重启」会重新打开当前图片。系统对话框和部分控件仍跟随 Windows 语言。
+此预览版尚未注册文件关联。动态照片的视频当前以 SDR 播放。
 项目及第三方声明见 LICENSE、THIRD_PARTY_NOTICES.md、encoders\x64\licenses 和 rust-licenses。

@@ -114,7 +114,7 @@ fn check(status: i32) -> Result<(), String> {
     if status == 0 {
         Ok(())
     } else {
-        Err(format!("JPEG XL 解码失败 ({status})"))
+        Err(format!("JPEG XL · {} ({status})", tr!(DecodeFailed)))
     }
 }
 
@@ -199,7 +199,7 @@ fn decode_stream(bytes: &[u8], map: bool, scratch: &Scratch) -> Result<(Image, C
         });
         let raw = (api.JxlDecoderCreate)(ptr::null_mut());
         if raw.is_null() {
-            return Err("无法创建 JPEG XL 解码器".into());
+            return Err(tr!(JxlDecoder).into());
         }
         let decoder = Owned(raw, api.JxlDecoderDestroy);
         if let (Some(t), Some(pool)) = (threads, &runner) {
@@ -237,7 +237,7 @@ fn decode_stream(bytes: &[u8], map: bool, scratch: &Scratch) -> Result<(Image, C
                     let mut size = 0;
                     check((api.JxlDecoderImageOutBufferSize)(raw, &format, &mut size))?;
                     if size != count * bpp {
-                        return Err("JPEG XL 输出长度无效".into());
+                        return Err(tr!(JxlLength).into());
                     }
                     let data = if format.kind == U8 {
                         let mut out = vec![0u8; size];
@@ -261,7 +261,12 @@ fn decode_stream(bytes: &[u8], map: bool, scratch: &Scratch) -> Result<(Image, C
                     check((api.JxlDecoderSetImageOutBuffer)(raw, &format, data, size))?;
                 }
                 FULL => break,
-                status => return Err(format!("JPEG XL 帧不完整 ({status})")),
+                status => {
+                    return Err(format!(
+                        "JPEG XL · {} · JXL_DEC_FULL_IMAGE ({status})",
+                        tr!(MissingData)
+                    ));
+                }
             }
         }
     }
@@ -269,7 +274,7 @@ fn decode_stream(bytes: &[u8], map: bool, scratch: &Scratch) -> Result<(Image, C
         Image {
             width: info.width,
             height: info.height,
-            pixels: pixels.ok_or("JPEG XL 缺少像素")?,
+            pixels: pixels.ok_or(tr!(JxlPixels))?,
         },
         color,
     ))
@@ -280,7 +285,7 @@ pub fn decode(path: &Path, scratch: &Scratch) -> Result<Image, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
     if len > LIMIT {
-        return Err("JPEG XL 文件超过预览限制".into());
+        return Err(tr!(JxlLimit).into());
     }
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(LIMIT)

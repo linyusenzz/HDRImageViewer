@@ -118,7 +118,7 @@ impl Viewer {
                             Message::Tools(Update::Poll(v)),
                         ));
                     }
-                    Err(e) => t.error = Some(format!("无法读取预览。请缩小窗口后重试。{e}")),
+                    Err(e) => t.error = Some(format!("{} {e}", tr!(PreviewError))),
                 }
             }
             Update::Poll(v) if t.version == v => {
@@ -143,7 +143,7 @@ impl Viewer {
                     }
                     Err(e) => {
                         t.pending = None;
-                        t.error = Some(format!("分析失败。{e}"));
+                        t.error = Some(format!("{} · {e}", tr!(AnalysisError)));
                     }
                 }
             }
@@ -157,8 +157,14 @@ impl Viewer {
                     .as_ref()
                     .and_then(|s| s.sample(x / self.viewport.0, y / self.viewport.1))
                     .map(|([px, py], [r, g, b], lum)| {
-                        format!(
-                            "预览像素 ({px}, {py}) · {lum:.2} 尼特\nscRGB  {r:.3}  {g:.3}  {b:.3}"
+                        tr!(
+                            SampleValues,
+                            px,
+                            py,
+                            format_args!("{lum:.2}"),
+                            format_args!("{r:.3}"),
+                            format_args!("{g:.3}"),
+                            format_args!("{b:.3}")
                         )
                     })
                     .unwrap_or_default();
@@ -179,7 +185,7 @@ impl Viewer {
             .capture_pointer_on_press(true)
             .margin(Thickness::new(center - 16., 0., 0., 0.))
             .automation_id("ComparisonDivider")
-            .automation_name("拖动分屏线")
+            .automation_name(tr!(AnalysisComparisonSlider))
             .on_pointer_moved(move |p: PointerEventInfo| {
                 if p.is_left_button_pressed {
                     _ = sender.send(Message::Tools(Update::Position(
@@ -235,9 +241,9 @@ impl Viewer {
         let t = &self.tools;
         let gamut = self.tab == 2;
         let title = if gamut {
-            "色度分布"
+            tr!(GamutDistributionTitle_Text)
         } else {
-            "亮度分析"
+            tr!(ToolbarViewerTools)
         };
         let mut items = vec![View::from(
             Grid::new()
@@ -247,10 +253,10 @@ impl Viewer {
                         .text(title)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .vertical_alignment(VerticalAlignment::Center),
-                    chrome::icon("\u{e72c}", "刷新亮度分析", "RefreshAnalysisButton")
+                    chrome::icon("\u{e72c}", tr!(HistogramRefresh), "RefreshAnalysisButton")
                         .grid_column(1)
                         .on_click(ctx.callback(|()| Message::Tools(Update::Refresh)))
-                        .tooltip("刷新分析结果"),
+                        .tooltip(tr!(GamutRefreshToolTip)),
                 )),
         )];
         if let Some(snapshot) = &t.snapshot {
@@ -265,27 +271,39 @@ impl Viewer {
                     .stretch(Stretch::Uniform)
                     .height(if gamut { 288. } else { 126. })
                     .automation_name(if gamut {
-                        "CIE 1931 xy 色度图"
+                        tr!(GamutDiagramDescription)
                     } else {
-                        "亮度与 RGB 直方图"
+                        tr!(LumaChart)
                     })
                     .into(),
             );
             if gamut {
-                items.push(caption("CIE 1931 xy · 白色 sRGB、青色 Display P3、绿色 BT.2020。暖色亮点表示预览像素分布。").into());
-                items.push(row("有效色度样本", snapshot.physical.to_string()).into());
+                items.push(caption(tr!(GamutKey)).into());
+                items.push(row(tr!(ValidChroma), snapshot.physical.to_string()).into());
             } else {
-                items.push(caption("亮度 (0–10,000 尼特) / RGB 通道分布").into());
-                items.push(row("平均亮度", format!("{:.2} 尼特", snapshot.mean)).into());
-                items.push(row("峰值亮度", format!("{:.2} 尼特", snapshot.peak)).into());
+                items.push(caption(tr!(LumaScale)).into());
+                items.push(
+                    row(
+                        tr!(HistogramAvgLuminance_Text),
+                        format!("{:.2} {}", snapshot.mean, tr!(Nits)),
+                    )
+                    .into(),
+                );
+                items.push(
+                    row(
+                        tr!(HistogramPeakLuminance_Text),
+                        format!("{:.2} {}", snapshot.peak, tr!(Nits)),
+                    )
+                    .into(),
+                );
             }
             items.push(
-                caption(format!("已分析 {} 个预览像素", snapshot.count))
+                caption(tr!(AnalysisPixelCountFormat, snapshot.count))
                     .automation_id("AnalysisSummary")
                     .into(),
             );
         } else {
-            items.push(caption(t.error.as_deref().unwrap_or("正在分析预览…")).into());
+            items.push(caption(t.error.as_deref().unwrap_or(tr!(AnalysisAnalyzingPreview))).into());
         }
         if gamut {
             return items;
@@ -306,7 +324,7 @@ impl Viewer {
         items.push(
             toggle(
                 "LuminanceHeatmapToggle",
-                "亮度热图",
+                tr!(AnalysisLuminanceHeatmap),
                 t.heatmap,
                 Update::Heat,
             )
@@ -340,7 +358,7 @@ impl Viewer {
                     )
                 })
                 .collect::<Vec<_>>();
-            items.push(caption("亮度范围（尼特）").into());
+            items.push(caption(tr!(HeatScale)).into());
             items.push(
                 Grid::new()
                     .columns([GridLength::STAR; 2])
@@ -352,7 +370,7 @@ impl Viewer {
         items.push(
             toggle(
                 "ComparisonToggle",
-                "分屏对比",
+                tr!(AnalysisSplitScreenText_Text),
                 t.split.is_some(),
                 Update::Compare,
             )
@@ -372,7 +390,7 @@ impl Viewer {
                         Button::new()
                             .style(ButtonStyle::Subtle)
                             .grid_column(1)
-                            .content("居中")
+                            .content(tr!(AnalysisCenterComparison_Content))
                             .automation_id("CenterComparisonButton")
                             .on_click(ctx.callback(|()| Message::Tools(Update::Position(0.5)))),
                     ))
@@ -381,7 +399,7 @@ impl Viewer {
             items.push(
                 Slider::new()
                     .automation_id("ComparisonSlider")
-                    .automation_name("对比位置")
+                    .automation_name(tr!(AnalysisComparisonSlider))
                     .minimum(0.)
                     .maximum(100.)
                     .value((v * 100.) as f64)
@@ -394,7 +412,7 @@ impl Viewer {
         }
         items.push(
             TextBlock::new()
-                .text("像素取样")
+                .text(tr!(AnalysisPixelSamplingTitle_Text))
                 .font_weight(FontWeight::SEMI_BOLD)
                 .into(),
         );
@@ -405,7 +423,7 @@ impl Viewer {
                 .corner_radius(4.)
                 .content(
                     caption(if t.probe.is_empty() {
-                        "将指针移到图片上查看亮度与颜色。"
+                        tr!(PixelSampleInstruction)
                     } else {
                         &t.probe
                     })
@@ -414,8 +432,7 @@ impl Viewer {
                 )
                 .into(),
         );
-        items
-            .push(caption("数值来自当前显示模式下的渲染预览，随缩放、平移和屏幕设置变化。").into());
+        items.push(caption(tr!(HistogramSubtitle_Text)).into());
         items
     }
 }

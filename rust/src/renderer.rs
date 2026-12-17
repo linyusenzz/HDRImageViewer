@@ -145,7 +145,7 @@ impl Texture {
 
     pub fn format_name(&self, extension: &str) -> String {
         let suffix = match self.encoding {
-            _ if self.has_gain() => " 增益图",
+            _ if self.has_gain() => tr!(GainSuffix),
             Encoding::Unorm { transfer: 3., .. } => " PQ",
             Encoding::Unorm { transfer: 2., .. } => " HLG",
             _ => "",
@@ -155,18 +155,18 @@ impl Texture {
 
     pub fn info(&self) -> String {
         let format = if self.gain.is_some() {
-            "增益图".into()
+            tr!(HdrPreviewModeGainMap).into()
         } else {
             match self.encoding {
-                Encoding::ScRgb => "线性 scRGB".into(),
-                Encoding::Half { .. } => "16 bit · 线性 HDR".into(),
+                Encoding::ScRgb => tr!(LinearScRgb).into(),
+                Encoding::Half { .. } => tr!(LinearHdr).into(),
                 Encoding::Unorm { bits, transfer, .. } => {
                     let kind = if transfer == 3.0 {
                         "PQ"
                     } else if transfer == 2.0 {
                         "HLG"
                     } else if transfer >= 4.0 {
-                        "线性"
+                        tr!(Linear)
                     } else {
                         "SDR"
                     };
@@ -183,14 +183,14 @@ impl Texture {
             (
                 gain.meta.base_gamut,
                 if gain.meta.apple {
-                    "Apple 增益图"
+                    tr!(AppleGain)
                 } else {
-                    "增益图"
+                    tr!(HdrPreviewModeGainMap)
                 },
             )
         } else {
             match self.encoding {
-                Encoding::Half { gamut, .. } => (gamut, "线性"),
+                Encoding::Half { gamut, .. } => (gamut, tr!(Linear)),
                 Encoding::Unorm {
                     gamut, transfer, ..
                 } => (
@@ -199,11 +199,11 @@ impl Texture {
                         1 => "BT.709",
                         2 => "HLG",
                         3 => "PQ",
-                        4 | 5 => "线性",
+                        4 | 5 => tr!(Linear),
                         _ => "SDR",
                     },
                 ),
-                Encoding::ScRgb => (0., "线性 scRGB"),
+                Encoding::ScRgb => (0., tr!(LinearScRgb)),
                 _ => (0., "sRGB"),
             }
         };

@@ -9,7 +9,7 @@ pub(super) fn write(output: &mut impl Write, image: Bitmap) -> io::Result<()> {
         || count > (u32::MAX - IMAGE) as u64 / 12
         || count * 16 != image.pixels.len() as u64
     {
-        return Err(io::Error::other("浮点 TIFF 像素缓冲区无效"));
+        return Err(io::Error::other(tr!(TiffBuffer)));
     }
     // One little-endian directory, followed by two triples of SHORT
     // values, two RATIONALs and a single contiguous RGB strip.

@@ -31,9 +31,9 @@ impl Batch {
     fn queue_header(&self, ctx: &ViewContext<Self>) -> Grid {
         let count = self.queue.items.len();
         let hint = if count == 0 {
-            "尚未添加图片".to_owned()
+            tr!(BatchExportFileCountNone).to_owned()
         } else {
-            format!("{count} 张图片")
+            tr!(BatchExportFileCountFormat, count)
         };
         let icon = |glyph: &'static str, id: &'static str, name: &'static str| {
             Button::new()
@@ -52,7 +52,7 @@ impl Batch {
             .children((
                 Button::new()
                     .automation_id("AddFilesButton")
-                    .automation_name("添加图片")
+                    .automation_name(tr!(BatchExportAddToolTip))
                     .is_enabled(!self.busy())
                     .content(
                         StackPanel::new()
@@ -63,25 +63,25 @@ impl Batch {
                                     .glyph("\u{e710}")
                                     .font_size(12.)
                                     .vertical_alignment(VerticalAlignment::Center),
-                                TextBlock::new().text("添加"),
+                                TextBlock::new().text(tr!(BatchExportAdd_Text)),
                             )),
                     )
                     .on_click(ctx.callback(|()| Message::Add))
-                    .tooltip("添加图片"),
-                icon("\u{e74d}", "RemoveButton", "移除选中项")
+                    .tooltip(tr!(BatchExportAddToolTip)),
+                icon("\u{e74d}", "RemoveButton", tr!(BatchExportRemoveToolTip))
                     .is_enabled(!self.busy() && !self.selected.is_empty())
                     .on_click(ctx.callback(|()| Message::Remove))
-                    .tooltip("移除选中项 (Delete)"),
-                icon("\u{e894}", "ClearButton", "清空队列")
+                    .tooltip(tr!(RemoveShortcut)),
+                icon("\u{e894}", "ClearButton", tr!(BatchExportClearToolTip))
                     .is_enabled(!self.busy() && count > 0)
                     .on_click(ctx.callback(|()| Message::Clear))
-                    .tooltip("清空队列"),
+                    .tooltip(tr!(BatchExportClearToolTip)),
             ));
         Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .children((
                 StackPanel::new().spacing(4.).children((
-                    heading("待导出图片"),
+                    heading(tr!(BatchExportPendingImages_Text)),
                     caption(hint).automation_id("FileCountText"),
                 )),
                 actions,
@@ -155,9 +155,9 @@ impl Batch {
             .horizontal_content_alignment(HorizontalAlignment::Stretch)
             .automation_id(format!("QueueItem{}", index + 1))
             .automation_name(format!(
-                "{}{} · {label}",
-                if selected { "已选择 " } else { "" },
-                name
+                "{}{}{name} · {label}",
+                if selected { tr!(Selected) } else { "" },
+                if selected { " " } else { "" }
             ))
             .content(
                 Border::new()
@@ -200,8 +200,9 @@ impl Batch {
                         .glyph("\u{eb9f}")
                         .font_size(40.)
                         .opacity(0.5),
-                    strong("从几张图片开始").horizontal_alignment(HorizontalAlignment::Center),
-                    caption("点击添加，可一次选择多张图片"),
+                    strong(tr!(BatchExportEmptyTitle_Text))
+                        .horizontal_alignment(HorizontalAlignment::Center),
+                    caption(tr!(BatchExportEmptySubtitle_Text)),
                 ))
                 .into();
         }
@@ -227,7 +228,7 @@ impl Batch {
             .element_ref(&self.scroll)
             .grid_row(1)
             .automation_id("QueueList")
-            .automation_name("导出队列")
+            .automation_name(tr!(BatchExportQueueList))
             .content_orientation(ScrollingContentOrientation::Vertical)
             .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
             .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
@@ -240,26 +241,30 @@ impl Batch {
             .directory
             .as_deref()
             .map(|p| p.to_string_lossy())
-            .unwrap_or("选择文件夹".into());
+            .unwrap_or(tr!(BatchExportSelectFolder_Text).into());
         let folder_text = self
             .directory
             .as_deref()
             .and_then(|p| p.file_name())
             .map(|leaf| leaf.to_string_lossy());
         let note = match FORMATS[self.format].1 {
-            Some(ExportFormat::Gain(..)) => "Display P3 基础图和单色增益图。",
-            Some(ExportFormat::Pq(Codec::Avif | Codec::Heic)) => "10 位 PQ，BT.2020 色彩。",
-            Some(ExportFormat::Pq(_)) => "16 位 PQ，BT.2020 色彩。",
-            Some(ExportFormat::Hlg(..)) => "16 位 HLG，BT.2020 色彩，1000 尼特参考峰值。",
+            Some(ExportFormat::Gain(..)) => tr!(BatchGainHint),
+            Some(ExportFormat::Pq(Codec::Avif | Codec::Heic)) => tr!(BatchPq10),
+            Some(ExportFormat::Pq(_)) => tr!(BatchFormatNotePq),
+            Some(ExportFormat::Hlg(..)) => tr!(BatchHlg),
             Some(ExportFormat::Jxr | ExportFormat::Exr | ExportFormat::FloatTiff) => {
-                "保留线性浮点数据，适合后期处理。"
+                tr!(BatchFormatNoteFloat)
             }
-            Some(_) => "适合分享。HDR 将转换为 SDR。",
-            None => "复制完整原文件，不重新编码。",
+            Some(_) => tr!(BatchFormatNoteSdr),
+            None => tr!(BatchFormatNoteOriginal),
         };
         let selector = ComboBox::new()
             .automation_id("FormatSelector")
-            .automation_name(format!("格式 · {}", FORMATS[self.format].0))
+            .automation_name(format!(
+                "{} · {}",
+                tr!(BatchExportFormat_Header),
+                FORMATS[self.format].0
+            ))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .is_enabled(!self.busy())
             .items_source(FORMATS.iter().map(|item| item.0))
@@ -267,7 +272,7 @@ impl Batch {
             .on_selection_changed(ctx.callback(Message::Format));
         let folder = Button::new()
             .automation_id("FolderButton")
-            .automation_name("选择输出文件夹")
+            .automation_name(tr!(OutputFolder))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .horizontal_content_alignment(HorizontalAlignment::Stretch)
             .padding(12.)
@@ -288,41 +293,51 @@ impl Batch {
             .on_click(ctx.callback(|()| Message::Folder))
             .tooltip(&*path);
         let panel: Vec<View> = vec![
-            heading("导出设置").into(),
+            heading(tr!(BatchExportSettings_Text)).into(),
             StackPanel::new()
                 .spacing(8.)
-                .children((TextBlock::new().text("格式"), selector))
+                .children((
+                    TextBlock::new().text(tr!(BatchExportFormat_Header)),
+                    selector,
+                ))
                 .into(),
             caption(note).automation_id("FormatNoteText").into(),
             StackPanel::new()
                 .spacing(8.)
-                .children((strong("保存到"), folder))
+                .children((strong(tr!(BatchExportSaveTo_Text)), folder))
                 .into(),
             StackPanel::new()
                 .spacing(8.)
                 .children((
-                    strong("文件命名"),
+                    strong(tr!(BatchExportNaming_Text)),
                     TextBlock::new()
-                        .text("原文件名-export")
+                        .text(tr!(BatchExportPatternExample_Text))
                         .font_family("Consolas")
                         .opacity(0.72),
-                    caption("重名时自动编号，不覆盖原图。"),
+                    caption(tr!(BatchExportNamingTip_Text)),
                 ))
                 .into(),
             Button::new()
                 .style(ButtonStyle::Subtle)
                 .padding(0.)
-                .content(TextBlock::new().text("导出说明").foreground(if self.light() {
-                    Color::argb(255, 0, 92, 157)
-                } else {
-                    Color::argb(255, 141, 220, 252)
-                }))
+                .content(
+                    TextBlock::new()
+                        .text(tr!(BatchExportHelpButton_Content))
+                        .foreground(if self.light() {
+                            Color::argb(255, 0, 92, 157)
+                        } else {
+                            Color::argb(255, 141, 220, 252)
+                        }),
+                )
                 .automation_id("BatchExportHelpButton")
-                .automation_name("导出说明")
+                .automation_name(tr!(BatchExportHelpButton_Content))
                 .horizontal_alignment(HorizontalAlignment::Left)
-                .flyout_with(Flyout::rich(TextBlock::new()
-                    .text("单张失败后继续导出。关闭窗口会取消剩余任务。SDR 使用固定色调映射，不跟随查看器曝光。转换格式后不保留 EXIF 和动态片段。")
-                    .text_wrapping(TextWrapping::Wrap).max_width(280.))),
+                .flyout_with(Flyout::rich(
+                    TextBlock::new()
+                        .text(tr!(BatchHelp))
+                        .text_wrapping(TextWrapping::Wrap)
+                        .max_width(280.),
+                )),
         ];
         Border::new()
             .width(300.)
@@ -343,19 +358,19 @@ impl Batch {
         let total = self.queue.items.len();
         let counts = &self.queue.counts;
         let mut summary = if self.scan.is_some() {
-            "正在添加图片…".into()
+            tr!(Adding).into()
         } else if let Some(error) = &self.notice {
             error.clone()
         } else if total == 0 {
-            "准备就绪".into()
+            tr!(BatchExportReady).into()
         } else {
-            format!("完成 {} / {total}", counts.completed)
+            tr!(BatchExportProgressFormat, counts.completed, total)
         };
         if counts.failed > 0 {
-            summary += &format!(" · {} 项失败", counts.failed);
+            summary += &tr!(BatchExportFailedSuffix, counts.failed);
         }
         if counts.canceled > 0 {
-            summary += &format!(" · {} 项取消", counts.canceled);
+            summary += &tr!(BatchExportCanceledSuffix, counts.canceled);
         }
         let mut buttons = Vec::<View>::new();
         let mut rows = Vec::<View>::new();
@@ -366,9 +381,9 @@ impl Batch {
                     .automation_id("CancelButton")
                     .is_enabled(!canceling)
                     .content(if canceling {
-                        "正在取消…"
+                        tr!(Canceling)
                     } else {
-                        "取消"
+                        tr!(CropCancel)
                     })
                     .on_click(ctx.callback(|()| Message::Cancel))
                     .into(),
@@ -376,7 +391,7 @@ impl Batch {
             rows.push(
                 ProgressBar::new()
                     .automation_id("QueueProgress")
-                    .automation_name("导出进度")
+                    .automation_name(tr!(ExportProgress))
                     .minimum(0.)
                     .maximum(total.max(1) as f64)
                     .value(counts.finished() as f64)
@@ -388,7 +403,7 @@ impl Batch {
                 buttons.push(
                     Button::new()
                         .automation_id("RetryButton")
-                        .content("重试未完成")
+                        .content(tr!(BatchExportRetry_Content))
                         .is_enabled(!self.busy() && self.directory.is_some())
                         .on_click(ctx.callback(|()| Message::Retry))
                         .into(),
@@ -399,7 +414,7 @@ impl Batch {
                     .style(ButtonStyle::Accent)
                     .automation_id("StartButton")
                     .min_width(112.)
-                    .content("开始导出")
+                    .content(tr!(BatchExportStart_Content))
                     .on_click(ctx.callback(|()| Message::Start))
                     .is_enabled(!self.busy() && self.directory.is_some() && counts.pending > 0)
                     .into(),
@@ -435,7 +450,7 @@ impl Batch {
     pub(super) fn window(&self, ctx: &mut ViewContext<Self>) -> View {
         ctx.window_visuals(self.visuals.clone().theme(self.theme));
         ctx.on_color_scheme(ctx.callback(Message::Scheme));
-        ctx.window_title(TITLE);
+        ctx.window_title(tr!(BatchExportTitle));
         let list = Grid::new()
             .margin(24.)
             .rows([GridLength::Auto, GridLength::STAR])
@@ -466,7 +481,7 @@ impl Batch {
         if !self.busy() {
             body = body
                 .drop_policy(DragDropPolicy::new().storage_items(
-                    DragDropAction::new(DragDropOperation::Copy).caption("添加到导出队列"),
+                    DragDropAction::new(DragDropOperation::Copy).caption(tr!(DropToAdd)),
                 ))
                 .on_drop(ctx.callback(|data| {
                     Message::Drop(match data {
@@ -481,7 +496,9 @@ impl Batch {
             Grid::new()
                 .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
                 .children((
-                    TitleBar::new().title(TITLE).automation_id("BatchTitleBar"),
+                    TitleBar::new()
+                        .title(tr!(BatchExportTitle))
+                        .automation_id("BatchTitleBar"),
                     content,
                     self.footer(ctx),
                 )),

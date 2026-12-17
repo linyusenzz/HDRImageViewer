@@ -23,8 +23,6 @@ use std::{
 };
 use windows_reactor::*;
 
-const TITLE: &str = "批量导出";
-
 #[derive(Default)]
 pub struct Handle(Rc<Registration>);
 #[derive(Clone)]
@@ -32,6 +30,7 @@ struct Owner(Weak<Registration>);
 #[derive(Default)]
 struct Registration {
     opening: Cell<bool>,
+    busy: Cell<bool>,
     sender: RefCell<Option<LocalSender<Message>>>,
 }
 impl Drop for Registration {
@@ -53,12 +52,12 @@ impl Handle {
         }
         self.0.opening.set(true);
         let policy = WindowPolicy::new()
-            .title(TITLE)
+            .title(tr!(BatchExportTitle))
             .client_size(880., 720.)
             .minimum_client_size(710., 440.);
         if !ctx.open_window_with_policy::<Batch>(Owner(Rc::downgrade(&self.0)), policy) {
             self.0.opening.set(false);
-            return Err("无法打开批量导出窗口".into());
+            return Err(tr!(BatchError).into());
         }
         Ok(())
     }
@@ -69,6 +68,10 @@ impl Handle {
             .as_ref()
             .is_some_and(|sender| sender.send(msg))
     }
+    pub fn busy(&self) -> bool {
+        self.0.busy.get()
+    }
+
     pub fn theme(&self, theme: WindowTheme) {
         _ = self.send(Message::Theme(theme));
     }
@@ -125,6 +128,7 @@ struct Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.0.upgrade() {
+            owner.busy.set(false);
             owner.sender.take();
         }
         if let Some(task) = self.scan.take() {
@@ -156,32 +160,35 @@ enum Message {
     Done(bool),
 }
 
-const FORMATS: &[(&str, Option<ExportFormat>)] = &[
-    ("PNG · SDR 预览", Some(ExportFormat::Png)),
-    ("JPEG · SDR 预览", Some(ExportFormat::Jpeg)),
-    (
-        "JPEG · Ultra HDR 增益图",
-        Some(ExportFormat::Gain(GainCodec::Jpeg, false)),
-    ),
-    ("PNG · HDR PQ", Some(ExportFormat::Pq(Codec::Png))),
-    ("PNG · HDR HLG", Some(ExportFormat::Hlg(Codec::Png, 1000))),
-    ("TIFF · 浮点 HDR", Some(ExportFormat::FloatTiff)),
-    ("OpenEXR", Some(ExportFormat::Exr)),
-    ("保留原格式", None),
-    (
-        "HEIC · Gain Map",
-        Some(ExportFormat::Gain(GainCodec::Heic, false)),
-    ),
-    (
-        "AVIF · Gain Map",
-        Some(ExportFormat::Gain(GainCodec::Avif, false)),
-    ),
-    ("JPEG XL HDR PQ (.jxl)", Some(ExportFormat::Pq(Codec::Jxl))),
-    ("AVIF HDR PQ (.avif)", Some(ExportFormat::Pq(Codec::Avif))),
-    ("HEIC HDR PQ (.heic)", Some(ExportFormat::Pq(Codec::Heic))),
-    ("JPEG XR HDR (.jxr)", Some(ExportFormat::Jxr)),
-    ("TIFF · 16 位 SDR", Some(ExportFormat::Tiff)),
-];
+type FormatList = [(&'static str, Option<ExportFormat>); 15];
+static FORMATS: std::sync::LazyLock<FormatList> = std::sync::LazyLock::new(|| {
+    [
+        (tr!(BatchFormatSdrPng), Some(ExportFormat::Png)),
+        (tr!(BatchFormatSdrJpeg), Some(ExportFormat::Jpeg)),
+        (
+            tr!(BatchFormatGainMapJpeg),
+            Some(ExportFormat::Gain(GainCodec::Jpeg, false)),
+        ),
+        ("PNG · HDR PQ", Some(ExportFormat::Pq(Codec::Png))),
+        ("PNG · HDR HLG", Some(ExportFormat::Hlg(Codec::Png, 1000))),
+        (tr!(BatchFormatHdrTiff), Some(ExportFormat::FloatTiff)),
+        ("OpenEXR", Some(ExportFormat::Exr)),
+        (tr!(BatchFormatOriginal), None),
+        (
+            "HEIC · Gain Map",
+            Some(ExportFormat::Gain(GainCodec::Heic, false)),
+        ),
+        (
+            "AVIF · Gain Map",
+            Some(ExportFormat::Gain(GainCodec::Avif, false)),
+        ),
+        ("JPEG XL HDR PQ (.jxl)", Some(ExportFormat::Pq(Codec::Jxl))),
+        ("AVIF HDR PQ (.avif)", Some(ExportFormat::Pq(Codec::Avif))),
+        ("HEIC HDR PQ (.heic)", Some(ExportFormat::Pq(Codec::Heic))),
+        ("JPEG XR HDR (.jxr)", Some(ExportFormat::Jxr)),
+        (tr!(BatchTiff), Some(ExportFormat::Tiff)),
+    ]
+});
 
 impl Batch {
     fn busy(&self) -> bool {
@@ -206,14 +213,17 @@ impl Batch {
     }
     fn add(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
-            self.notice = Some("没有找到支持的图片".into());
+            self.notice = Some(tr!(NoInput).into());
             return;
         }
         self.notice = None;
         self.queue.add(paths);
     }
     fn start(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
-        let dir = self.directory.clone().ok_or("请先选择输出文件夹。")?;
+        let dir = self
+            .directory
+            .clone()
+            .ok_or(tr!(BatchExportSelectFolderPrompt))?;
         let jobs = self.queue.jobs();
         if jobs.is_empty() {
             return Ok(());
@@ -284,7 +294,7 @@ impl Batch {
                 if let Some(run) = self.run.take() {
                     self.queue.finish(run.cancel.load(Ordering::Acquire));
                     if !success {
-                        self.notice = Some("批量导出中断，可重试未完成的文件。".into());
+                        self.notice = Some(tr!(BatchInterrupted).into());
                     }
                 }
             }
@@ -301,7 +311,7 @@ impl Batch {
             _ if self.busy() => {}
             Message::Add => {
                 if !ctx.run_window(|window| Message::Added(files::pick(window.as_raw() as isize))) {
-                    return Err("无法打开文件选择器".into());
+                    return Err(tr!(PickerError).into());
                 }
             }
             Message::Added(paths) => {
@@ -316,7 +326,7 @@ impl Batch {
                         files::pick_directory(window.as_raw() as isize).map_err(|e| e.to_string()),
                     )
                 }) {
-                    return Err("无法选择输出文件夹".into());
+                    return Err(tr!(FolderError).into());
                 }
             }
             Message::Picked(dir) => {
@@ -392,6 +402,9 @@ impl Component for Batch {
     fn update(&mut self, msg: Message, ctx: &ComponentContext<Self>) {
         if let Err(e) = self.handle(msg, ctx) {
             self.notice = Some(e);
+        }
+        if let Some(owner) = self.owner.0.upgrade() {
+            owner.busy.set(self.busy());
         }
     }
     fn view(&self, _: &Owner, ctx: &mut ViewContext<Self>) -> View {

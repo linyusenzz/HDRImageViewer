@@ -69,6 +69,10 @@ impl FileActions {
             Message::File(Update::FinishClose),
         ));
     }
+    pub(super) fn busy(&self) -> bool {
+        self.busy
+    }
+
     pub fn modal(&self) -> bool {
         self.dialog.is_some()
     }
@@ -88,13 +92,13 @@ impl Viewer {
     pub(super) fn context_menu(&self, ctx: &ViewContext<Self>) -> Menu {
         Menu::new(
             [
-                MenuItem::item("save", "另存为…    Ctrl+S"),
-                MenuItem::item("copy", "复制图像    Ctrl+C"),
-                MenuItem::item("path", "复制路径    Ctrl+Shift+C"),
-                MenuItem::item("show", "在文件资源管理器中显示    Ctrl+E"),
+                MenuItem::item("save", tr!(SaveMenu)),
+                MenuItem::item("copy", tr!(CopyMenu)),
+                MenuItem::item("path", tr!(CopyPathMenu)),
+                MenuItem::item("show", tr!(RevealMenu)),
                 MenuItem::separator("separator"),
-                MenuItem::item("info", "文件信息    I"),
-                MenuItem::item("delete", "删除    Delete"),
+                MenuItem::item("info", tr!(InfoMenu)),
+                MenuItem::item("delete", tr!(DeleteMenu)),
             ],
             ctx.callback(|key: windows_reactor::Key| {
                 Message::Action(Action::File(match key.as_str().unwrap_or_default() {
@@ -142,27 +146,23 @@ impl Viewer {
         let check =
             CheckBox::new()
                 .automation_id("ExportAutoGainWeight")
-                .content("自动计算 Gain-map 重建强度")
+                .content(tr!(SaveAsDialogAutoGainMapWeight))
                 .is_checked(auto)
                 .on_is_checked_changed(ctx.callback(|v: Option<bool>| {
                     Message::File(Update::AutoWeight(v.unwrap_or(false)))
                 }));
         let detail: View = if auto {
-            inspector::caption(format!(
-                "自动参考 {:.0}%（匹配当前预览）",
-                value.weight * 100.
-            ))
-            .into()
+            inspector::caption(tr!(AutoPercent, format_args!("{:.0}", value.weight * 100.))).into()
         } else {
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
                 .children((
-                    inspector::caption("Gain-map 重建强度 (%)")
+                    inspector::caption(tr!(SaveAsDialogGainMapWeight))
                         .vertical_alignment(VerticalAlignment::Center),
                     NumberBox::new()
                         .grid_column(1)
                         .automation_id("ExportGainWeightBox")
-                        .automation_name("Gain-map 重建强度 (%)")
+                        .automation_name(tr!(SaveAsDialogGainMapWeight))
                         .minimum(0.)
                         .maximum(100.)
                         .small_change(5.)
@@ -185,7 +185,7 @@ impl Viewer {
         let t = self.file_actions.format;
         let selector = ComboBox::new()
             .automation_id("ExportFormatSelector")
-            .automation_name(format!("输出格式 · {}", t.label()))
+            .automation_name(format!("{} · {}", tr!(OutputFormat), t.label()))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .items_source(self.formats().iter().copied().map(ExportFormat::label))
             .selected_index(t.index())
@@ -193,24 +193,15 @@ impl Viewer {
         if t == ExportFormat::Preserve && self.crop.is_some() {
             return StackPanel::new()
                 .spacing(6.)
-                .children((
-                    selector,
-                    inspector::caption(
-                        "基础图与增益图分别裁剪，重新压缩 JPEG，保留原映射参数和色彩配置。",
-                    ),
-                ))
+                .children((selector, inspector::caption(tr!(PreserveNote))))
                 .into();
         }
         if let ExportFormat::Gain(_, rgb) = t {
             let mode = ComboBox::new()
                 .automation_id("ExportGainMapMode")
-                .automation_name(if rgb {
-                    "增益图模式 · RGB"
-                } else {
-                    "增益图模式 · 单色"
-                })
+                .automation_name(if rgb { tr!(GainRgb) } else { tr!(GainMono) })
                 .horizontal_alignment(HorizontalAlignment::Stretch)
-                .items_source(["单色 Gain-map", "RGB Gain-map"])
+                .items_source([tr!(CropUltraHdrMonochrome), tr!(SaveAsGainMapRgb)])
                 .selected_index(usize::from(rgb))
                 .on_selection_changed(ctx.callback(|i| Message::File(Update::GainMode(i))));
             return StackPanel::new()
@@ -224,7 +215,7 @@ impl Viewer {
         let field = NumberBox::new()
             .grid_column(1)
             .automation_id("ExportHlgPeakBox")
-            .automation_name("HLG 峰值（尼特）")
+            .automation_name(tr!(HlgPeak))
             .minimum(400.)
             .maximum(1000.)
             .small_change(100.)
@@ -235,8 +226,7 @@ impl Viewer {
         let peak_row = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .children((
-                inspector::caption("HLG 峰值（尼特）")
-                    .vertical_alignment(VerticalAlignment::Center),
+                inspector::caption(tr!(HlgPeak)).vertical_alignment(VerticalAlignment::Center),
                 field,
             ));
         StackPanel::new()
@@ -248,7 +238,7 @@ impl Viewer {
         let dialog = ContentDialog::new()
             .is_open(self.file_actions.modal() && self.file_actions.closing.is_none())
             .default_button(ContentDialogButton::Close)
-            .close_button_text("取消")
+            .close_button_text(tr!(CropCancel))
             .on_closed(ctx.callback(|result| Message::File(Update::Closed(result))));
         let Some((key, command)) = &self.file_actions.dialog else {
             return dialog;
@@ -256,58 +246,57 @@ impl Viewer {
         let name = key.path.file_name().unwrap_or_default().to_string_lossy();
         if *command == Command::Delete {
             dialog
-                .title(format!("删除“{name}”？"))
-                .primary_button_text("删除")
+                .title(tr!(DeleteDialogTitleFormat, name))
+                .primary_button_text(tr!(ContextMenuDelete))
                 .content(
                     TextBlock::new()
-                        .text(format!(
-                            "将删除以下原文件。能否从回收站恢复取决于所在位置。\n\n{}",
-                            key.path.display()
-                        ))
+                        .text(format!("{}\n\n{}", tr!(DeleteWarning), key.path.display()))
                         .text_wrapping(TextWrapping::Wrap),
                 )
         } else {
             let button = match self.file_actions.format {
-                ExportFormat::Tiff | ExportFormat::FloatTiff => "导出 TIFF",
-                ExportFormat::Exr => "导出 EXR",
-                ExportFormat::Jxr => "导出 JXR",
-                ExportFormat::Pq(Codec::Jxl) | ExportFormat::Hlg(Codec::Jxl, _) => "导出 JXL",
-                ExportFormat::Pq(Codec::Avif) | ExportFormat::Hlg(Codec::Avif, _) => "导出 AVIF",
-                ExportFormat::Pq(Codec::Heic) | ExportFormat::Hlg(Codec::Heic, _) => "导出 HEIC",
-                ExportFormat::Gain(GainCodec::Avif, _) => "导出 AVIF",
-                ExportFormat::Gain(GainCodec::Heic, _) => "导出 HEIC",
-                ExportFormat::Preserve => "保真另存为",
-                ExportFormat::Jpeg | ExportFormat::Gain(GainCodec::Jpeg, _) => "导出 JPEG",
-                _ => "导出 PNG",
+                ExportFormat::Tiff | ExportFormat::FloatTiff => tr!(ExportTiff),
+                ExportFormat::Exr => tr!(ExportExr),
+                ExportFormat::Jxr => tr!(ExportJxr),
+                ExportFormat::Pq(Codec::Jxl) | ExportFormat::Hlg(Codec::Jxl, _) => tr!(ExportJxl),
+                ExportFormat::Pq(Codec::Avif) | ExportFormat::Hlg(Codec::Avif, _) => {
+                    tr!(ExportAvif)
+                }
+                ExportFormat::Pq(Codec::Heic) | ExportFormat::Hlg(Codec::Heic, _) => {
+                    tr!(ExportHeic)
+                }
+                ExportFormat::Gain(GainCodec::Avif, _) => tr!(ExportAvif),
+                ExportFormat::Gain(GainCodec::Heic, _) => tr!(ExportHeic),
+                ExportFormat::Preserve => tr!(SaveGain),
+                ExportFormat::Jpeg | ExportFormat::Gain(GainCodec::Jpeg, _) => tr!(ExportJpeg),
+                _ => tr!(ExportPng),
             };
             let note = match self.file_actions.format {
-                ExportFormat::Preserve => "完整复制原 JPEG 和增益图，不重新编码。",
+                ExportFormat::Preserve => tr!(KeepOriginal),
                 ExportFormat::Gain(..) => {
-                    "Display P3（自动色调映射）。将根据当前 HDR 图像重新生成增益图。"
+                    tr!(MakeGain)
                 }
-                ExportFormat::Png => "8 位 sRGB，保留透明度。",
-                ExportFormat::Tiff => "16 位 sRGB，保留透明度。",
-                ExportFormat::Jpeg => "8 位 sRGB，透明区域合成到黑底。",
+                ExportFormat::Png => tr!(NotePng),
+                ExportFormat::Tiff => tr!(NoteTiff),
+                ExportFormat::Jpeg => tr!(NoteJpeg),
                 ExportFormat::Jxr | ExportFormat::Exr => {
-                    "16 位半精度浮点，线性 scRGB，透明区域合成到黑底。"
+                    tr!(NoteHalf)
                 }
-                ExportFormat::FloatTiff => "32 位浮点，线性 scRGB，透明区域合成到黑底。",
-                ExportFormat::Pq(Codec::Avif | Codec::Heic) => "10 位 BT.2020 PQ，不保留透明度。",
+                ExportFormat::FloatTiff => tr!(NoteFloat),
+                ExportFormat::Pq(Codec::Avif | Codec::Heic) => tr!(NotePq10),
                 ExportFormat::Hlg(Codec::Avif | Codec::Heic, _) => {
-                    "10 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。"
+                    tr!(NoteHlg10)
                 }
-                ExportFormat::Pq(_) => "16 位 BT.2020 PQ，不保留透明度。",
+                ExportFormat::Pq(_) => tr!(NotePq16),
                 ExportFormat::Hlg(..) => {
-                    "16 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。"
+                    tr!(NoteHlg16)
                 }
             };
             let preserve = self.file_actions.format == ExportFormat::Preserve;
             let message = if preserve {
                 name.to_string()
             } else {
-                format!(
-                    "{name}\n\n原文件副本保留图像和元数据。转换格式使用原图尺寸，不保留原始元数据。"
-                )
+                format!("{name}\n\n{}", tr!(CopyNote))
             };
             let description = TextBlock::new()
                 .text(message)
@@ -316,8 +305,8 @@ impl Viewer {
             fields.extend(self.strength_selector(ctx));
             fields.push(inspector::caption(note).into());
             dialog
-                .title("导出图片")
-                .primary_button_text(if preserve { "" } else { "原文件副本" })
+                .title(tr!(ExportImage))
+                .primary_button_text(if preserve { "" } else { tr!(OriginalCopy) })
                 .secondary_button_text(button)
                 .content(StackPanel::new().spacing(12.).children(fields))
         }
@@ -345,12 +334,12 @@ impl Viewer {
             }
             Command::Info => return self.handle(Message::Action(Action::Inspector), ctx),
             Command::Path => {
-                file::copy_path(&key.path).map_err(|e| format!("复制路径失败。{e}"))?;
-                self.file_actions.notify(ctx, "已复制文件路径");
+                file::copy_path(&key.path)
+                    .map_err(|e| tr!(StatusCopyPathFailedFormat, key.path.display(), e))?;
+                self.file_actions.notify(ctx, tr!(PathCopied));
             }
-            Command::Reveal => {
-                file::reveal(&key.path).map_err(|e| format!("无法在资源管理器中显示。{e}"))?
-            }
+            Command::Reveal => file::reveal(&key.path)
+                .map_err(|e| format!("{} · {e}", tr!(ContextMenuShowInExplorer)))?,
             Command::Copy => {
                 // For common SDR files the original stream also preserves alpha.
                 let direct = !self.hdr
@@ -374,7 +363,7 @@ impl Viewer {
                 ctx.spawn_background(move |_| {
                     Message::File(Update::Copied(
                         file::image_package(&key.path, bitmap)
-                            .map_err(|e| format!("复制图像失败。{e}")),
+                            .map_err(|e| tr!(StatusCopyImageFailedFormat, key.path.display(), e)),
                     ))
                 });
             }
@@ -402,7 +391,7 @@ impl Viewer {
             .filter(|t| *t != ExportFormat::Preserve || rect.is_some());
         self.file_actions.busy = ctx.run_window(move |window| {
             let result = file::choose_destination(window.as_raw() as isize, &key.path, format)
-                .map_err(|e| format!("无法选择保存位置。{e}"));
+                .map_err(|e| tr!(StatusSaveAsFailedFormat, key.path.display(), e));
             Message::File(Update::Picked(key, rect, result))
         });
     }
@@ -493,7 +482,7 @@ impl Viewer {
                     || self.loading
                     || self.crop.as_ref().map(|crop| crop.rect) != rect
                 {
-                    return Err("当前图片已更改，已取消导出".into());
+                    return Err(tr!(FileChanged).into());
                 }
                 let image = if let (Some(ExportFormat::Preserve), Some(area)) = (dest.format, rect)
                 {
@@ -533,22 +522,23 @@ impl Viewer {
             }
             Update::Saved(cropped, result) => {
                 self.file_actions.busy = false;
-                result.map_err(|e| format!("导出失败。{e}"))?;
+                result.map_err(|e| format!("{} · {e}", tr!(ExportError)))?;
                 if cropped.is_some() && self.current == cropped && self.crop.is_some() {
                     self.toggle_crop(ctx)?;
                 }
-                self.file_actions.notify(ctx, "已保存图片");
+                self.file_actions.notify(ctx, tr!(Saved));
             }
             Update::Copied(result) => {
                 self.file_actions.busy = false;
                 let copy = result?;
-                file::publish(&copy.package).map_err(|e| format!("无法写入剪贴板。{e}"))?;
+                file::publish(&copy.package)
+                    .map_err(|e| format!("{} · {e}", tr!(ClipboardError)))?;
                 self.file_actions.stream = copy.stream;
-                self.file_actions.notify(ctx, "已复制图像");
+                self.file_actions.notify(ctx, tr!(ImageCopied));
             }
             Update::Deleted(key, result) => {
                 self.file_actions.busy = false;
-                result.map_err(|e| format!("删除失败。{e}"))?;
+                result.map_err(|e| tr!(StatusDeleteFailedFormat, key.path.display(), e))?;
                 self.after_delete(ctx, key)?;
             }
         }

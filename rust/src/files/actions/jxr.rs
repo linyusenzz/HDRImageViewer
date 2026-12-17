@@ -36,7 +36,8 @@ fn compressed(image: Bitmap) -> WinResult<IStream> {
 
 pub(super) fn write(out: &mut impl Write, image: Bitmap) -> Result<(), String> {
     let _apt = Apartment::enter().map_err(|e| e.to_string())?;
-    let stream = compressed(image).map_err(|e| format!("JPEG XR 半精度浮点编码失败 ({e})"))?;
+    let stream =
+        compressed(image).map_err(|e| format!("JPEG XR · FP16 · {} ({e})", tr!(EncodeFailed)))?;
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
         let mut read = 0;

@@ -1,0 +1,12 @@
+zh-CN|中文（简体）
+en-US|English
+ru-RU|Русский
+de-DE|Deutsch
+fr-FR|Français
+es-ES|Español
+it-IT|Italiano
+pt-BR|Português (Brasil)
+ja-JP|日本語
+ko-KR|한국어
+pl-PL|Polski
+uk-UA|Українська
