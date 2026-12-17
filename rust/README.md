@@ -66,7 +66,11 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 ```powershell
 .\rust\test-ui.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-export.ps1 -Integration .\artifacts\integration-1.0.50
+.\rust\test-batch.ps1 -Integration .\artifacts\integration-1.0.50
+.\rust\test-motion.ps1
 ```
+
+批量和动态照片测试还需要本地 FFmpeg。四个脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
 
 下列可选测试需要本地样图。缓存测试用两张按文件名自然排序时相邻的 BT.2020 10 位不透明测试图。单独运行 `bench::decode_and_upload` 时可以将 `HDR_VIEWER_BENCH_INPUT` 设为分号分隔的其他图片路径。
 

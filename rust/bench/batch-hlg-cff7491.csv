@@ -1,0 +1,5 @@
+"Build","Round","Format","Count","ElapsedMs","PeakWorkingSetMiB","SampledWorkingSetMiB","SampledPrivateMiB","MaxEncoders","Samples","OutputBytes"
+"official","1","HLG","16","3697.6","1175.98","1142.75","1162.48","0","113","29634288"
+"rust","1","HLG","16","825.39","770.39","711.77","1219.31","0","27","5815280"
+"rust","2","HLG","16","808.46","772.92","761.11","1230.8","0","27","5815280"
+"official","2","HLG","16","3514.04","1179.23","1140.04","1153.09","0","108","29634288"
