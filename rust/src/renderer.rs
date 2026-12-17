@@ -240,9 +240,15 @@ pub struct Uploader {
 pub struct Prepared {
     // Return a buffer only on delivery, so a cancelled upload can't leave
     // a spare allocation behind after the window's idle timer fires.
-    pub spare: Option<Vec<u16>>,
+    spare: Option<Vec<u16>>,
     texture: Texture,
     commands: Option<ID3D11CommandList>,
+}
+
+impl Prepared {
+    pub fn needs_cleanup(&self) -> bool {
+        self.spare.is_some() || self.texture.bytes >= 8 * 1024 * 1024
+    }
 }
 
 struct Scene {
@@ -421,9 +427,16 @@ impl Renderer {
         }
     }
 
-    #[cfg(test)]
+    // Flush pending uploads and release driver-internal staging allocations
+    // only when idle. DXGI retains the active texture and views across Trim.
+    pub fn trim_idle(&self) {
+        if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
+            self.flush();
+            unsafe { device.Trim() };
+        }
+    }
+
     pub fn flush(&self) {
-        // Match the C# comparison harness outside of the timed interval.
         unsafe {
             self.context.Flush();
         }
@@ -947,6 +960,27 @@ mod tests {
     }
     fn red(r: &Renderer) -> f32 {
         half(first_pixel(r).unwrap()[0])
+    }
+
+    #[test]
+    fn idle_trim_preserves_display_and_reusable_views() {
+        let mut r = reference_renderer(2, 1);
+        let upload = |value: f32| Image {
+            width: 2,
+            height: 1,
+            pixels: Pixels::ScRgb(vec![[value, value, value, 1.]; 2]),
+        };
+        r.load(&upload(1.)).unwrap();
+        let first = readback(&r).unwrap();
+        let second = r.uploader().prepare(&upload(3.)).unwrap();
+        let waiting = r.finish(second);
+        r.trim_idle();
+        assert_eq!(first, readback(&r).unwrap());
+        let previous = r.select(waiting).unwrap();
+        assert!((red(&r) - 3.).abs() < 0.01);
+        r.trim_idle();
+        r.select(previous);
+        assert_eq!(first, readback(&r).unwrap());
     }
 
     #[test]

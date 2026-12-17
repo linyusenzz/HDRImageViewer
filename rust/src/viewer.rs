@@ -107,6 +107,7 @@ pub struct Viewer {
     navigation: navigation::Navigation,
     wheel: Option<wheel::Subscription>,
     idle: Option<ComponentTimer>,
+    last_draw: Option<std::time::Instant>,
     settle_jump: Option<ComponentTimer>,
     worker: Option<(Key, ComponentTask)>,
     requested: Option<Key>,
@@ -151,6 +152,7 @@ impl Viewer {
                 None
             };
             renderer.draw(zoom)?;
+            self.last_draw = Some(std::time::Instant::now());
             self.tools.dirty = true;
         }
         Ok(())
@@ -702,13 +704,29 @@ impl Viewer {
                 }
             }
             Message::ReleaseScratch => {
+                self.idle = None;
                 if let Some(r) = &self.renderer {
                     r.scratch.release();
+                    let drawing = self
+                        .last_draw
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1));
+                    if self.worker.is_some()
+                        || self.loading
+                        || drawing
+                        || self.settle_jump.is_some()
+                    {
+                        // Do not trim in the middle of a gesture, decode or presentation.
+                        self.idle = Some(ctx.set_timeout(
+                            std::time::Duration::from_secs(1),
+                            Message::ReleaseScratch,
+                        ));
+                    } else {
+                        r.trim_idle();
+                    }
                 }
-                self.idle = None;
             }
             Message::Ready(key, result) => {
-                if matches!(&result,Ok(Some(item)) if item.spare.is_some()) {
+                if matches!(&result,Ok(Some(item)) if item.needs_cleanup()) {
                     self.idle = Some(
                         ctx.set_timeout(std::time::Duration::from_secs(2), Message::ReleaseScratch),
                     );
