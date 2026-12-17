@@ -1,6 +1,7 @@
 mod actions;
 mod analysis;
 mod chrome;
+mod crop;
 mod filmstrip;
 mod inspector;
 mod navigation;
@@ -22,6 +23,7 @@ pub const TITLE: &str = "HDR Image Viewer · Rust";
 #[derive(Clone, Copy)]
 pub enum Action {
     Open,
+    Crop,
     File(actions::Command),
     Step(i32),
     Reload,
@@ -45,6 +47,7 @@ pub enum Action {
 
 pub enum Message {
     Window(isize),
+    Crop(crop::Update),
     File(actions::Update),
     Size(WindowSize),
     OutputChanged,
@@ -115,6 +118,7 @@ pub struct Viewer {
     tab: usize,
     tools: analysis::Tools,
     chrome: chrome::Chrome,
+    crop: Option<crop::Crop>,
     file_actions: actions::FileActions,
     error: Option<String>,
     loading: bool,
@@ -129,8 +133,12 @@ impl Viewer {
         let zoom = self.zoom();
         if let Some(renderer) = &mut self.renderer {
             renderer.controls = self.controls;
-            renderer.set_heatmap(self.tools.heatmap);
-            renderer.split = self.tools.split;
+            renderer.set_heatmap(self.tools.heatmap && self.crop.is_none());
+            renderer.split = if self.crop.is_none() {
+                self.tools.split
+            } else {
+                None
+            };
             renderer.draw(zoom)?;
             self.tools.dirty = true;
         }
@@ -243,7 +251,8 @@ impl Viewer {
     }
 
     fn strip_visible(&self) -> bool {
-        !self.chrome.fullscreen()
+        self.crop.is_none()
+            && !self.chrome.fullscreen()
             && self.controls.prefs.filmstrip
             && self.strip.album.paths.len() > 1
     }
@@ -372,6 +381,20 @@ impl Viewer {
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match message {
+            Message::Crop(update) => {
+                if let Some(crop) = &mut self.crop {
+                    crop.change(update, self.viewport);
+                }
+            }
+            Message::Action(Action::Crop) if !self.loading && !self.chrome.fullscreen() => {
+                self.toggle_crop(ctx)?
+            }
+            Message::Action(Action::Escape) if self.crop.is_some() => self.toggle_crop(ctx)?,
+            Message::Action(Action::File(actions::Command::Save)) if self.crop.is_some() => {
+                self.save_crop(ctx)
+            }
+            Message::Action(_) | Message::Drag(_) | Message::Wheel(..) | Message::Selected(_)
+                if self.crop.is_some() => {}
             Message::File(update) => self.update_file(ctx, update)?,
             Message::Action(Action::File(command)) => self.command(ctx, command)?,
             Message::Tools(update) => self.update_analysis(ctx, update)?,
@@ -975,13 +998,16 @@ impl Component for Viewer {
             .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(None)))
             .on_double_tapped(action(Action::Scale(Zoom::Fit)));
 
-        let scene = self.navigation.overlay(canvas, ctx);
-        let mut content = vec![if loaded {
+        let scene = self.navigation.overlay(canvas, ctx, self.crop.is_none());
+        let mut content = vec![if loaded && self.crop.is_none() {
             scene.menu(self.context_menu(ctx))
         } else {
             scene
         }];
-        if loaded {
+        if let Some(crop) = &self.crop {
+            content.push(crop.overlay(ctx, self.viewport));
+            content.push(crop.panel(ctx, self.chrome.wide()));
+        } else if loaded {
             if let Some(position) = self.tools.split {
                 content.push(self.divider(ctx, position));
             }

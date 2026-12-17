@@ -98,6 +98,7 @@ pub(super) fn icon(glyph: &'static str, label: &'static str, id: &'static str) -
 impl Viewer {
     pub(super) fn inspector_visible(&self) -> bool {
         self.current.is_some()
+            && self.crop.is_none()
             && !self.chrome.fullscreen()
             && if self.chrome.wide() {
                 self.controls.prefs.inspector
@@ -138,11 +139,15 @@ impl Viewer {
                 .on_click(action(command))
         };
         let loaded = self.current.is_some();
-        let commands = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(3.)
-            .automation_id("ViewerCommandBar")
-            .children((
+        let cropping = self.crop.is_some();
+        let mut primary = Vec::new();
+        let mut overflow = Vec::new();
+        // The native TitleBar reserves space on both sides of the content
+        // for the caption buttons. Retain Open, Info and the overflow menu at
+        // minimum width. Crop mode always exposes an exit and save button.
+        let compact = self.chrome.width < 565. || (wide && self.chrome.width < 735.);
+        if !compact || !cropping {
+            primary.push(
                 command(
                     "\u{e8e5}",
                     "打开",
@@ -151,7 +156,28 @@ impl Viewer {
                     Action::Open,
                     false,
                 )
+                .is_enabled(!cropping)
                 .tooltip("打开图片 (Ctrl+O)"),
+            );
+        }
+        if !compact || cropping {
+            primary.push(
+                command(
+                    "\u{e7a8}",
+                    if cropping { "退出裁剪" } else { "裁剪" },
+                    "TopCropButton",
+                    "裁剪",
+                    Action::Crop,
+                    cropping,
+                )
+                .is_enabled(loaded)
+                .tooltip(if cropping {
+                    "退出裁剪 (Esc)"
+                } else {
+                    "裁剪"
+                }),
+            );
+            primary.push(
                 command(
                     "\u{e74e}",
                     "导出",
@@ -162,11 +188,25 @@ impl Viewer {
                 )
                 .is_enabled(loaded)
                 .tooltip("另存为 (Ctrl+S)"),
+            );
+        } else if loaded {
+            overflow.extend([
+                MenuItem::item("crop", "裁剪"),
+                MenuItem::item("save", "另存为 (Ctrl+S)"),
+            ]);
+        }
+        if !compact {
+            primary.push(
                 Border::new()
                     .width(1.)
                     .height(22.)
                     .margin(Thickness::xy(3., 0.))
-                    .background(Color::argb(42, 255, 255, 255)),
+                    .background(Color::argb(42, 255, 255, 255))
+                    .into(),
+            );
+        }
+        if !compact || !cropping {
+            primary.push(
                 command(
                     "\u{e946}",
                     "信息",
@@ -175,8 +215,12 @@ impl Viewer {
                     Action::Inspector,
                     self.inspector_visible(),
                 )
-                .is_enabled(loaded)
+                .is_enabled(loaded && !cropping)
                 .tooltip("切换详情栏 (I)"),
+            );
+        }
+        if !compact {
+            primary.push(
                 command(
                     "\u{e9d9}",
                     "分析",
@@ -185,25 +229,43 @@ impl Viewer {
                     Action::Analysis,
                     false,
                 )
-                .is_enabled(loaded)
+                .is_enabled(loaded && !cropping)
                 .tooltip("亮度分析与 HDR 对比"),
-                icon("\u{e712}", "更多选项", "ViewerMoreButton").menu(Menu::new(
-                    [
-                        MenuItem::item("reload", "刷新 (F5)"),
-                        MenuItem::item("filmstrip", "胶片栏 (B)"),
-                        MenuItem::item("mode", "切换显示模式 (G)"),
-                        MenuItem::item("fullscreen", "全屏 (F11)"),
-                    ],
-                    ctx.callback(|key: windows_reactor::Key| {
-                        Message::Action(match key.as_str().unwrap_or_default() {
-                            "filmstrip" => Action::Filmstrip,
-                            "mode" => Action::GainMode,
-                            "fullscreen" => Action::Fullscreen,
-                            _ => Action::Reload,
-                        })
-                    }),
-                )),
-            ));
+            );
+        } else if loaded {
+            overflow.push(MenuItem::item("analysis", "亮度分析"));
+        }
+        overflow.extend([
+            MenuItem::item("reload", "刷新 (F5)"),
+            MenuItem::item("filmstrip", "胶片栏 (B)"),
+            MenuItem::item("mode", "切换显示模式 (G)"),
+            MenuItem::item("fullscreen", "全屏 (F11)"),
+        ]);
+        if !compact || !cropping {
+            primary.push(
+                icon("\u{e712}", "更多选项", "ViewerMoreButton")
+                    .is_enabled(loaded && !cropping)
+                    .menu(Menu::new(
+                        overflow,
+                        ctx.callback(|key: windows_reactor::Key| {
+                            Message::Action(match key.as_str().unwrap_or_default() {
+                                "crop" => Action::Crop,
+                                "save" => Action::File(actions::Command::Save),
+                                "analysis" => Action::Analysis,
+                                "filmstrip" => Action::Filmstrip,
+                                "mode" => Action::GainMode,
+                                "fullscreen" => Action::Fullscreen,
+                                _ => Action::Reload,
+                            })
+                        }),
+                    )),
+            );
+        }
+        let commands = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(3.)
+            .automation_id("ViewerCommandBar")
+            .children(primary);
         let filename = self
             .current
             .as_ref()

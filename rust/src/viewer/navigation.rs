@@ -116,7 +116,7 @@ impl Navigation {
         }
     }
 
-    pub fn overlay(&self, canvas: Border, ctx: &ViewContext<Viewer>) -> View {
+    pub fn overlay(&self, canvas: Border, ctx: &ViewContext<Viewer>, enabled: bool) -> View {
         let mut content = vec![View::from(canvas)];
         for (i, alignment, icon, label, id) in [
             (
@@ -134,7 +134,7 @@ impl Navigation {
                 "SideNextImageButton",
             ),
         ] {
-            if !self.available[i] || (!self.visible && !self.fading) {
+            if !enabled || !self.available[i] || (!self.visible && !self.fading) {
                 continue;
             }
             let step = if i == 0 { -1 } else { 1 };

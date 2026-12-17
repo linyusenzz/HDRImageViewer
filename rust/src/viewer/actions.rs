@@ -15,10 +15,14 @@ pub enum Command {
 
 pub enum Update {
     Closed(ContentDialogResult),
-    Picked(Key, Result<Option<file::Destination>, String>),
+    Picked(
+        Key,
+        Option<[u32; 4]>,
+        Result<Option<file::Destination>, String>,
+    ),
     Copied(Result<file::CopyData, String>),
     Deleted(Key, Result<(), String>),
-    Saved(Result<(), String>),
+    Saved(Option<Key>, Result<(), String>),
     ClearNotice,
 }
 
@@ -157,6 +161,28 @@ impl Viewer {
         Ok(())
     }
 
+    pub(super) fn save_crop(&mut self, ctx: &ComponentContext<Self>) {
+        if self.file_actions.busy {
+            return;
+        }
+        if let (Some(key), Some(crop)) = (self.current.clone(), self.crop.as_ref()) {
+            self.choose_output(ctx, key, true, Some(crop.rect));
+        }
+    }
+    fn choose_output(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        key: Key,
+        png: bool,
+        rect: Option<[u32; 4]>,
+    ) {
+        self.file_actions.busy = ctx.run_window(move |window| {
+            let result = file::choose_destination(window.as_raw() as isize, &key.path, png)
+                .map_err(|e| format!("无法选择保存位置。{e}"));
+            Message::File(Update::Picked(key, rect, result))
+        });
+    }
+
     pub(super) fn update_file(
         &mut self,
         ctx: &ComponentContext<Self>,
@@ -188,22 +214,20 @@ impl Viewer {
                         ContentDialogResult::Primary | ContentDialogResult::Secondary,
                     ) => {
                         let png = result == ContentDialogResult::Secondary;
-                        self.file_actions.busy = ctx.run_window(move |window| {
-                            let result =
-                                file::choose_destination(window.as_raw() as isize, &key.path, png)
-                                    .map_err(|e| format!("无法选择保存位置。{e}"));
-                            Message::File(Update::Picked(key, result))
-                        });
+                        self.choose_output(ctx, key, png, None);
                     }
                     _ => {}
                 }
             }
-            Update::Picked(key, result) => {
+            Update::Picked(key, rect, result) => {
                 self.file_actions.busy = false;
                 let Some(dest) = result? else {
                     return Ok(());
                 };
-                if self.current.as_ref() != Some(&key) || self.loading {
+                if self.current.as_ref() != Some(&key)
+                    || self.loading
+                    || self.crop.as_ref().map(|crop| crop.rect) != rect
+                {
                     return Err("当前图片已更改，已取消导出".into());
                 }
                 let image = if dest.png {
@@ -211,7 +235,7 @@ impl Viewer {
                         self.renderer
                             .as_ref()
                             .unwrap()
-                            .sdr_bitmap()
+                            .sdr_region(rect)
                             .map_err(|e| e.to_string())?,
                     )
                 } else {
@@ -219,12 +243,18 @@ impl Viewer {
                 };
                 self.file_actions.busy = true;
                 ctx.spawn_background(move |_| {
-                    Message::File(Update::Saved(file::save(&key, dest, image)))
+                    Message::File(Update::Saved(
+                        rect.map(|_| key.clone()),
+                        file::save(&key, dest, image),
+                    ))
                 });
             }
-            Update::Saved(result) => {
+            Update::Saved(cropped, result) => {
                 self.file_actions.busy = false;
                 result.map_err(|e| format!("导出失败。{e}"))?;
+                if cropped.is_some() && self.current == cropped && self.crop.is_some() {
+                    self.toggle_crop(ctx)?;
+                }
                 self.file_actions.notify(ctx, "已保存图片");
             }
             Update::Copied(result) => {

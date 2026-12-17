@@ -109,6 +109,17 @@ try {
     Assert-ViewerText '已跳过 1 张'
     Assert-ViewerText 'FolderPositionText Text "3 / 3"'
     Assert-ViewerText 'ViewerFileName Text "b.png"'
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-ViewerText 'CropTopLeftThumb'
+    Assert-ViewerText 'CropSize Text "461 × 230 px"'
+    Invoke-ViewerInput drag CropTopLeftThumb CropFrame
+    Assert-ViewerText 'CropSize Text "461 × 230 px"' -Absent
+    Invoke-ViewerInput invoke CropAll
+    Assert-ViewerText 'CropSize Text "640 × 320 px"'
+    Invoke-ViewerInput invoke CropReset
+    Assert-ViewerText 'CropSize Text "461 × 230 px"'
+    Invoke-ViewerInput invoke CancelCropButton
+    Assert-ViewerText 'CropFrame' -Absent
     Assert-ViewerText 'ImageStatusText Text "PNG PQ'
     Invoke-ViewerInput invoke TopInspectorToggleButton
     Assert-ViewerText 'InspectorSectionSelector' -Absent

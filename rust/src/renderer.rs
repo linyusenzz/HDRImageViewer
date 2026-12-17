@@ -720,6 +720,13 @@ impl Renderer {
         self.pan.1 *= ratio;
     }
 
+    pub fn pan(&self) -> (f32, f32) {
+        self.pan
+    }
+    pub fn set_pan(&mut self, value: (f32, f32)) {
+        self.pan = value
+    }
+
     pub fn center(&mut self) {
         self.pan = (0.0, 0.0);
     }

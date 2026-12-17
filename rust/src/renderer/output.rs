@@ -17,8 +17,32 @@ impl Renderer {
     }
 
     pub fn sdr_bitmap(&self) -> WinResult<Bitmap> {
+        self.sdr_region(None)
+    }
+    pub fn image_size(&self) -> Option<(u32, u32)> {
+        self.texture.as_ref().map(Texture::dimensions)
+    }
+    pub fn sdr_region(&self, area: Option<[u32; 4]>) -> WinResult<Bitmap> {
         let texture = self.texture.as_ref().ok_or(E_POINTER)?;
-        let (width, height) = texture.dimensions();
+        let (w, h) = texture.dimensions();
+        let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
+        if left >= w
+            || top >= h
+            || width == 0
+            || height == 0
+            || width > w - left
+            || height > h - top
+        {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
+        // Rebase viewport UV to the source pixel rectangle. Only the crop
+        // needs a render target and staging allocation, independent of zoom.
+        let layout = [
+            w as f32 / width as f32,
+            h as f32 / height as f32,
+            -(left as f32) / width as f32,
+            -(top as f32) / height as f32,
+        ];
         let stride = width as usize * 4;
         let mut pixels = Vec::new();
         pixels
@@ -46,7 +70,7 @@ impl Renderer {
                 texture,
                 Scene {
                     size: (width, height),
-                    layout: [1., 1., 0., 0.],
+                    layout,
                     controls,
                     split: None,
                     clean: true,
@@ -93,6 +117,9 @@ mod tests {
         let image = r.sdr_bitmap().unwrap();
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(image.pixels, [0, 0, 255, 255, 0, 255, 0, 255]);
+        let green = r.sdr_region(Some([1, 0, 1, 1])).unwrap();
+        assert_eq!(green.pixels, [0, 255, 0, 255]);
+        assert!(r.sdr_region(Some([1, 0, u32::MAX, 1])).is_err());
         assert!(r.heatmap);
         assert_eq!(r.split, Some(0.25));
     }
