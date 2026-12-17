@@ -208,6 +208,14 @@ try {
     Invoke-ViewerInput invoke 'OpenEXR (16 位浮点)' --type ListItem
     Assert-ViewerText '16 位半精度浮点'
     Assert-ViewerText 'SecondaryButton Button "导出 EXR"'
+    foreach ($item in @(@('JPEG XR (16 位浮点)','JXR'),@('JPEG XL (PQ)','JXL'),@('HDR AVIF (PQ)','AVIF'),@('HDR HEIC (HLG)','HEIC'))) {
+        Invoke-ViewerInput invoke ExportFormatSelector
+        Start-Sleep -Milliseconds 250
+        Invoke-ViewerInput invoke $item[0] --type ListItem
+        Assert-ViewerText ('SecondaryButton Button "导出 ' + $item[1] + '"')
+    }
+    Assert-ViewerText '10 位 BT.2020 HLG'
+    Assert-ViewerText 'ExportHlgPeakBox Spinner'
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem

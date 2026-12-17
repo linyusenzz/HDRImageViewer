@@ -1,0 +1,170 @@
+//! Native BT.2020 exports. The shader has already applied the transfer curve,
+//! color matrix and 10-bit quantization. No temporary PNG or codec process.
+use super::*;
+use crate::renderer::output::Bitmap;
+use std::io::Write;
+
+mod av1;
+pub use av1::avif;
+
+#[derive(Default, Clone, Copy)]
+struct PlaneMut {
+    data: *mut u8,
+    pitch: usize,
+}
+
+// SAFETY: caller provides three disjoint, writable, full-resolution 16-bit
+// planes allocated by libavif/libheif for the same dimensions as the bitmap.
+unsafe fn unpack(image: Bitmap, planes: [PlaneMut; 3]) -> Result<[u16; 2], String> {
+    let width = image.width as usize;
+    if !(1..=16384).contains(&width)
+        || !(1..=16384).contains(&image.height)
+        || image.pixels.len() != width * image.height as usize * 8
+    {
+        return Err("无效的 YUV 图像尺寸".into());
+    }
+    if planes.iter().any(|p| {
+        p.data.is_null()
+            || p.pitch < width * 2
+            || p.pitch > isize::MAX as usize / image.height as usize
+    }) {
+        return Err("无效的 YUV 平面".into());
+    }
+    let mut peak = 0;
+    let mut luminance = 0u64;
+    for (y, row) in image.pixels.chunks_exact(width * 8).enumerate() {
+        let [luma, cb, cr] = planes.map(|p| unsafe { p.data.add(y * p.pitch).cast::<u16>() });
+        for (x, px) in row.as_chunks::<8>().0.iter().enumerate() {
+            let word = u64::from_le_bytes(*px);
+            let [a, b, c, d] = [
+                word as u16,
+                (word >> 16) as u16,
+                (word >> 32) as u16,
+                (word >> 48) as u16,
+            ];
+            // Low ten bits are full-range Y, Cb and Cr. Remaining bits store
+            // light levels from before PQ / HLG encoding (see Export.hlsl).
+            unsafe {
+                luma.add(x).write_unaligned(a & 1023);
+                cb.add(x).write_unaligned(b & 1023);
+                cr.add(x).write_unaligned(c & 1023);
+            }
+            peak = peak.max(d & 16383);
+            luminance += u64::from(a >> 10)
+                | (u64::from(b >> 10) << 6)
+                | (u64::from(c >> 10) << 12)
+                | (u64::from(d >> 14) << 18);
+        }
+    }
+    let samples = u64::from(image.width) * u64::from(image.height);
+    Ok([
+        peak.clamp(1, 10000),
+        luminance.div_ceil(100 * samples).clamp(1, 10000) as u16,
+    ])
+}
+
+#[repr(C)]
+struct Writer {
+    version: i32,
+    write: unsafe extern "C" fn(Handle, *const u8, usize, Handle) -> Error,
+}
+struct Sink<'a> {
+    out: &'a mut dyn Write,
+    error: Option<String>,
+}
+
+unsafe extern "C" fn write(_: Handle, data: *const u8, len: usize, user: Handle) -> Error {
+    // libheif invokes this synchronously with the borrowed Sink and chunk.
+    let sink = unsafe { &mut *user.cast::<Sink>() };
+    if len > 0 && sink.error.is_none() {
+        let data = unsafe { std::slice::from_raw_parts(data, len) };
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink.out.write_all(data)));
+        sink.error = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some("写入 HEIC 失败".into()),
+        };
+    }
+    if sink.error.is_some() {
+        Error {
+            code: 9,
+            subcode: 5000,
+            message: c"write failed".as_ptr(),
+        }
+    } else {
+        Error {
+            code: 0,
+            subcode: 0,
+            message: ptr::null(),
+        }
+    }
+}
+
+crate::native::native_api! {
+    Encoder,"libheif.dll";
+    heif_image_create(i32,i32,i32,i32,*mut Handle)->Error;
+    heif_image_add_plane(Handle,i32,i32,i32,i32)->Error;
+    heif_image_get_plane2(Handle,i32,*mut usize)->*mut u8;
+    heif_nclx_color_profile_alloc()->*mut Nclx;
+    heif_image_set_nclx_color_profile(Handle,*const Nclx)->Error;
+    heif_image_set_content_light_level(Handle,*const [u16;2]);
+    heif_context_get_encoder_for_format(Handle,i32,*mut Handle)->Error;
+    heif_encoder_release(Handle);
+    heif_encoder_set_lossy_quality(Handle,i32)->Error;
+    heif_encoding_options_alloc()->Handle;
+    heif_encoding_options_free(Handle);
+    heif_context_encode_image(Handle,Handle,Handle,Handle,*mut Handle)->Error;
+    heif_context_write(Handle,*mut Writer,Handle)->Error;
+}
+
+pub fn heic(out: &mut impl Write, image: Bitmap, transfer: u8) -> Result<(), String> {
+    let api = Api::get()?;
+    let enc = Encoder::get()?;
+    let (w, h) = (image.width as i32, image.height as i32);
+    // SAFETY: all opaque allocations from the pinned libheif are released
+    // after their final use. Input is full-resolution YCbCr, encoder default
+    // HEVC chroma subsampling and preset match heif-enc.
+    unsafe {
+        let ctx = Owned::new((api.heif_context_alloc)(), api.heif_context_free)?;
+        let mut raw = ptr::null_mut();
+        (enc.heif_context_get_encoder_for_format)(ctx.0, 1, &mut raw).check()?;
+        let encoder = Owned::new(raw, enc.heif_encoder_release)?;
+        (enc.heif_encoder_set_lossy_quality)(encoder.0, 90).check()?;
+        (enc.heif_image_create)(w, h, 0, 3, &mut raw).check()?;
+        let input = Owned::new(raw, api.heif_image_release)?;
+        let mut planes = [PlaneMut::default(); 3];
+        for (i, p) in planes.iter_mut().enumerate() {
+            (enc.heif_image_add_plane)(input.0, i as i32, w, h, 10).check()?;
+            p.data = (enc.heif_image_get_plane2)(input.0, i as i32, &mut p.pitch);
+        }
+        let levels = unpack(image, planes)?;
+        let profile = (enc.heif_nclx_color_profile_alloc)();
+        if profile.is_null() {
+            return Err("无法创建 HEIC 色彩配置".into());
+        }
+        (*profile).primaries = 9;
+        (*profile).transfer = transfer.into();
+        (*profile).matrix = 9;
+        (*profile).full_range = 1;
+        let result = (enc.heif_image_set_nclx_color_profile)(input.0, profile);
+        (api.heif_nclx_color_profile_free)(profile);
+        result.check()?;
+        (enc.heif_image_set_content_light_level)(input.0, &levels);
+        // libheif 1.23 only inherits the input nclx when the options
+        // pointer is non-null, even when every setting is the default.
+        let options = Owned::new(
+            (enc.heif_encoding_options_alloc)(),
+            enc.heif_encoding_options_free,
+        )?;
+        (enc.heif_context_encode_image)(ctx.0, input.0, encoder.0, options.0, ptr::null_mut())
+            .check()?;
+        let mut writer = Writer { version: 1, write };
+        let mut sink = Sink { out, error: None };
+        let result = (enc.heif_context_write)(ctx.0, &mut writer, ptr::from_mut(&mut sink).cast());
+        if let Some(e) = sink.error {
+            return Err(e);
+        }
+        result.check()
+    }
+}

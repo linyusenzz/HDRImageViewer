@@ -247,9 +247,12 @@ impl Batch {
             .and_then(|p| p.file_name())
             .map(|leaf| leaf.to_string_lossy());
         let note = match FORMATS[self.format].1 {
-            Some(ExportFormat::Pq) => "16 位 PQ，BT.2020 色彩。",
-            Some(ExportFormat::Hlg(_)) => "16 位 HLG，BT.2020 色彩，1000 尼特参考峰值。",
-            Some(ExportFormat::Exr | ExportFormat::FloatTiff) => "保留线性浮点数据，适合后期处理。",
+            Some(ExportFormat::Pq(Codec::Avif | Codec::Heic)) => "10 位 PQ，BT.2020 色彩。",
+            Some(ExportFormat::Pq(_)) => "16 位 PQ，BT.2020 色彩。",
+            Some(ExportFormat::Hlg(..)) => "16 位 HLG，BT.2020 色彩，1000 尼特参考峰值。",
+            Some(ExportFormat::Jxr | ExportFormat::Exr | ExportFormat::FloatTiff) => {
+                "保留线性浮点数据，适合后期处理。"
+            }
             Some(_) => "适合分享。HDR 将转换为 SDR。",
             None => "复制完整原文件，不重新编码。",
         };

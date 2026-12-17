@@ -7,6 +7,9 @@ use std::{
     ptr,
 };
 
+mod encode;
+pub use encode::{avif, heic};
+
 const RGB: i32 = 1;
 const RGBA8: i32 = 11;
 const RGBA16_LE: i32 = 15;
@@ -28,7 +31,7 @@ impl Error {
         }
         // libheif owns the NUL-terminated message. Copy it before the next call.
         let message = if self.message.is_null() {
-            "图像解码失败".into()
+            "图像处理失败".into()
         } else {
             unsafe { CStr::from_ptr(self.message) }.to_string_lossy()
         };
@@ -45,6 +48,8 @@ struct Nclx {
     version: u8,
     primaries: i32,
     transfer: i32,
+    matrix: i32,
+    full_range: u8,
 }
 
 crate::native::native_api! {

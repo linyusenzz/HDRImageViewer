@@ -77,7 +77,11 @@ try {
     $data = [IO.File]::ReadAllBytes("$out\原图-export-3.png")
     if (![BitConverter]::ToString($data,0,100).Contains('63-49-43-50-09-12-00-01')) { throw 'Missing HLG cICP' }
     Write-Output 'Verified HLG transfer'
-    foreach ($type in @(@('TIFF · 浮点 HDR','tif'),@('OpenEXR','exr'))) {
+    Add-Type -AssemblyName PresentationCore
+    foreach ($type in @(
+        @('TIFF · 浮点 HDR','tif'),@('OpenEXR','exr'),@('JPEG XR HDR (.jxr)','jxr'),
+        @('JPEG XL HDR PQ (.jxl)','jxl'),@('AVIF HDR PQ (.avif)','avif'),@('HEIC HDR PQ (.heic)','heic')
+    )) {
         Invoke-ViewerInput invoke ClearButton -w $batch
         Assert-BatchText '准备就绪'
         Select-BatchFormat $type[0]
@@ -87,10 +91,16 @@ try {
         Assert-BatchText '完成 2 / 2'
         foreach ($name in '原图','a') {
             $image = Join-Path $out "$name-export.$($type[1])"
+            if ($type[1] -eq 'jxr') {
+                $decoder = [Windows.Media.Imaging.BitmapDecoder]::Create([Uri]::new($image), 'PreservePixelFormat', 'OnLoad')
+                $frame = $decoder.Frames[0]
+                if ($frame.Format.BitsPerPixel -lt 48 -or $frame.PixelWidth -le 0) { throw "Invalid JPEG XR $image" }
+                continue
+            }
             & ffmpeg -nostdin -v error -xerror -i $image -frames:v 1 -f null -
             if ($LASTEXITCODE) { throw "Could not read $image" }
         }
-        Write-Output "Verified independent decode of both $($type[0]) exports"
+        Write-Output "Verified decode of both $($type[0]) exports"
     }
     Invoke-ViewerInput invoke ClearButton -w $batch
     Assert-BatchText '准备就绪'

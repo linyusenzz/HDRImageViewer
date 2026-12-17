@@ -1,5 +1,8 @@
 use super::*;
-use crate::{files::actions as file, renderer::output::ExportFormat};
+use crate::{
+    files::actions as file,
+    renderer::output::{Codec, ExportFormat},
+};
 use std::time::Duration;
 use windows::Storage::Streams::InMemoryRandomAccessStream;
 
@@ -111,7 +114,7 @@ impl Viewer {
             )
             .selected_index(t.index())
             .on_selection_changed(ctx.callback(|i| Message::File(Update::ExportFormat(i))));
-        let ExportFormat::Hlg(peak) = t else {
+        let ExportFormat::Hlg(_, peak) = t else {
             return selector.into();
         };
         let field = NumberBox::new()
@@ -163,6 +166,10 @@ impl Viewer {
             let button = match self.file_actions.format {
                 ExportFormat::Tiff | ExportFormat::FloatTiff => "导出 TIFF",
                 ExportFormat::Exr => "导出 EXR",
+                ExportFormat::Jxr => "导出 JXR",
+                ExportFormat::Pq(Codec::Jxl) | ExportFormat::Hlg(Codec::Jxl, _) => "导出 JXL",
+                ExportFormat::Pq(Codec::Avif) | ExportFormat::Hlg(Codec::Avif, _) => "导出 AVIF",
+                ExportFormat::Pq(Codec::Heic) | ExportFormat::Hlg(Codec::Heic, _) => "导出 HEIC",
                 ExportFormat::Jpeg => "导出 JPEG",
                 _ => "导出 PNG",
             };
@@ -170,10 +177,16 @@ impl Viewer {
                 ExportFormat::Png => "8 位 sRGB，保留透明度。",
                 ExportFormat::Tiff => "16 位 sRGB，保留透明度。",
                 ExportFormat::Jpeg => "8 位 sRGB，透明区域合成到黑底。",
-                ExportFormat::Exr => "16 位半精度浮点，线性 scRGB，透明区域合成到黑底。",
+                ExportFormat::Jxr | ExportFormat::Exr => {
+                    "16 位半精度浮点，线性 scRGB，透明区域合成到黑底。"
+                }
                 ExportFormat::FloatTiff => "32 位浮点，线性 scRGB，透明区域合成到黑底。",
-                ExportFormat::Pq => "16 位 BT.2020 PQ，不保留透明度。",
-                ExportFormat::Hlg(_) => {
+                ExportFormat::Pq(Codec::Avif | Codec::Heic) => "10 位 BT.2020 PQ，不保留透明度。",
+                ExportFormat::Hlg(Codec::Avif | Codec::Heic, _) => {
+                    "10 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。"
+                }
+                ExportFormat::Pq(_) => "16 位 BT.2020 PQ，不保留透明度。",
+                ExportFormat::Hlg(..) => {
                     "16 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。"
                 }
             };
@@ -288,13 +301,13 @@ impl Viewer {
                 }
             }
             Update::HlgPeak(value) => {
-                if matches!(self.file_actions.format, ExportFormat::Hlg(_)) {
+                if let ExportFormat::Hlg(codec, _) = self.file_actions.format {
                     let nits = value
                         .filter(|v| v.is_finite())
                         .unwrap_or(1000.)
                         .round()
                         .clamp(400., 1000.);
-                    self.file_actions.format = ExportFormat::Hlg(nits as u16);
+                    self.file_actions.format = ExportFormat::Hlg(codec, nits as u16);
                 }
             }
             Update::ClearNotice => {

@@ -1,10 +1,11 @@
 //! File operations shared by the title bar, shortcuts and canvas menu.
 //! Only the pickers, Explorer and Clipboard publication run on the UI thread.
+mod jxr;
 mod tiff;
 use super::*;
 use crate::{
     cache::Key,
-    renderer::output::{Bitmap, ExportFormat},
+    renderer::output::{Bitmap, Codec, ExportFormat},
 };
 use std::{
     fs,
@@ -191,18 +192,17 @@ pub fn choose_destination(
 
 // GPU readback is RGBA16 little-endian. Stream RGB48 in PNG network byte
 // order with one row of scratch space instead of a second full-size image.
-fn write_hdr(output: &mut impl Write, image: Bitmap) -> Result<(), png::EncodingError> {
+fn write_hdr(
+    output: &mut impl Write,
+    image: Bitmap,
+    transfer: u8,
+) -> Result<(), png::EncodingError> {
     let mut writer = io::BufWriter::new(output);
     let mut encoder = png::Encoder::new(&mut writer, image.width, image.height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Sixteen);
     encoder.set_compression(png::Compression::Fast);
     let mut png = encoder.write_header()?;
-    let transfer = if image.format == ExportFormat::Pq {
-        16
-    } else {
-        18
-    };
     png.write_chunk(png::chunk::ChunkType(*b"cICP"), &[9, transfer, 0, 1])?;
     let mut stream = png.stream_writer_with_size(128 * 1024)?;
     let mut row = vec![0; image.width as usize * 6];
@@ -227,8 +227,23 @@ fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
     if image.format == ExportFormat::FloatTiff {
         return tiff::write(output, image).map_err(|e| e.to_string());
     }
-    if matches!(image.format, ExportFormat::Pq | ExportFormat::Hlg(_)) {
-        return write_hdr(output, image).map_err(|e| e.to_string());
+    if !(1..=16384).contains(&image.width)
+        || !(1..=16384).contains(&image.height)
+        || (image.format.hdr()
+            && image.pixels.len() != image.width as usize * image.height as usize * 8)
+    {
+        return Err("无效的输出尺寸".into());
+    }
+    if image.format == ExportFormat::Jxr {
+        return jxr::write(output, image);
+    }
+    if let Some((codec, transfer)) = image.format.coded() {
+        return match codec {
+            Codec::Png => write_hdr(output, image, transfer).map_err(|e| e.to_string()),
+            Codec::Jxl => crate::jxl::encode(output, image, transfer),
+            Codec::Avif => crate::heif::avif(output, image, transfer),
+            Codec::Heic => crate::heif::heic(output, image, transfer),
+        };
     }
     // The WinRT encoder owns the compressed stream. Drain it in bounded
     // chunks instead of allocating two additional whole-file buffers.

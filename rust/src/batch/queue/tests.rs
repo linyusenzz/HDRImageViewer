@@ -1,5 +1,8 @@
 use super::*;
-use crate::{color, decode, renderer::output::Bitmap};
+use crate::{
+    color, decode,
+    renderer::output::{Bitmap, Codec},
+};
 use std::{
     cell::Cell,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -180,10 +183,10 @@ fn convert_pq_with_a_reused_device_and_check_each_output() -> Result<(), String>
         &key,
         Destination {
             path: source.clone(),
-            format: Some(ExportFormat::Pq),
+            format: Some(ExportFormat::Pq(Codec::Png)),
         },
         Some(Bitmap {
-            format: ExportFormat::Pq,
+            format: ExportFormat::Pq(Codec::Png),
             width: 32,
             height: 8,
             pixels: [0, 128, 0, 128, 0, 128, 255, 255].repeat(32 * 8),
@@ -198,19 +201,49 @@ fn convert_pq_with_a_reused_device_and_check_each_output() -> Result<(), String>
         encoder.export(source.clone(), &path, Some(*format), &|| false)?;
         let image = decode::load(&path)?;
         assert_eq!((image.width, image.height), (32, 8));
-        if matches!(format, ExportFormat::Pq | ExportFormat::Hlg(_)) {
-            let trc = if *format == ExportFormat::Pq { 16 } else { 18 };
-            assert_eq!(
-                color::png(fs::File::open(&path).unwrap()),
-                Some(color::Color::cicp(9, trc))
-            );
+        if let Some((codec, trc)) = format.coded() {
+            let expected = color::Color::cicp(9, trc);
+            match (codec, &image.pixels) {
+                (Codec::Png, _) => {
+                    assert_eq!(color::png(fs::File::open(&path).unwrap()), Some(expected))
+                }
+                (Codec::Jxl, decode::Pixels::Encoded16(_, actual)) => assert_eq!(*actual, expected),
+                (Codec::Avif | Codec::Heic, decode::Pixels::Heif(p)) => {
+                    assert_eq!(
+                        (p.bits, p.pq, p.hlg, p.bt2020),
+                        (10, trc == 16, trc == 18, true),
+                        "{format:?}"
+                    );
+                    let bytes = fs::read(&path).unwrap();
+                    assert!(
+                        bytes
+                            .windows(11)
+                            .any(|w| w == [b'n', b'c', b'l', b'x', 0, 9, 0, trc, 0, 9, 128]),
+                        "{format:?}: nclx"
+                    );
+                    let i = bytes.windows(4).position(|w| w == b"clli").expect("clli");
+                    assert_eq!(&bytes[i + 4..i + 8], &[0, 93, 0, 93], "{format:?}");
+                }
+                _ => panic!("lost HDR data for {format:?}"),
+            }
+        }
+        if format.hdr() {
+            let mut r = Renderer::new(1, 1).unwrap();
+            r.load(&image)?;
+            let out = r
+                .output_region(None, ExportFormat::FloatTiff)
+                .map_err(|e| e.to_string())?;
+            for v in out.pixels[..12].as_chunks::<4>().0 {
+                let nits = 80. * f32::from_le_bytes(*v);
+                assert!((nits - 92.25).abs() < 3.0, "{format:?}: {nits} nits");
+            }
         }
     }
     let sdr = temp.out().join("test-0.png");
     let failed = temp.out().join("unsupported.png");
     assert!(
         encoder
-            .export(sdr, &failed, Some(ExportFormat::Pq), &|| false)
+            .export(sdr, &failed, Some(ExportFormat::Pq(Codec::Png)), &|| false)
             .is_err()
     );
     assert!(!failed.exists());
@@ -281,10 +314,17 @@ fn float_crops_round_trip_negative_values_alpha_and_highlights() -> Result<(), S
 }
 
 #[test]
-fn reject_short_float_buffers_and_cancel_native_commit() -> Result<(), String> {
+fn reject_short_buffers_and_cancel_native_commit() -> Result<(), String> {
     let temp = Sandbox::new();
     let key = Key::read(temp.put("seed", b"raw"))?;
-    for format in [ExportFormat::Exr, ExportFormat::FloatTiff] {
+    for format in [
+        ExportFormat::Exr,
+        ExportFormat::FloatTiff,
+        ExportFormat::Jxr,
+        ExportFormat::Pq(Codec::Avif),
+        ExportFormat::Pq(Codec::Heic),
+        ExportFormat::Pq(Codec::Jxl),
+    ] {
         let dest = || Destination {
             path: temp.out().join(format!("dest.{}", format.extension())),
             format: Some(format),
@@ -300,7 +340,11 @@ fn reject_short_float_buffers_and_cancel_native_commit() -> Result<(), String> {
         assert!(save_new(&key, dest(), image(1), &|| false).is_err());
         assert_eq!(temp.files(), 0);
         let wrote_data = Cell::new(false);
-        let length = if format == ExportFormat::Exr { 32 } else { 64 };
+        let length = if format == ExportFormat::FloatTiff {
+            64
+        } else {
+            32
+        };
         let result = save_new(&key, dest(), image(length), &|| {
             let wrote = fs::read_dir(temp.out())
                 .unwrap()
@@ -315,8 +359,8 @@ fn reject_short_float_buffers_and_cancel_native_commit() -> Result<(), String> {
 }
 
 #[test]
-#[ignore = "needs HDR_VIEWER_INTEGRATION with 1.0.50 linear-direct images"]
-fn linear_gain_exports_match_release() -> Result<(), String> {
+#[ignore = "needs HDR_VIEWER_INTEGRATION with 1.0.50 codec and linear-direct images"]
+fn hdr_exports_match_release() -> Result<(), String> {
     let dir = PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
     let temp = Sandbox::new();
     let mut encoder = Encoder::default();
@@ -326,10 +370,24 @@ fn linear_gain_exports_match_release() -> Result<(), String> {
         r.output_region(None, ExportFormat::FloatTiff)
             .map_err(|e| e.to_string())
     };
-    for format in [ExportFormat::FloatTiff, ExportFormat::Exr] {
-        let name = format!("linear-direct.{}", format.extension());
+    for &format in ExportFormat::choices(true) {
+        let (source, kind) = match format {
+            ExportFormat::FloatTiff | ExportFormat::Exr => {
+                (dir.join("ultrahdr-Rgb.jpg"), "linear-direct")
+            }
+            ExportFormat::Pq(Codec::Jxl | Codec::Avif | Codec::Heic) => (
+                dir.parent().unwrap().join("synthetic-hdr-pq-640x320.png"),
+                "codec-Pq",
+            ),
+            ExportFormat::Hlg(Codec::Jxl | Codec::Avif | Codec::Heic, _) => (
+                dir.parent().unwrap().join("synthetic-hdr-pq-640x320.png"),
+                "codec-Hlg",
+            ),
+            _ => continue,
+        };
+        let name = format!("{kind}.{}", format.extension());
         let path = temp.out().join(&name);
-        encoder.export(dir.join("ultrahdr-Rgb.jpg"), &path, Some(format), &|| false)?;
+        encoder.export(source, &path, Some(format), &|| false)?;
         let got = linear(&path)?;
         let reference = linear(&dir.join(&name))?;
         assert_eq!((got.width, got.height), (reference.width, reference.height));
@@ -357,6 +415,62 @@ fn linear_gain_exports_match_release() -> Result<(), String> {
         let rms = (error / energy).sqrt();
         println!("{name}: relative RGB RMS {:.4}%", rms * 100.);
         assert!(rms < 0.015, "{name}: {rms}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cropped_hdr_light_levels_use_selected_area_and_peak() -> Result<(), String> {
+    let temp = Sandbox::new();
+    let key = Key::read(temp.put("seed", b"raw"))?;
+    let mut r = Renderer::new(1, 1).unwrap();
+    let pixels = (0..39 * 23)
+        .map(|i| {
+            let n = match i % 39 {
+                0..=1 => 10000.,
+                2..=18 => 80.,
+                _ => 6000.,
+            };
+            [n / 80., n / 80., n / 80., 1.]
+        })
+        .collect();
+    r.load(&decode::Image {
+        width: 39,
+        height: 23,
+        pixels: decode::Pixels::ScRgb(pixels),
+    })?;
+    for codec in [Codec::Avif, Codec::Heic] {
+        for (format, peak) in [
+            (ExportFormat::Pq(codec), 6000u16),
+            (ExportFormat::Hlg(codec, 725), 725),
+        ] {
+            let path = temp
+                .out()
+                .join(format!("裁剪 {}.{}", format.suffix(), format.extension()));
+            let bitmap = r
+                .output_region(Some([2, 2, 35, 19]), format)
+                .map_err(|e| e.to_string())?;
+            save_new(
+                &key,
+                Destination {
+                    path: path.clone(),
+                    format: Some(format),
+                },
+                Some(bitmap),
+                &|| false,
+            )?;
+            let decoded = decode::load(&path)?;
+            assert_eq!((decoded.width, decoded.height), (35, 19), "{format:?}");
+            let bytes = fs::read(path).unwrap();
+            let i = bytes.windows(4).position(|w| w == b"clli").unwrap();
+            let max = u16::from_be_bytes([bytes[i + 4], bytes[i + 5]]);
+            let avg = u16::from_be_bytes([bytes[i + 6], bytes[i + 7]]);
+            let expected = (17 * 80 + 18 * u32::from(peak)).div_ceil(35) as u16;
+            assert!(
+                max.abs_diff(peak) <= 1 && avg.abs_diff(expected) <= 1,
+                "{format:?}: {max}/{avg}, expected {peak}/{expected}"
+            );
+        }
     }
     Ok(())
 }

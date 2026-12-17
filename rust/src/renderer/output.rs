@@ -4,61 +4,91 @@ use super::*;
 use crate::settings::Mode;
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    Png,
+    Jxl,
+    Avif,
+    Heic,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     #[default]
     Png,
     Jpeg,
     Tiff,
-    Pq,
-    Hlg(u16),
+    Pq(Codec),
+    Hlg(Codec, u16),
     FloatTiff,
     Exr,
+    Jxr,
 }
 impl ExportFormat {
     pub fn choices(hdr: bool) -> &'static [Self] {
-        const ALL: [ExportFormat; 7] = [
-            ExportFormat::Png,
-            ExportFormat::Jpeg,
-            ExportFormat::Tiff,
-            ExportFormat::Pq,
-            ExportFormat::Hlg(1000),
-            ExportFormat::FloatTiff,
-            ExportFormat::Exr,
+        use ExportFormat::*;
+        const ALL: &[ExportFormat] = &[
+            Png,
+            Jpeg,
+            Tiff,
+            Pq(Codec::Png),
+            Hlg(Codec::Png, 1000),
+            FloatTiff,
+            Exr,
+            Jxr,
+            Pq(Codec::Jxl),
+            Hlg(Codec::Jxl, 1000),
+            Pq(Codec::Avif),
+            Hlg(Codec::Avif, 1000),
+            Pq(Codec::Heic),
+            Hlg(Codec::Heic, 1000),
         ];
-        if hdr { &ALL } else { &ALL[..3] }
+        if hdr { ALL } else { &ALL[..3] }
     }
     pub fn index(self) -> usize {
-        match self {
-            Self::Png => 0,
-            Self::Jpeg => 1,
-            Self::Tiff => 2,
-            Self::Pq => 3,
-            Self::Hlg(_) => 4,
-            Self::FloatTiff => 5,
-            Self::Exr => 6,
-        }
+        let key = match self {
+            Self::Hlg(codec, _) => Self::Hlg(codec, 1000),
+            other => other,
+        };
+        Self::choices(true)
+            .iter()
+            .position(|&t| t == key)
+            .expect("missing export choice")
     }
     pub fn hdr(self) -> bool {
-        matches!(self, Self::Pq | Self::Hlg(_) | Self::FloatTiff | Self::Exr)
+        !matches!(self, Self::Png | Self::Jpeg | Self::Tiff)
+    }
+    pub fn coded(self) -> Option<(Codec, u8)> {
+        match self {
+            Self::Pq(codec) => Some((codec, 16)),
+            Self::Hlg(codec, _) => Some((codec, 18)),
+            _ => None,
+        }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Png => "SDR PNG",
             Self::Jpeg => "SDR JPEG",
             Self::Tiff => "SDR TIFF (16 位)",
-            Self::Pq => "HDR PNG (PQ)",
-            Self::Hlg(_) => "HDR PNG (HLG)",
+            Self::Pq(Codec::Png) => "HDR PNG (PQ)",
+            Self::Hlg(Codec::Png, _) => "HDR PNG (HLG)",
+            Self::Pq(Codec::Jxl) => "JPEG XL (PQ)",
+            Self::Hlg(Codec::Jxl, _) => "JPEG XL (HLG)",
+            Self::Pq(Codec::Avif) => "HDR AVIF (PQ)",
+            Self::Hlg(Codec::Avif, _) => "HDR AVIF (HLG)",
+            Self::Pq(Codec::Heic) => "HDR HEIC (PQ)",
+            Self::Hlg(Codec::Heic, _) => "HDR HEIC (HLG)",
             Self::FloatTiff => "HDR TIFF (32 位浮点)",
             Self::Exr => "OpenEXR (16 位浮点)",
+            Self::Jxr => "JPEG XR (16 位浮点)",
         }
     }
     pub fn suffix(self) -> &'static str {
         match self {
             Self::Png | Self::Jpeg | Self::Tiff => "SDR",
-            Self::Pq => "PQ",
-            Self::Hlg(_) => "HLG",
-            Self::FloatTiff | Self::Exr => "HDR",
+            Self::Pq(_) => "PQ",
+            Self::Hlg(..) => "HLG",
+            Self::FloatTiff | Self::Exr | Self::Jxr => "HDR",
         }
     }
     pub fn extension(self) -> &'static str {
@@ -66,18 +96,27 @@ impl ExportFormat {
             Self::Jpeg => "jpg",
             Self::Tiff | Self::FloatTiff => "tif",
             Self::Exr => "exr",
-            _ => "png",
+            Self::Jxr => "jxr",
+            Self::Png => "png",
+            Self::Pq(c) | Self::Hlg(c, _) => match c {
+                Codec::Png => "png",
+                Codec::Jxl => "jxl",
+                Codec::Avif => "avif",
+                Codec::Heic => "heic",
+            },
         }
     }
-    // Matches ViewerTools.z in Export.hlsl. Independent of menu order.
+    // Matches ViewerTools.z in Export.hlsl. The fraction requests YUV packing.
     pub(super) fn flag(self) -> f32 {
         match self {
             Self::Png => 1.,
-            Self::Pq => 2.,
-            Self::Hlg(_) => 3.,
+            Self::Pq(Codec::Avif | Codec::Heic) => 2.25,
+            Self::Hlg(Codec::Avif | Codec::Heic, _) => 3.25,
+            Self::Pq(_) => 2.,
+            Self::Hlg(..) => 3.,
             Self::Tiff => 4.,
             Self::Jpeg => 5.,
-            Self::FloatTiff | Self::Exr => 6.,
+            Self::FloatTiff | Self::Exr | Self::Jxr => 6.,
         }
     }
 }
@@ -107,14 +146,14 @@ impl Renderer {
         let hdr = format.hdr();
         let (dxgi, bytes) = match format {
             ExportFormat::Png | ExportFormat::Jpeg => (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4),
-            ExportFormat::Pq | ExportFormat::Hlg(_) | ExportFormat::Tiff => {
+            ExportFormat::Pq(_) | ExportFormat::Hlg(..) | ExportFormat::Tiff => {
                 (DXGI_FORMAT_R16G16B16A16_UNORM, 8)
             }
-            ExportFormat::Exr => (DXGI_FORMAT_R16G16B16A16_FLOAT, 8),
+            ExportFormat::Exr | ExportFormat::Jxr => (DXGI_FORMAT_R16G16B16A16_FLOAT, 8),
             ExportFormat::FloatTiff => (DXGI_FORMAT_R32G32B32A32_FLOAT, 16),
         };
         let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
-        if matches!(format,ExportFormat::Hlg(n) if !(400..=1000).contains(&n))
+        if matches!(format,ExportFormat::Hlg(_, n) if !(400..=1000).contains(&n))
             || (hdr && !texture.is_hdr())
             || left >= w
             || top >= h
@@ -215,9 +254,9 @@ mod tests {
             })
             .unwrap();
             for target in [
-                ExportFormat::Pq,
-                ExportFormat::Hlg(600),
-                ExportFormat::Hlg(1000),
+                ExportFormat::Pq(Codec::Png),
+                ExportFormat::Hlg(Codec::Png, 600),
+                ExportFormat::Hlg(Codec::Png, 1000),
             ] {
                 let out = r.output_region(None, target).unwrap();
                 let crop = r.output_region(Some([1, 0, 2, 1]), target).unwrap();
@@ -232,7 +271,8 @@ mod tests {
                             );
                         } else if matches!(
                             (transfer, target),
-                            (16, ExportFormat::Pq) | (18, ExportFormat::Hlg(1000))
+                            (16, ExportFormat::Pq(Codec::Png))
+                                | (18, ExportFormat::Hlg(Codec::Png, 1000))
                         ) {
                             assert!(code.abs_diff(42000) <= 1, "roundtrip: {code}");
                         } else {
@@ -255,7 +295,7 @@ mod tests {
         })
         .unwrap();
         for peak in [400, 600, 725, 1000] {
-            let mode = ExportFormat::Hlg(peak);
+            let mode = ExportFormat::Hlg(Codec::Png, peak);
             let full = r.output_region(None, mode).unwrap();
             let cropped = r.output_region(Some([2, 0, 3, 1]), mode).unwrap();
             assert_eq!(&full.pixels[16..40], cropped.pixels.as_slice());
@@ -279,7 +319,10 @@ mod tests {
             }
         }
         for peak in [0, 399, 1001, u16::MAX] {
-            assert!(r.output_region(None, ExportFormat::Hlg(peak)).is_err());
+            assert!(
+                r.output_region(None, ExportFormat::Hlg(Codec::Png, peak))
+                    .is_err()
+            );
         }
     }
 
@@ -292,17 +335,17 @@ mod tests {
             (
                 "synthetic-seed.exr",
                 "synthetic-hdr-pq-640x320.png",
-                ExportFormat::Pq,
+                ExportFormat::Pq(Codec::Png),
             ),
             (
                 "thumbnails/appearance-scene.exr",
                 "thumbnails/appearance-Pq.png",
-                ExportFormat::Pq,
+                ExportFormat::Pq(Codec::Png),
             ),
             (
                 "thumbnails/appearance-scene.exr",
                 "thumbnails/appearance-Hlg.png",
-                ExportFormat::Hlg(1000),
+                ExportFormat::Hlg(Codec::Png, 1000),
             ),
         ] {
             let input = crate::decode::load(&base.join(source)).unwrap();
@@ -437,7 +480,7 @@ mod tests {
             r.output_region(Some([1, 0, u32::MAX, 1]), ExportFormat::Png)
                 .is_err()
         );
-        assert!(r.output_region(None, ExportFormat::Pq).is_err());
+        assert!(r.output_region(None, ExportFormat::Pq(Codec::Png)).is_err());
         assert!(r.heatmap);
         assert_eq!(r.split, Some(0.25));
     }

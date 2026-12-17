@@ -7,6 +7,9 @@ use crate::{
 };
 use std::{ffi::c_void, io::Read, path::Path, ptr};
 
+mod encode;
+pub use encode::encode;
+
 #[path = "jxl_gain.rs"]
 mod gain;
 

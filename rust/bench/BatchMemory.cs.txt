@@ -1,0 +1,66 @@
+// Sample the same viewer and its bundled encoders while winapp is waiting
+// for StartButton. Restrict each process match to this test's application
+// directory. Peak working set of the parent alone excludes external codecs.
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+public sealed class BatchMemory : IDisposable
+{
+    public long MaxWorkingSet { get; private set; }
+    public long MaxPrivateBytes { get; private set; }
+    public int MaxEncoders { get; private set; }
+    public int Samples { get; private set; }
+
+    readonly ManualResetEvent stop = new(false);
+    readonly Thread thread;
+
+    public BatchMemory(int pid, string exe, string codec)
+    {
+        var codecPath = Path.Combine(Path.GetDirectoryName(exe), "encoders", "x64", codec + ".exe");
+        thread = new Thread(() =>
+        {
+            using var parent = Process.GetProcessById(pid);
+            do
+            {
+                parent.Refresh();
+                if (parent.HasExited) return;
+                long ws = parent.WorkingSet64, bytes = parent.PrivateMemorySize64;
+                int n = 0;
+                if (codec.Length > 0)
+                {
+                    foreach (var p in Process.GetProcessesByName(codec))
+                    {
+                        using (p)
+                        {
+                            try
+                            {
+                                if (!String.Equals(p.MainModule?.FileName, codecPath, StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                                ws += p.WorkingSet64;
+                                bytes += p.PrivateMemorySize64;
+                                ++n;
+                            }
+                            // A short-lived encoder may exit during sampling.
+                            catch (InvalidOperationException) { }
+                            catch (System.ComponentModel.Win32Exception) { }
+                        }
+                    }
+                }
+                MaxEncoders = Math.Max(MaxEncoders, n);
+                MaxWorkingSet = Math.Max(MaxWorkingSet, ws);
+                MaxPrivateBytes = Math.Max(MaxPrivateBytes, bytes);
+                ++Samples;
+            } while (!stop.WaitOne(20));
+        }) { IsBackground = true };
+        thread.Start();
+    }
+
+    public void Dispose()
+    {
+        stop.Set();
+        thread.Join();
+        stop.Dispose();
+    }
+}

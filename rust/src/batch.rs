@@ -3,7 +3,12 @@
 mod queue;
 mod view;
 
-use crate::{files, renderer::output::ExportFormat, settings::Preferences, viewer::Viewer};
+use crate::{
+    files,
+    renderer::output::{Codec, ExportFormat},
+    settings::Preferences,
+    viewer::Viewer,
+};
 use queue::{Change, Queue};
 use std::{
     cell::{Cell, RefCell},
@@ -154,12 +159,16 @@ enum Message {
 const FORMATS: &[(&str, Option<ExportFormat>)] = &[
     ("PNG · SDR 预览", Some(ExportFormat::Png)),
     ("JPEG · SDR 预览", Some(ExportFormat::Jpeg)),
-    ("PNG · HDR PQ", Some(ExportFormat::Pq)),
-    ("PNG · HDR HLG", Some(ExportFormat::Hlg(1000))),
+    ("PNG · HDR PQ", Some(ExportFormat::Pq(Codec::Png))),
+    ("PNG · HDR HLG", Some(ExportFormat::Hlg(Codec::Png, 1000))),
     ("TIFF · 浮点 HDR", Some(ExportFormat::FloatTiff)),
     ("OpenEXR", Some(ExportFormat::Exr)),
-    ("TIFF · 16 位 SDR", Some(ExportFormat::Tiff)),
     ("保留原格式", None),
+    ("JPEG XL HDR PQ (.jxl)", Some(ExportFormat::Pq(Codec::Jxl))),
+    ("AVIF HDR PQ (.avif)", Some(ExportFormat::Pq(Codec::Avif))),
+    ("HEIC HDR PQ (.heic)", Some(ExportFormat::Pq(Codec::Heic))),
+    ("JPEG XR HDR (.jxr)", Some(ExportFormat::Jxr)),
+    ("TIFF · 16 位 SDR", Some(ExportFormat::Tiff)),
 ];
 
 impl Batch {

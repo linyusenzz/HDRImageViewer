@@ -48,6 +48,32 @@ float3 DecodeBt2020Hdr(float3 value)
     return scene * pow(max(luma, 0.000001), CalculateHlgSystemGamma(peak) - 1.0) * peak;
 }
 
+float4 ExportBt2020(float3 scene)
+{
+    bool hlg = ViewerTools.z > 2.5;
+    float3 rgb = hlg ? EncodeHlg(scene) : EncodePq(scene);
+    if (frac(ViewerTools.z) == 0.0)
+        return float4(rgb, 1.0);
+
+    // Full-range BT.2020 non-constant luminance. Encode each YUV sample
+    // once, leaving only deinterleaving to the AVIF and HEIC writers.
+    const float3 weights = float3(0.2627, 0.6780, 0.0593);
+    float y = dot(rgb, weights);
+    float2 uv = (rgb.br - y) * (0.5 / (1.0 - weights.br));
+    uint3 codes = (uint3)round(clamp(float3(y, uv) * 1023.0 + float3(0, 512, 512), 0.0, 1023.0));
+
+    // The remaining 34 bits carry peak component nits and luminance at
+    // 1/100 nit for MaxCLL/MaxPALL. Measure before the transfer curve.
+    float3 nits = clamp(scene, 0.0, hlg ? HdrCapacity.z : 125.0) * 80.0;
+    uint peak = (uint)ceil(max(nits.r, max(nits.g, nits.b)));
+    uint luma = (uint)round(dot(nits, weights) * 100.0);
+    uint4 packed = uint4(codes.x | ((luma & 63) << 10),
+                         codes.y | (((luma >> 6) & 63) << 10),
+                         codes.z | (((luma >> 12) & 63) << 10),
+                         peak | ((luma >> 18) << 14));
+    return float4(packed) / 65535.0;
+}
+
 float4 ExportPSMain(VertexOutput input) : SV_TARGET
 {
     // Render one source pixel per destination pixel without resampling codes.
@@ -60,7 +86,7 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
         && SourceEncoding.y > 1.5 && SourceEncoding.y < 2.5 && SourceEncoding.x > 1.5)
     {
         float3 scene = DecodeBt2020Hdr(rgba.rgb) * alpha;
-        return float4(ViewerTools.z > 2.5 ? EncodeHlg(scene) : EncodePq(scene), 1.0);
+        return ExportBt2020(scene);
     }
     float3 color;
     [branch] if (GainMapControl.x > 0.5)
@@ -88,5 +114,5 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
     if (ViewerTools.z > 3.5)
         return float4(EncodeSrgb(color), alpha);           // TIFF
     float3 wide = Bt709ToBt2020(color * alpha);
-    return float4(ViewerTools.z > 2.5 ? EncodeHlg(wide) : EncodePq(wide), 1.0);
+    return ExportBt2020(wide);
 }

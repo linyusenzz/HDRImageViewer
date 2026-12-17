@@ -856,7 +856,7 @@ impl Renderer {
             let mut controls = scene.controls;
             controls.prefs.mode = mode;
             let mut constants = texture.constants(controls, scene.layout);
-            if let Some((_, output::ExportFormat::Hlg(nits))) = &scene.export {
+            if let Some((_, output::ExportFormat::Hlg(_, nits))) = &scene.export {
                 // HdrCapacity.xy remains available for gain-map reconstruction.
                 let peak = f32::from(*nits) / 80.;
                 constants.hdr_capacity[2..].copy_from_slice(&[peak, samples::hlg_gamma(peak)]);
@@ -1201,7 +1201,10 @@ mod tests {
         let source = dir.join("source.bin");
         fs::write(&source, b"source").unwrap();
         let key = Key::read(source.clone()).unwrap();
-        for (transfer, cicp) in [(ExportFormat::Pq, 16), (ExportFormat::Hlg(1000), 18)] {
+        for (transfer, cicp) in [
+            (ExportFormat::Pq(output::Codec::Png), 16),
+            (ExportFormat::Hlg(output::Codec::Png, 1000), 18),
+        ] {
             let image = r.output_region(area, transfer).unwrap();
             let (w, h) = (image.width, image.height);
             assert_eq!(expected.len(), (w * h) as usize);

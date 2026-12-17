@@ -5,7 +5,7 @@ param(
     [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
     [ValidateRange(1,8)][int]$Rounds = 2,
     [ValidateRange(2,32)][int]$Count = 16,
-    [ValidateSet('HLG','PQ','SDR')][string]$Format = 'HLG'
+    [ValidateSet('HLG','PQ','SDR','JXL','AVIF','HEIC','JXR')][string]$Format = 'HLG'
 )
 $ErrorActionPreference = 'Stop'
 $null = Get-Command winapp -ErrorAction Stop
@@ -15,6 +15,15 @@ if (Get-Process -Name HdrImageViewer -ErrorAction SilentlyContinue) {
 . (Join-Path $PSScriptRoot 'bench/BatchUi.ps1')
 if (!('ViewerProbe' -as [type])) {
     Add-Type -TypeDefinition (Get-Content -Raw (Join-Path $PSScriptRoot 'bench/ScreenProbe.cs.txt'))
+}
+if (!('BatchMemory' -as [type])) {
+    Add-Type -TypeDefinition (Get-Content -Raw (Join-Path $PSScriptRoot 'bench/BatchMemory.cs.txt'))
+}
+$codec = switch ($Format) {
+    'JXL' { 'cjxl' }
+    'AVIF' { 'avifenc' }
+    'HEIC' { 'heif-enc' }
+    default { '' }
 }
 $officialPath = (Get-Item -LiteralPath $Official).FullName
 $rustPath = (Get-Item -LiteralPath $Viewer).FullName
@@ -29,6 +38,14 @@ $names = 1..$Count | ForEach-Object {
         Copy-Item -LiteralPath $source -Destination (Join-Path $root "$_.png")
     }
     "$_.png"
+}
+
+$label, $ext = switch ($Format) {
+    'JXL'  { 'JPEG XL HDR PQ (.jxl)', 'jxl' }
+    'AVIF' { 'AVIF HDR PQ (.avif)', 'avif' }
+    'HEIC' { 'HEIC HDR PQ (.heic)', 'heic' }
+    'JXR'  { 'JPEG XR HDR (.jxr)', 'jxr' }
+    default { "PNG · HDR $Format", 'png' }
 }
 
 function Measure-Batch([string]$Build, [string]$Exe, [int]$Round) {
@@ -46,16 +63,24 @@ function Measure-Batch([string]$Build, [string]$Exe, [int]$Round) {
         $null = Add-BatchFiles $names
         $null = Assert-BatchText "完成 0 / $Count"
         $null = Select-OutputDirectory $out
-        if ($Format -ne 'SDR') { $null = Select-BatchFormat "PNG · HDR $Format" }
+        if ($Format -ne 'SDR') { $null = Select-BatchFormat $label }
         Start-Sleep -Milliseconds 500
-        $clock = [Diagnostics.Stopwatch]::StartNew()
-        Invoke-ViewerInput invoke StartButton -w $batch
-        do {
-            if ($process.HasExited -or $clock.Elapsed.TotalSeconds -gt 90) { throw "$Build failed to publish all files" }
-            if ([IO.Directory]::GetFiles($out, '*-export.png').Length -eq $Count) { break }
-            Start-Sleep -Milliseconds 10
-        } while ($true)
-        $clock.Stop()
+        $memory = [BatchMemory]::new($process.Id, $Exe, $codec)
+        try {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            Invoke-ViewerInput invoke StartButton -w $batch
+            do {
+                if ($process.HasExited -or $clock.Elapsed.TotalSeconds -gt 90) { throw "$Build failed to publish all files" }
+                if ([IO.Directory]::GetFiles($out, "*-export.$ext").Length -eq $Count) { break }
+                Start-Sleep -Milliseconds 10
+            } while ($true)
+            $clock.Stop()
+        } finally {
+            $memory.Dispose()
+        }
+        if ($codec -and $Build -eq 'official' -and !$memory.MaxEncoders) {
+            throw "No bundled $codec encoder observed during export."
+        }
         $process.Refresh()
         $peak = $process.PeakWorkingSet64
         $null = Assert-BatchText "完成 $Count / $Count"
@@ -66,6 +91,10 @@ function Measure-Batch([string]$Build, [string]$Exe, [int]$Round) {
             Count = $Count
             ElapsedMs = [math]::Round($clock.Elapsed.TotalMilliseconds, 2)
             PeakWorkingSetMiB = [math]::Round($peak / 1MB, 2)
+            SampledWorkingSetMiB = [math]::Round($memory.MaxWorkingSet / 1MB, 2)
+            SampledPrivateMiB = [math]::Round($memory.MaxPrivateBytes / 1MB, 2)
+            MaxEncoders = $memory.MaxEncoders
+            Samples = $memory.Samples
             OutputBytes = (Get-ChildItem -LiteralPath $out -File | Measure-Object Length -Sum).Sum
         }
     } finally {

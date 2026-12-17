@@ -12,11 +12,11 @@ $repo = Split-Path -Parent $PSScriptRoot
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
 $codecs = Join-Path $repo 'external\encoders\x64'
 
-# Transitive, non-system PE imports of the pinned libheif 1.23.5 x64 build.
+# Transitive, non-system PE imports of the pinned libheif and libavif x64 builds.
 # Recheck recursively with objdump -p when updating eng/codecs.lock.json.
 # This build links its encoders too, so their DLLs are required even for reads.
 $runtime = @(
-    'libheif.dll', 'libaom.dll', 'libbrotlicommon.dll', 'libbrotlidec.dll',
+    'libheif.dll', 'libavif-16.dll', 'libyuv.dll', 'libaom.dll', 'libbrotlicommon.dll', 'libbrotlidec.dll',
     'libbrotlienc.dll', 'libcryptopp.dll', 'libdav1d-7.dll', 'libde265-0.dll',
     'libgcc_s_seh-1.dll', 'libjpeg-8.dll', 'libkvazaar-7.dll', 'libopenh264-7.dll',
     'libopenjp2-7.dll', 'libopenjph-0.32.dll', 'librav1e.dll', 'libsharpyuv-0.dll',

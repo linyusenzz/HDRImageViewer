@@ -1,0 +1,5 @@
+"Build","Round","Format","Count","ElapsedMs","PeakWorkingSetMiB","SampledWorkingSetMiB","SampledPrivateMiB","MaxEncoders","Samples","OutputBytes"
+"official","1","AVIF","4","2345.89","820.89","1397.7","2075.47","2","64","33342"
+"rust","1","AVIF","4","715.73","1492.39","1480.51","2963.34","0","16","28822"
+"rust","2","AVIF","4","729.2","1506.78","1455.19","2986.74","0","17","28822"
+"official","2","AVIF","4","2289","823.64","1411.12","2077.53","2","62","33342"

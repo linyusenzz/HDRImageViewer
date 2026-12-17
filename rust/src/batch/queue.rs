@@ -310,7 +310,14 @@ pub fn run(
     canceled: impl Fn() -> bool + Sync,
     report: impl Fn(Change) + Sync,
 ) {
-    let parallel = jobs.len() > 1 && thread::available_parallelism().is_ok_and(|n| n.get() >= 16);
+    // libavif already parallelizes a single frame. Avoid keeping two
+    // full-resolution AV1 encoders and their reference frames resident.
+    let avif = matches!(
+        format.and_then(ExportFormat::coded),
+        Some((crate::renderer::output::Codec::Avif, _))
+    );
+    let parallel =
+        !avif && jobs.len() > 1 && thread::available_parallelism().is_ok_and(|n| n.get() >= 16);
     let pending = Mutex::new((jobs.into_iter(), Names::default()));
     let worker = || {
         let mut encoder = Encoder::default();
