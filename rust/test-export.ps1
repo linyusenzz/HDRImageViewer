@@ -98,6 +98,51 @@ try {
         throw 'Failed to reconstruct the Ultra HDR crop'
     }
     Write-Output 'Verified Ultra HDR crop with libultrahdr'
+    # Exercise the mode controls and verify the files written by the native picker.
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-ViewerText 'CropExportModeSelector'
+    Invoke-ViewerInput invoke CropExportModeSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke '单层 HDR 转换' --type ListItem
+    Assert-ViewerText '输出格式 · HDR PNG (PQ)'
+    Invoke-ViewerInput invoke CropHdrTransferSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke 'HLG' --type ListItem
+    Assert-ViewerText '输出格式 · HDR PNG (HLG)'
+    Invoke-ViewerInput set-value ExportHlgPeakBox 600
+    Assert-ViewerText '最大1000" value="600"'
+    Save-TestImage ApplyCropButton '裁剪-HLG.png'
+    Assert-ViewerText 'CropSize' -Absent
+    $png = [IO.File]::ReadAllBytes("$out\裁剪-HLG.png")
+    $w = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($png,16))
+    $h = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($png,20))
+    if ($w -ne 461 -or $h -ne 230 -or $png[24] -ne 16 -or $png[25] -ne 2 -or
+        [Text.Encoding]::ASCII.GetString($png,37,4) -ne 'cICP' -or ($png[41..44] -join ',') -ne '9,18,0,1') {
+        throw 'Expected a 461 x 230 RGB48 BT.2020 HLG PNG'
+    }
+    Write-Output 'Verified RGB48 HLG crop and cICP'
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-ViewerText 'CropHdrTransferSelector'
+    Invoke-ViewerInput invoke CropExportModeSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke '转为 Ultra HDR' --type ListItem
+    Assert-ViewerText 'CropUltraHdrBaseGamutSelector'
+    Invoke-ViewerInput invoke CropUltraHdrGainMapModeSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke 'RGB Gain-map' --type ListItem
+    Assert-ViewerText '增益图模式 · RGB'
+    Save-TestImage ApplyCropButton '裁剪-RGB.jpg'
+    Assert-ViewerText 'CropSize' -Absent
+    & $decoder -m 1 -j "$out\裁剪-RGB.jpg" -o 0 -O 4 -z "$out\rgb.raw"
+    if ($LASTEXITCODE -or (Get-Item -LiteralPath "$out\rgb.raw").Length -ne 461*230*8) {
+        throw 'Failed to reconstruct the regenerated HDR crop'
+    }
+    # Inspect the auxiliary JPEG's actual SOF component count.
+    $data = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes("$out\裁剪-RGB.jpg"))
+    if ($data -cnotmatch '\xff\xd9\xff\xd8[\s\S]*?\xff[\xc0-\xc2]..\x08....\x03') {
+        throw 'Expected an RGB auxiliary JPEG'
+    }
+    Write-Output 'Verified regenerated three-channel gain map crop with libultrahdr'
     foreach ($case in @(@('0',79.2),@('37.5',106.4),@('100',175.7))) {
         $weight = $case[0]
         Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton

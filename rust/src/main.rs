@@ -32,8 +32,7 @@ fn main() {
     let policy = WindowPolicy::new()
         .title(tr!(RustTitle))
         .theme(WindowTheme::System)
-        .client_size(1305.0, 832.0)
-        .minimum_client_size(420.0, 320.0);
+        .client_size(1305.0, 832.0);
     let result = App::run_component_with_policy::<viewer::Viewer>((paths, preferences), policy);
     batch::shutdown();
     if let Err(error) = result {

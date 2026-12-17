@@ -8,6 +8,7 @@ $ErrorActionPreference = 'Stop'
 $null = Get-Command winapp -ErrorAction Stop
 $exe = (Get-Item -LiteralPath $Viewer).FullName
 . (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
+. (Join-Path $PSScriptRoot 'bench/ViewerSize.ps1')
 $languages = [ordered]@{}
 foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'strings/languages.txt')) {
     $tag,$name = $line.Split('|')
@@ -66,9 +67,17 @@ try {
         Confirm-Labels @('ExportFormatSelector','SecondaryButton',$t['CropCancel'])
         Invoke-ViewerInput invoke CloseButton
         Start-Sleep -Milliseconds 400
-        Invoke-ViewerInput invoke ViewerMoreButton
-        Confirm-Labels @($t['NavSettings'],$t['NavAbout'])
+        if (![ProbeSize]::Resize($process.MainWindowHandle, 420, 570)) { throw "Could not shrink window for $tag" }
+        Start-Sleep -Milliseconds 550
+        Invoke-ViewerInput click ViewerMoreButton
+        $items = foreach ($key in 'ViewerCommandOpen','ViewerCommandCrop','ViewerCommandExport','ViewerCommandInfo','ViewerCommandAnalysis','NavSettings','NavAbout') {
+            'MenuItem "' + $t[$key] + '"'
+        }
+        Confirm-Labels $items
+        Write-Output "Verified $tag menu at 420 DIP"
+
         Invoke-ViewerInput invoke $t['NavSettings'] --type MenuItem
+        if (![ProbeSize]::Resize($process.MainWindowHandle, 1320, 840)) { throw "Could not expand window for $tag" }
         Confirm-Labels @('LanguageSelector',$t['SettingsLanguageSelector.Header'],$t['SettingsThemeSelector.Header'])
         if ($i + 1 -lt $tags.Count) {
             $next = $tags[$i+1]

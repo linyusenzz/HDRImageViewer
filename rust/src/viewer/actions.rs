@@ -88,6 +88,66 @@ fn remaining(paths: &[PathBuf], path: &std::path::Path) -> (Vec<PathBuf>, Option
     (paths, next)
 }
 
+// Only offer export modes supported by the current source. The concrete
+// encoder remains selectable within a mode, including the linear formats.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CropMode {
+    Sdr,
+    Preserve,
+    Gain,
+    Single,
+}
+
+impl CropMode {
+    fn for_format(format: ExportFormat) -> Self {
+        match format {
+            ExportFormat::Preserve => Self::Preserve,
+            ExportFormat::Gain(..) => Self::Gain,
+            ExportFormat::Png | ExportFormat::Jpeg | ExportFormat::Tiff => Self::Sdr,
+            _ => Self::Single,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => tr!(CropModeSdrPreview),
+            Self::Preserve => tr!(CropModeGainMapLossless),
+            Self::Gain => tr!(CropModeConvertToUltraHdr),
+            Self::Single => tr!(CropModeSingleLayerHdr),
+        }
+    }
+
+    fn options(formats: &[ExportFormat]) -> Vec<(Self, ExportFormat)> {
+        [Self::Sdr, Self::Preserve, Self::Gain, Self::Single]
+            .into_iter()
+            .filter_map(|mode| {
+                formats
+                    .iter()
+                    .copied()
+                    .find(|&f| Self::for_format(f) == mode)
+                    .map(|f| (mode, f))
+            })
+            .collect()
+    }
+
+    fn codecs(current: ExportFormat, formats: &[ExportFormat]) -> Vec<ExportFormat> {
+        formats
+            .iter()
+            .copied()
+            .filter(|&candidate| {
+                if Self::for_format(current) != Self::for_format(candidate) {
+                    return false;
+                }
+                match candidate {
+                    ExportFormat::Pq(_) => !matches!(current, ExportFormat::Hlg(..)),
+                    ExportFormat::Hlg(..) => matches!(current, ExportFormat::Hlg(..)),
+                    _ => true,
+                }
+            })
+            .collect()
+    }
+}
+
 impl Viewer {
     pub(super) fn context_menu(&self, ctx: &ViewContext<Self>) -> Menu {
         Menu::new(
@@ -181,8 +241,88 @@ impl Viewer {
         )
     }
 
+    fn crop_output(&self, ctx: &ViewContext<Self>, current: ExportFormat) -> View {
+        let mode = CropMode::for_format(current);
+        let options = CropMode::options(self.formats());
+        let selected = options
+            .iter()
+            .position(|&(m, _)| m == mode)
+            .unwrap_or_default();
+        let modes = ComboBox::new()
+            .automation_id("CropExportModeSelector")
+            .automation_name(tr!(CropExportMode))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .items_source(options.iter().map(|(m, _)| m.label()))
+            .selected_index(selected)
+            .on_selection_changed(ctx.callback(move |i: Option<usize>| {
+                let format = i
+                    .filter(|&i| i != selected)
+                    .and_then(|i| options.get(i))
+                    .map(|(_, f)| f.index());
+                Message::File(Update::ExportFormat(format))
+            }));
+        let mut fields: Vec<View> =
+            vec![inspector::caption(tr!(CropExportMode)).into(), modes.into()];
+        if mode == CropMode::Preserve {
+            fields.push(inspector::caption(tr!(PreserveNote)).into());
+        } else {
+            if let Some((codec, transfer)) = current.coded() {
+                let curve = ComboBox::new()
+                    .automation_id("CropHdrTransferSelector")
+                    .automation_name(tr!(CropHdrCurve))
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .items_source(["PQ HDR10", "HLG"])
+                    .selected_index(usize::from(transfer == 18))
+                    .on_selection_changed(ctx.callback(move |i| {
+                        let format = match i {
+                            Some(0) => Some(ExportFormat::Pq(codec)),
+                            Some(1) => Some(ExportFormat::Hlg(codec, 1000)),
+                            _ => None,
+                        };
+                        Message::File(Update::ExportFormat(format.map(ExportFormat::index)))
+                    }));
+                fields.push(inspector::caption(tr!(CropHdrCurve)).into());
+                fields.push(curve.into());
+            }
+            let codecs = CropMode::codecs(current, self.formats());
+            let index = codecs
+                .iter()
+                .position(|f| f.index() == current.index())
+                .unwrap_or_default();
+            let selector = ComboBox::new()
+                .automation_id("ExportFormatSelector")
+                .automation_name(format!("{} · {}", tr!(OutputFormat), current.label()))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .items_source(codecs.iter().copied().map(ExportFormat::label))
+                .selected_index(index)
+                .on_selection_changed(ctx.callback(move |i: Option<usize>| {
+                    Message::File(Update::ExportFormat(
+                        i.and_then(|i| codecs.get(i)).map(|f| f.index()),
+                    ))
+                }));
+            fields.push(inspector::caption(tr!(OutputFormat)).into());
+            fields.push(self.format_options(ctx, selector, current));
+            if mode == CropMode::Gain {
+                fields.push(
+                    ComboBox::new()
+                        .automation_id("CropUltraHdrBaseGamutSelector")
+                        .automation_name(tr!(CropUltraHdrBaseGamut))
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .is_enabled(false)
+                        .items_source([tr!(CropUltraHdrBaseGamutP3)])
+                        .selected_index(0)
+                        .into(),
+                );
+            }
+        }
+        StackPanel::new().spacing(6.).children(fields).into()
+    }
+
     pub(super) fn output_selector(&self, ctx: &ViewContext<Self>) -> View {
         let t = self.file_actions.format;
+        if self.crop.is_some() {
+            return self.crop_output(ctx, t);
+        }
         let selector = ComboBox::new()
             .automation_id("ExportFormatSelector")
             .automation_name(format!("{} · {}", tr!(OutputFormat), t.label()))
@@ -190,15 +330,17 @@ impl Viewer {
             .items_source(self.formats().iter().copied().map(ExportFormat::label))
             .selected_index(t.index())
             .on_selection_changed(ctx.callback(|i| Message::File(Update::ExportFormat(i))));
-        if t == ExportFormat::Preserve && self.crop.is_some() {
-            return StackPanel::new()
-                .spacing(6.)
-                .children((selector, inspector::caption(tr!(PreserveNote))))
-                .into();
-        }
+        self.format_options(ctx, selector, t)
+    }
+
+    fn format_options(&self, ctx: &ViewContext<Self>, selector: ComboBox, t: ExportFormat) -> View {
         if let ExportFormat::Gain(_, rgb) = t {
             let mode = ComboBox::new()
-                .automation_id("ExportGainMapMode")
+                .automation_id(if self.crop.is_some() {
+                    "CropUltraHdrGainMapModeSelector"
+                } else {
+                    "ExportGainMapMode"
+                })
                 .automation_name(if rgb { tr!(GainRgb) } else { tr!(GainMono) })
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .items_source([tr!(CropUltraHdrMonochrome), tr!(SaveAsGainMapRgb)])
@@ -406,7 +548,15 @@ impl Viewer {
                 if let Some(&t) = index.and_then(|i| self.formats().get(i))
                     && t.index() != self.file_actions.format.index()
                 {
-                    self.file_actions.format = t;
+                    self.file_actions.format = match (self.file_actions.format, t) {
+                        (ExportFormat::Gain(_, rgb), ExportFormat::Gain(codec, _)) => {
+                            ExportFormat::Gain(codec, rgb)
+                        }
+                        (ExportFormat::Hlg(_, peak), ExportFormat::Hlg(codec, _)) => {
+                            ExportFormat::Hlg(codec, peak)
+                        }
+                        _ => t,
+                    };
                 }
             }
             Update::GainMode(index) => {
@@ -588,6 +738,39 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crop_modes_reach_every_supported_encoder_and_transfer() {
+        use CropMode::*;
+        for (hdr, keep, expected) in [
+            (false, false, vec![Sdr]),
+            (true, false, vec![Sdr, Gain, Single]),
+            (true, true, vec![Sdr, Preserve, Gain, Single]),
+        ] {
+            let formats = ExportFormat::available(hdr, keep);
+            let choices = CropMode::options(formats);
+            assert_eq!(
+                choices.iter().map(|&(m, _)| m).collect::<Vec<_>>(),
+                expected
+            );
+            let mut reached = Vec::new();
+            for (mode, first) in choices {
+                let available = CropMode::codecs(first, formats);
+                for f in available {
+                    assert_eq!(CropMode::for_format(f), mode);
+                    reached.push(f);
+                    if let ExportFormat::Pq(codec) = f {
+                        let hlg = ExportFormat::Hlg(codec, 1000);
+                        assert!(CropMode::codecs(hlg, formats).contains(&hlg));
+                        assert!(!CropMode::codecs(hlg, formats).contains(&f));
+                        reached.push(hlg);
+                    }
+                }
+            }
+            reached.sort_by_key(|f| f.index());
+            assert_eq!(reached, formats);
+        }
+    }
+
     #[test]
     fn deleting_prefers_next_then_previous_and_handles_the_last_file() {
         let paths: Vec<_> = ["a.png", "b.png", "c.png"]

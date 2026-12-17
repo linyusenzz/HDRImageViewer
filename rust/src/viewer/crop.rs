@@ -26,6 +26,27 @@ pub enum Update {
     All,
 }
 
+// A resized window can make the source crop much smaller than the original
+// drag handles. Reserve the middle third for the edge and move the corners
+// outwards on very thin pictures, keeping the three hit regions disjoint.
+fn grip_span(length: f64, direction: i8) -> (f64, f64) {
+    let third = length / 3.;
+    if direction == 0 {
+        let size = third.min(22.);
+        return ((length - size) * 0.5, size);
+    }
+    let size = (third - 2.).clamp(12., 24.);
+    let start = (third - size).min(2.);
+    (
+        if direction < 0 {
+            start
+        } else {
+            length - start - size
+        },
+        size,
+    )
+}
+
 impl Crop {
     fn scale(&self, view: (f64, f64)) -> f64 {
         (view.0 / self.source.0 as f64)
@@ -91,6 +112,7 @@ impl Crop {
         let (w, h) = (self.source.0 as f64 * scale, self.source.1 as f64 * scale);
         let [x, y, cw, ch] = self.rect.map(|v| v as f64 * scale);
         let white = Color::argb(245, 255, 255, 255);
+        let ink = Color::argb(160, 0, 0, 0);
         let at = |left: f64, top: f64, width: f64, height: f64| {
             Border::new()
                 .horizontal_alignment(HorizontalAlignment::Left)
@@ -132,7 +154,8 @@ impl Crop {
         parts.push(
             draggable(
                 at(x, y, cw, ch)
-                    .border_brush(white)
+                    .corner_radius(4.)
+                    .border_brush(ink)
                     .border_thickness(2.)
                     .background(Color::argb(1, 0, 0, 0)),
                 (0, 0),
@@ -141,6 +164,19 @@ impl Crop {
             )
             .into(),
         );
+        // A light line with a dark edge stays legible over both black and HDR white.
+        let mut guide = |left, top, width, height| {
+            parts.push(
+                at(left, top, width, height)
+                    .is_hit_test_visible(false)
+                    .background(Color::argb(108, 0, 0, 0))
+                    .into(),
+            );
+        };
+        for n in [1., 2.] {
+            guide(x + cw * n / 3., y, 2., ch);
+            guide(x, y + ch * n / 3., cw, 2.);
+        }
         for n in [1., 2.] {
             for line in [
                 at(x + cw * n / 3., y, 1., ch),
@@ -163,20 +199,44 @@ impl Crop {
             (-1, 1, "CropBottomLeftThumb", tr!(CropHandleBottomLeft)),
             (1, 1, "CropBottomRightThumb", tr!(CropHandleBottomRight)),
         ] {
-            let px = x + (1. + f64::from(a)) * cw / 2.;
-            let py = y + (1. + f64::from(b)) * ch / 2.;
-            let grip = Border::new()
-                .width(if a == 0 { 22. } else { 10. })
-                .height(if b == 0 { 22. } else { 10. })
-                .corner_radius(4.)
-                .background(white)
-                .border_brush(Color::argb(160, 35, 35, 35))
-                .border_thickness(1.);
+            let (left, width) = grip_span(cw, a);
+            let (top, height) = grip_span(ch, b);
+            let stroke = (width.min(height) * 0.3).clamp(2., 5.);
+            let mut mark: Vec<View> = Vec::new();
+            let grip = |gx, gy, gw, gh| {
+                at(gx, gy, gw, gh)
+                    .background(white)
+                    .border_brush(Color::argb(165, 0, 0, 0))
+                    .border_thickness(1.)
+                    .corner_radius(2.)
+            };
+            if b != 0 {
+                mark.push(
+                    grip(
+                        0.,
+                        if b < 0 { 0. } else { height - stroke },
+                        width,
+                        stroke.min(height),
+                    )
+                    .into(),
+                );
+            }
+            if a != 0 {
+                mark.push(
+                    grip(
+                        if a < 0 { 0. } else { width - stroke },
+                        0.,
+                        stroke.min(width),
+                        height,
+                    )
+                    .into(),
+                );
+            }
             parts.push(
                 draggable(
-                    at(px - 14., py - 14., 28., 28.)
+                    at(x + left, y + top, width, height)
                         .background(Color::argb(1, 0, 0, 0))
-                        .content(grip),
+                        .content(Grid::new().children(mark)),
                     (a, b),
                     id,
                     label,
@@ -203,9 +263,15 @@ impl Crop {
         let info = StackPanel::new().spacing(12.).children((
             TextBlock::new()
                 .text(tr!(ViewerCommandCrop))
+                .automation_id("CropPanelTitle")
                 .font_size(20.)
                 .font_weight(FontWeight::SEMI_BOLD),
-            caption(tr!(ViewerCropHint)),
+            caption(tr!(ViewerCropHint)).automation_id("CropPanelHint"),
+            TextBlock::new()
+                .automation_id("CropOutputLabel")
+                .text(tr!(ViewerCropOutput))
+                .font_weight(FontWeight::SEMI_BOLD),
+            viewer.output_selector(ctx),
             TextBlock::new()
                 .automation_id("CropSize")
                 .text(format!("{w} × {h} px"))
@@ -224,37 +290,7 @@ impl Crop {
                         .automation_id("CropAll")
                         .on_click(ctx.callback(|()| Message::Crop(Update::All))),
                 )),
-            TextBlock::new()
-                .text(tr!(OutputFormat))
-                .font_weight(FontWeight::SEMI_BOLD),
-            viewer.output_selector(ctx),
         ));
-        let info = if wide {
-            info
-        } else {
-            StackPanel::new().spacing(6.).children((
-                TextBlock::new()
-                    .automation_id("CropSize")
-                    .text(format!("{}   {w} × {h} px", tr!(ViewerCommandCrop)))
-                    .font_weight(FontWeight::SEMI_BOLD),
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.)
-                    .children((
-                        Button::new()
-                            .content(tr!(InspectorReset_Content))
-                            .automation_id("CropReset")
-                            .on_click(ctx.callback(|()| Message::Crop(Update::Reset))),
-                        Button::new()
-                            .content(tr!(SelectAll))
-                            .automation_id("CropAll")
-                            .on_click(ctx.callback(|()| Message::Crop(Update::All))),
-                        caption(format!("X {x}    Y {y}"))
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )),
-                viewer.output_selector(ctx),
-            ))
-        };
         let actions = Grid::new()
             .grid_row(1)
             .margin(Thickness::new(0., 8., 0., 0.))
@@ -271,7 +307,7 @@ impl Crop {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .margin(Thickness::new(4., 0., 0., 0.))
                     .style(ButtonStyle::Accent)
-                    .content(tr!(ContextMenuSaveAs))
+                    .content(tr!(CropApply))
                     .automation_id("ApplyCropButton")
                     .on_click(
                         ctx.callback(|()| Message::Action(Action::File(actions::Command::Save))),
@@ -302,7 +338,10 @@ impl Crop {
                 .width(chrome::INSPECTOR_WIDTH - 20.)
                 .into()
         } else {
-            panel.grid_row(1).max_height(204.).into()
+            panel
+                .grid_row(1)
+                .max_height(viewer.chrome.crop_height())
+                .into()
         }
     }
 }
@@ -327,7 +366,16 @@ impl Viewer {
                 zoom: self.magnification,
                 pan: renderer.pan(),
             };
-            crop.change(Update::Reset, self.viewport);
+            // Fit to the canvas that will remain after placing the controls.
+            // A later resize must preserve the chosen source rectangle.
+            let chrome = &self.chrome;
+            let mut view = (chrome.width, chrome.height - 48. - 44.);
+            if chrome.wide() {
+                view.0 -= chrome::INSPECTOR_WIDTH;
+            } else {
+                view.1 -= chrome.crop_height() + 16.;
+            }
+            crop.change(Update::Reset, view);
             self.crop = Some(crop);
             self.magnification = Zoom::Fit;
             renderer.center();
@@ -342,6 +390,18 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_frames_have_separate_edge_and_corner_handles() {
+        for size in [3., 6.5, 32., 45., 64., 100., 4096.] {
+            let (left, a) = grip_span(size, -1);
+            let (center, b) = grip_span(size, 0);
+            let (right, c) = grip_span(size, 1);
+            assert!(left + a <= center + 1e-6 && center + b <= right + 1e-6);
+            assert!((left + right + c - size).abs() < 1e-6);
+            assert!(a >= 12. && c >= 12. && b > 0.);
+        }
+    }
+
     #[test]
     fn source_crop_tracks_drag_and_stays_inside_image() {
         let mut crop = Crop {

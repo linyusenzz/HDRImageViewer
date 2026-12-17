@@ -90,6 +90,7 @@ impl Viewer {
         let scale = self.magnification.scale(self.scales());
         let percentage = scale * 100.;
         let loaded = self.current.is_some();
+        let interactive = loaded && self.crop.is_none();
         let label = if !loaded {
             "—".into()
         } else if (percentage - percentage.round()).abs() < 0.05 {
@@ -121,7 +122,7 @@ impl Viewer {
         );
         let button = |glyph, label, id, action, enabled| {
             chrome::icon(glyph, label, id)
-                .is_enabled(loaded && enabled)
+                .is_enabled(interactive && enabled)
                 .on_click(ctx.callback(move |()| Message::Action(action)))
                 .tooltip(label)
         };
@@ -134,7 +135,7 @@ impl Viewer {
                 self.magnification != Zoom::Fit,
             ),
             DropDownButton::new()
-                .is_enabled(loaded)
+                .is_enabled(interactive)
                 .width(104.)
                 .height(32.)
                 .automation_name(format!("{} {label}", tr!(ViewerZoom)))
@@ -160,7 +161,7 @@ impl Viewer {
         if width >= 760. {
             tools.push(
                 Slider::new()
-                    .is_enabled(loaded)
+                    .is_enabled(interactive)
                     .width(140.)
                     .minimum(1.)
                     .maximum(800.)

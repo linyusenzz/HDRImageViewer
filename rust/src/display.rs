@@ -11,6 +11,7 @@ use windows::{
             Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
         },
         UI::{
+            HiDpi::GetDpiForWindow,
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -237,6 +238,14 @@ pub fn observe(
     }
 }
 
+// MainWindow.xaml.cs applies a minimum to the outer window in DIPs.
+// Reactor's client minimum includes an extra frame and only covers resizing
+// through the presenter. Also handle moves made by window managers.
+fn minimum_window(dpi: u32) -> (i32, i32) {
+    let pixels = |dips: u32| (dips * dpi.max(96)).div_ceil(96) as i32;
+    (pixels(420), pixels(320))
+}
+
 unsafe extern "system" fn watch_proc(
     hwnd: HWND,
     msg: u32,
@@ -252,6 +261,25 @@ unsafe extern "system" fn watch_proc(
             drop(Box::from_raw(ptr));
         } else {
             let watch = &*ptr;
+            // The viewer removes WS_THICKFRAME while in borderless full screen.
+            if matches!(msg, WM_GETMINMAXINFO | WM_WINDOWPOSCHANGING)
+                && l.0 != 0
+                && GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as isize != 0
+            {
+                let (width, height) = minimum_window(GetDpiForWindow(hwnd));
+                if msg == WM_GETMINMAXINFO {
+                    let result = DefSubclassProc(hwnd, msg, w, l);
+                    let min = &mut (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize;
+                    min.x = min.x.max(width);
+                    min.y = min.y.max(height);
+                    return result;
+                }
+                let pos = &mut *(l.0 as *mut WINDOWPOS);
+                if !pos.flags.contains(SWP_NOSIZE) && !IsIconic(hwnd).as_bool() {
+                    pos.cx = pos.cx.max(width);
+                    pos.cy = pos.cy.max(height);
+                }
+            }
             // A WinUI ContentDialog must be hidden before its XamlRoot is destroyed.
             if msg == WM_CLOSE && watch.modal.get() {
                 (watch.notify)(WindowEvent::CloseDialog);
@@ -279,6 +307,14 @@ unsafe extern "system" fn watch_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_limits_scale_with_the_current_display() {
+        assert_eq!(minimum_window(96), (420, 320));
+        assert_eq!(minimum_window(120), (525, 400));
+        assert_eq!(minimum_window(144), (630, 480));
+        assert_eq!(minimum_window(157), (687, 524));
+    }
 
     #[test]
     #[ignore = "requires a non-mirrored physical primary monitor with EDID"]

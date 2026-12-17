@@ -21,23 +21,7 @@ $broken = Join-Path $root 'aa.jpg'
 $badPath = Join-Path $root 'bad.png'
 $process = $null
 
-if(!('ProbeSize' -as [type])){ Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class ProbeSize {
- [DllImport("user32")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr z, int x,int y,int w,int h,uint flags);
- [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr hwnd);
- [DllImport("user32")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
- public static bool Resize(IntPtr hwnd, double width, double height) {
-   var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
-   try {
-      var scale = GetDpiForWindow(hwnd) / 96.0;
-      return SetWindowPos(hwnd, IntPtr.Zero, 0, 0, (int)(width*scale), (int)(height*scale), 0x16);
-   } finally { SetThreadDpiAwarenessContext(old); }
- }
-}
-'@
-};
+. (Join-Path $PSScriptRoot 'bench/ViewerSize.ps1')
 
 . (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
 
@@ -131,13 +115,25 @@ try {
     Invoke-ViewerInput drag CropTopLeftThumb CropFrame
     Assert-ViewerText 'CropSize Text "461 × 230 px"' -Absent
     Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · SDR PNG"'
+    Assert-ViewerText 'CropExportModeSelector ComboBox "裁切导出模式"'
+    Assert-ViewerText 'ApplyCropButton Button "完成"'
+    Assert-ViewerText 'FolderPositionText Text "3 / 3"'
+    Invoke-ViewerInput invoke CropExportModeSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke '单层 HDR 转换' --type ListItem
+    Assert-ViewerText 'CropHdrTransferSelector ComboBox "裁切 HDR 曲线"'
+    Assert-ViewerText '输出格式 · HDR PNG (PQ)'
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'OpenEXR (16 位浮点)' --type ListItem
     Assert-ViewerText '输出格式 · OpenEXR (16 位浮点)'
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
+    Invoke-ViewerInput invoke 'HDR PNG (PQ)' --type ListItem
+    Assert-ViewerText '输出格式 · HDR PNG (PQ)'
+    Invoke-ViewerInput invoke CropHdrTransferSelector
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'HLG' --type ListItem
     Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · HDR PNG (HLG)"'
     Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
     Invoke-ViewerInput set-value ExportHlgPeakBox 600
@@ -336,15 +332,18 @@ try {
     Assert-ViewerText 'MenuItem "裁剪"'
     Invoke-ViewerInput invoke '裁剪' --type MenuItem
     Assert-ViewerText 'ApplyCropButton'
-    Assert-ViewerText 'ExportFormatSelector'
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'JPEG · 保留原增益图' --type ListItem
+    Assert-ViewerText 'CropExportModeSelector'
+    Invoke-ViewerInput scroll-into-view CropExportModeSelector
+    Invoke-ViewerInput invoke CropExportModeSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke 'Gain-map 保真裁切' --type ListItem
     Assert-ViewerText '保留原映射参数和色彩配置'
     Assert-ViewerText 'ExportGainWeightBox' -Absent
     Invoke-ViewerInput invoke CancelCropButton
     Assert-ViewerText 'CropFrame' -Absent
-    Invoke-ViewerInput invoke TopInspectorToggleButton
+    Invoke-ViewerInput click ViewerMoreButton
+    Assert-ViewerText 'MenuItem "信息"'
+    Invoke-ViewerInput click '信息' --type MenuItem
     Assert-ViewerText 'InspectorSectionSelector'
     Invoke-ViewerInput invoke ExifExpander
     Assert-ViewerText 'ExifExpander Button "拍摄参数 (EXIF)" [expanded]'

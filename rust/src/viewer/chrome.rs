@@ -8,11 +8,17 @@ pub(super) const INSPECTOR_WIDTH: f64 = 352.;
 #[derive(Default)]
 pub(super) struct Chrome {
     pub width: f64,
+    pub height: f64,
     pub overlay: bool,
     pub(super) restored: Option<(WINDOWPLACEMENT, isize)>,
 }
 
 impl Chrome {
+    pub fn crop_height(&self) -> f64 {
+        // Exclude the 48 DIP title bar, as in HomeRoot.ActualHeight.
+        ((self.height - 48.) * 0.45).clamp(160., 240.)
+    }
+
     pub fn wide(&self) -> bool {
         self.width >= 920.
     }
@@ -100,6 +106,67 @@ pub(super) fn icon(glyph: &'static str, label: &'static str, id: &'static str) -
         .automation_id(id)
 }
 
+// The WinUI TitleBar reserves both caption insets. Within its content,
+// MainWindow keeps up to 35% for the filename plus two 12 DIP gaps.
+struct TitleLayout {
+    content: f64,
+    labels: bool,
+    widths: [f64; 5],
+    visible: usize,
+}
+
+impl TitleLayout {
+    const MORE: f64 = 52.;
+    const SEPARATOR: f64 = 5.;
+
+    fn new(width: f64, labels: [&str; 5]) -> Self {
+        let content = (width - if width < 420. { 296. } else { 278. }).max(Self::MORE);
+        let available = (content - (content * 0.35).min(360.) - 24.).max(Self::MORE);
+        let show_labels = width >= 640.;
+        let widths = labels.map(|label| {
+            if !show_labels {
+                return 68.;
+            }
+            // Reserve a full 12 DIP em for CJK and a conservative advance
+            // for Latin/Cyrillic. The button includes icon, padding and gap.
+            let text: f64 = label
+                .chars()
+                .map(|ch| if ch >= '\u{2e80}' { 12. } else { 8. })
+                .sum();
+            48. + text.max(24.)
+        });
+        let mut used = Self::MORE;
+        let mut visible = 0;
+        for (i, w) in widths.iter().enumerate() {
+            used += w;
+            if i == 3 {
+                used += Self::SEPARATOR;
+            }
+            if used > available {
+                break;
+            }
+            visible += 1;
+        }
+        Self {
+            content,
+            labels: show_labels,
+            widths,
+            visible,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TitleCommand {
+    id: &'static str,
+    label: &'static str,
+    glyph: &'static str,
+    tip: &'static str,
+    action: Action,
+    active: bool,
+    enabled: bool,
+}
+
 impl Viewer {
     pub(super) fn inspector_visible(&self) -> bool {
         self.page == Page::Image
@@ -113,190 +180,162 @@ impl Viewer {
     }
 
     pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> TitleBar {
-        // Reserve more room for long translations (including the exit-crop
-        // label). Keep every command accessible in icon-only mode.
-        let long_labels = [
-            tr!(ViewerCommandOpen),
-            tr!(ExitCrop),
-            tr!(ViewerCommandExport),
-            tr!(ViewerCommandInfo),
-            tr!(ViewerCommandAnalysis),
-        ]
-        .iter()
-        .any(|label| label.chars().count() > 4);
-        let wide = self.chrome.width >= if long_labels { 1024. } else { 640. };
-        let action = |a| ctx.callback(move |()| Message::Action(a));
-        let command = |glyph: &'static str,
-                       label: &'static str,
-                       id: &'static str,
-                       tip: &'static str,
-                       command: Action,
-                       active| {
-            let mut content = vec![View::from(FontIcon::new().glyph(glyph).font_size(16.))];
-            if wide {
-                content.push(TextBlock::new().text(label).font_size(12.).into());
-            }
-            Button::new()
-                .style(if active {
-                    ButtonStyle::Accent
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .height(36.)
-                .padding(Thickness::xy(9., 0.))
-                .content(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(8.)
-                        .children(content),
-                )
-                .automation_id(id)
-                .automation_name(tip)
-                .on_click(action(command))
-        };
         let loaded = self.current.is_some();
         let cropping = self.crop.is_some();
-        let mut primary = Vec::new();
-        let mut overflow = Vec::new();
-        // The native TitleBar reserves space on both sides of the content
-        // for the caption buttons. Retain Open, Info and the overflow menu at
-        // minimum width. Crop mode always exposes an exit and save button.
-        let compact = self.chrome.width < 565. || (wide && self.chrome.width < 735.);
-        if !compact || !cropping {
-            primary.push(
-                command(
-                    "\u{e8e5}",
-                    tr!(ViewerCommandOpen),
-                    "OpenImageButton",
-                    tr!(OpenShortcut),
-                    Action::Open,
-                    false,
-                )
-                .is_enabled(!cropping)
-                .tooltip(tr!(OpenShortcut)),
-            );
-        }
-        if !compact || cropping {
-            primary.push(
-                command(
-                    "\u{e7a8}",
-                    if cropping {
-                        tr!(ExitCrop)
-                    } else {
-                        tr!(ViewerCommandCrop)
-                    },
-                    "TopCropButton",
-                    tr!(ViewerCommandCrop),
-                    Action::Crop,
-                    cropping,
-                )
-                .is_enabled(loaded)
-                .tooltip(if cropping {
+        let commands = [
+            TitleCommand {
+                id: "OpenImageButton",
+                label: tr!(ViewerCommandOpen),
+                glyph: "\u{e8e5}",
+                tip: tr!(OpenShortcut),
+                action: Action::Open,
+                active: false,
+                enabled: !cropping,
+            },
+            TitleCommand {
+                id: "TopCropButton",
+                label: if cropping {
+                    tr!(ExitCrop)
+                } else {
+                    tr!(ViewerCommandCrop)
+                },
+                glyph: "\u{e7a8}",
+                tip: if cropping {
                     tr!(ExitCropShortcut)
                 } else {
                     tr!(ViewerCommandCrop)
-                }),
-            );
+                },
+                action: Action::Crop,
+                active: cropping,
+                enabled: loaded,
+            },
+            TitleCommand {
+                id: "SingleLayerHdrSaveAsButton",
+                label: tr!(ViewerCommandExport),
+                glyph: "\u{e74e}",
+                tip: tr!(SaveShortcut),
+                action: Action::File(actions::Command::Save),
+                active: false,
+                enabled: loaded,
+            },
+            TitleCommand {
+                id: "TopInspectorToggleButton",
+                label: tr!(ViewerCommandInfo),
+                glyph: "\u{e946}",
+                tip: tr!(InspectorShortcut),
+                action: Action::Inspector,
+                active: self.inspector_visible(),
+                enabled: !cropping,
+            },
+            TitleCommand {
+                id: "ViewerToolsButton",
+                label: tr!(ViewerCommandAnalysis),
+                glyph: "\u{e9d9}",
+                tip: tr!(ToolbarViewerToolsToolTip),
+                action: Action::Analysis,
+                active: false,
+                enabled: !cropping,
+            },
+        ];
+        let layout = TitleLayout::new(self.chrome.width, commands.map(|cmd| cmd.label));
+        let mut primary: Vec<View> = Vec::new();
+        let mut overflow = Vec::new();
+        for (i, cmd) in commands.iter().copied().enumerate() {
+            if i >= layout.visible {
+                overflow.push(CommandBarCommand::Button {
+                    key: cmd.id.into(),
+                    label: cmd.label.into(),
+                    icon: Some(Icon::font(cmd.glyph)),
+                    enabled: cmd.enabled,
+                });
+                continue;
+            }
+            if i == 3 {
+                primary.push(
+                    Border::new()
+                        .width(1.)
+                        .height(30.)
+                        .margin(Thickness::xy((TitleLayout::SEPARATOR - 1.) / 2., 0.))
+                        .background(self.ink(42))
+                        .into(),
+                );
+            }
+            let mut content = vec![View::from(FontIcon::new().glyph(cmd.glyph).font_size(16.))];
+            if layout.labels {
+                content.push(TextBlock::new().text(cmd.label).font_size(12.).into());
+            }
             primary.push(
-                command(
-                    "\u{e74e}",
-                    tr!(ViewerCommandExport),
-                    "SingleLayerHdrSaveAsButton",
-                    tr!(SaveShortcut),
-                    Action::File(actions::Command::Save),
-                    false,
-                )
-                .is_enabled(loaded)
-                .tooltip(tr!(SaveShortcut)),
+                Button::new()
+                    .style(if cmd.active {
+                        ButtonStyle::Accent
+                    } else {
+                        ButtonStyle::Subtle
+                    })
+                    .width(layout.widths[i] - 4.)
+                    .height(36.)
+                    .margin(Thickness::xy(2., 0.))
+                    .padding(0.)
+                    .content(
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.)
+                            .children(content),
+                    )
+                    .automation_id(cmd.id)
+                    .automation_name(cmd.tip)
+                    .is_enabled(cmd.enabled)
+                    .on_click(ctx.callback(move |()| Message::Action(cmd.action)))
+                    .tooltip(cmd.tip),
             );
-        } else if loaded {
-            overflow.extend([
-                MenuItem::item("crop", tr!(ViewerCommandCrop)),
-                MenuItem::item("save", tr!(SaveShortcut)),
-            ]);
         }
         if !cropping {
-            overflow.push(MenuItem::item("batch", tr!(ToolbarBatchExport)));
-        }
-        if !compact {
-            primary.push(
-                Border::new()
-                    .width(1.)
-                    .height(22.)
-                    .margin(Thickness::xy(3., 0.))
-                    .background(self.ink(42))
-                    .into(),
-            );
-        }
-        if !compact || !cropping {
-            primary.push(
-                command(
-                    "\u{e946}",
-                    tr!(ViewerCommandInfo),
-                    "TopInspectorToggleButton",
-                    tr!(InspectorShortcut),
-                    Action::Inspector,
-                    self.inspector_visible(),
-                )
-                .is_enabled(!cropping)
-                .tooltip(tr!(InspectorShortcut)),
-            );
-        }
-        if !compact {
-            primary.push(
-                command(
-                    "\u{e9d9}",
-                    tr!(ViewerCommandAnalysis),
-                    "ViewerToolsButton",
-                    tr!(ToolbarViewerTools),
-                    Action::Analysis,
-                    false,
-                )
-                .is_enabled(!cropping)
-                .tooltip(tr!(ToolbarViewerToolsToolTip)),
-            );
-        } else if !cropping {
-            overflow.push(MenuItem::item("analysis", tr!(ToolbarViewerTools)));
-        }
-        if loaded {
+            if !overflow.is_empty() {
+                overflow.push(CommandBarCommand::separator("before-batch"));
+            }
+            let entry = |key: &'static str, label: &'static str, glyph: &'static str| {
+                CommandBarCommand::button_with_icon(key, label, Icon::font(glyph))
+            };
             overflow.extend([
-                MenuItem::item("reload", tr!(ReloadShortcut)),
-                MenuItem::item("filmstrip", tr!(StripShortcut)),
-                MenuItem::item("mode", tr!(ModeShortcut)),
-                MenuItem::item("fullscreen", tr!(FullscreenShortcut)),
-                MenuItem::separator("before-settings"),
+                entry("batch", tr!(ToolbarBatchExport), "\u{e8b7}"),
+                CommandBarCommand::Button {
+                    key: "reload".into(),
+                    label: tr!(ToolbarReloadImage).into(),
+                    icon: Some(Icon::font("\u{e72c}")),
+                    enabled: loaded,
+                },
+                CommandBarCommand::separator("before-settings"),
+                entry("settings", tr!(NavSettings), "\u{e713}"),
+                entry("about", tr!(NavAbout), "\u{e946}"),
             ]);
         }
-        overflow.extend([
-            MenuItem::item("settings", tr!(NavSettings)),
-            MenuItem::item("about", tr!(NavAbout)),
-        ]);
-        if !compact || !cropping {
-            primary.push(
-                icon("\u{e712}", tr!(More), "ViewerMoreButton")
-                    .is_enabled(!cropping)
-                    .menu(Menu::new(
-                        overflow,
-                        ctx.callback(|key: windows_reactor::Key| {
-                            Message::Action(match key.as_str().unwrap_or_default() {
-                                "batch" => Action::Batch,
-                                "settings" => Action::Page(Page::Settings),
-                                "about" => Action::Page(Page::About),
-                                "crop" => Action::Crop,
-                                "save" => Action::File(actions::Command::Save),
-                                "analysis" => Action::Analysis,
-                                "filmstrip" => Action::Filmstrip,
-                                "mode" => Action::GainMode,
-                                "fullscreen" => Action::Fullscreen,
-                                _ => Action::Reload,
-                            })
-                        }),
-                    )),
-            );
-        }
+        let more = icon("\u{e712}", tr!(More), "ViewerMoreButton")
+            .width(48.)
+            .height(36.)
+            .margin(Thickness::new(4., 0., 0., 0.))
+            .is_enabled(!cropping || layout.visible < 3);
+        let more = if overflow.is_empty() {
+            more.into()
+        } else {
+            more.command_bar_flyout(CommandBarFlyout::new(
+                [],
+                overflow,
+                ctx.callback(move |key: windows_reactor::Key| {
+                    let key = key.as_str().unwrap_or_default();
+                    if let Some(cmd) = commands.iter().find(|cmd| cmd.id == key) {
+                        return Message::Action(cmd.action);
+                    }
+                    Message::Action(match key {
+                        "batch" => Action::Batch,
+                        "settings" => Action::Page(Page::Settings),
+                        "about" => Action::Page(Page::About),
+                        _ => Action::Reload,
+                    })
+                }),
+            ))
+        };
+        primary.push(more);
         let commands = StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .spacing(3.)
             .automation_id("ViewerCommandBar")
             .children(primary);
         let filename = self
@@ -309,6 +348,7 @@ impl Viewer {
             .grid_column(1)
             .text(&filename)
             .automation_id("ViewerFileName")
+            .margin(Thickness::xy(12., 0.))
             .vertical_alignment(VerticalAlignment::Center)
             .text_alignment(TextAlignment::Center)
             .text_trimming(TextTrimming::CharacterEllipsis)
@@ -323,7 +363,7 @@ impl Viewer {
             .height(if full { 0. } else { 48. })
             .content(
                 Grid::new()
-                    .width((self.chrome.width - 296.).max(122.))
+                    .width(layout.content)
                     .columns([GridLength::Auto, GridLength::STAR])
                     .children((commands.vertical_alignment(VerticalAlignment::Center), name)),
             )
@@ -338,10 +378,11 @@ impl Viewer {
             format!("{} / {n}", self.strip.album.index + 1)
         };
         let arrows = self.chrome.width >= 480.;
+        let browsing = self.crop.is_none();
         let mut tools = vec![
             icon("\u{e7aa}", tr!(StripShortcut), "FilmstripToggleButton")
-                .is_enabled(self.current.is_some())
-                .style(if self.controls.prefs.filmstrip {
+                .is_enabled(self.current.is_some() && browsing)
+                .style(if browsing && self.controls.prefs.filmstrip {
                     ButtonStyle::Accent
                 } else {
                     ButtonStyle::Subtle
@@ -352,7 +393,7 @@ impl Viewer {
         if arrows {
             tools.push(
                 icon("\u{e76b}", tr!(PrevShortcut), "PreviousImageButton")
-                    .is_enabled(self.navigation.available[0])
+                    .is_enabled(browsing && self.navigation.available[0])
                     .on_click(action(Action::Step(-1)))
                     .tooltip(tr!(PrevShortcut)),
             );
@@ -370,7 +411,7 @@ impl Viewer {
         if arrows {
             tools.push(
                 icon("\u{e76c}", tr!(NextShortcut), "NextImageButton")
-                    .is_enabled(self.navigation.available[1])
+                    .is_enabled(browsing && self.navigation.available[1])
                     .on_click(action(Action::Step(1)))
                     .tooltip(tr!(NextShortcut)),
             );
@@ -418,5 +459,51 @@ impl Viewer {
                     .children((left, middle, self.zoom_controls(ctx))),
             )
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_bar_reserves_the_menu_and_filename_at_every_width() {
+        let chinese = ["打开", "裁剪", "导出", "信息", "分析"];
+        for (width, expected) in [
+            (405, 0),
+            (445, 0),
+            (515, 1),
+            (615, 2),
+            (665, 2),
+            (775, 3),
+            (945, 4),
+            (965, 5),
+        ] {
+            let layout = TitleLayout::new(width as f64, chinese);
+            assert_eq!(layout.visible, expected, "client width {width}");
+        }
+        for labels in [
+            chinese,
+            [
+                "Öffnen",
+                "Zuschneiden",
+                "Exportieren",
+                "Info",
+                "Analysieren",
+            ],
+        ] {
+            for width in 405..=1700 {
+                let layout = TitleLayout::new(width as f64, labels);
+                let used = TitleLayout::MORE
+                    + layout.widths[..layout.visible].iter().sum::<f64>()
+                    + if layout.visible > 3 {
+                        TitleLayout::SEPARATOR
+                    } else {
+                        0.
+                    };
+                assert!(used + 24. + 32. <= layout.content);
+                assert_eq!(layout.labels, width >= 640);
+            }
+        }
     }
 }

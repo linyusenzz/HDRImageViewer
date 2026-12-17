@@ -503,6 +503,7 @@ impl Viewer {
             Message::Size(size) => {
                 if size.width > 0. {
                     self.chrome.width = size.width;
+                    self.chrome.height = size.height;
                     if self.chrome.wide() {
                         self.chrome.overlay = false;
                     }
@@ -1019,6 +1020,7 @@ impl Component for Viewer {
             panel,
             chrome: chrome::Chrome {
                 width: 1305.,
+                height: 832.,
                 ..Default::default()
             },
             navigation,
@@ -1178,6 +1180,7 @@ impl Component for Viewer {
         } else if let Some(crop) = &self.crop {
             content.push(crop.overlay(ctx, self.viewport));
             content.push(crop.panel(ctx, self));
+            content.push(self.toolbar(ctx));
         } else if self.opening_at_launch {
             // With a file argument, the empty inspector and zoom menu would
             // be replaced as soon as the first image arrives. Reserve their
