@@ -1,5 +1,7 @@
 //! Per-window Windows HDR output information. Query DXGI on a worker and
 //! only repeat when the owning monitor or the display configuration changes.
+mod edid;
+
 use windows::{
     Win32::{
         Devices::Display::*,
@@ -19,6 +21,7 @@ use windows::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
     pub hdr: bool,
+    pub edid_peak: bool,
     // Linear scRGB units throughout, including the system SDR white.
     pub white: f32,
     pub peak: f32,
@@ -29,6 +32,7 @@ impl Default for Display {
     fn default() -> Self {
         Self {
             hdr: false,
+            edid_peak: false,
             white: 1.,
             peak: 0.,
             sustained: 0.,
@@ -48,6 +52,7 @@ impl Display {
         };
         Self {
             hdr: true,
+            edid_peak: false,
             white,
             peak: if peak_nits > white * 80. {
                 scene(peak_nits)
@@ -56,6 +61,32 @@ impl Display {
             },
             sustained: scene(sustained_nits),
         }
+    }
+
+    // Match HomePage.ShouldUseEdidPeakFallback. Read the descriptor lazily
+    // on the display worker, never on the UI or decoding hot path.
+    fn resolve(
+        white: u32,
+        peak: f32,
+        full: f32,
+        lookup: impl FnOnce() -> Option<edid::Limits>,
+    ) -> Self {
+        let reported = Self::hdr(white, peak, full);
+        let looks_like_full =
+            full.is_finite() && full > 0. && (peak - full).abs() <= (peak * 0.02).max(1.);
+        if reported.peak > 0. && !looks_like_full {
+            return reported;
+        }
+        if let Some(limits) = lookup()
+            && limits.peak > reported.white * 80.
+            && (reported.peak == 0. || limits.peak > peak * 1.25)
+        {
+            return Self {
+                edid_peak: true,
+                ..Self::hdr(white, limits.peak, limits.sustained.unwrap_or(full))
+            };
+        }
+        reported
     }
 
     pub fn stops(self) -> f32 {
@@ -90,10 +121,12 @@ impl Display {
                     if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
                         return Some(Self::default());
                     }
-                    return Some(Self::hdr(
-                        white_level(&desc.DeviceName).unwrap_or(1000),
+                    let (white, target) = active_target(&desc.DeviceName).unwrap_or((1000, None));
+                    return Some(Self::resolve(
+                        white,
                         desc.MaxLuminance,
                         desc.MaxFullFrameLuminance,
+                        || target.and_then(edid::read),
                     ));
                 }
             }
@@ -102,7 +135,7 @@ impl Display {
     }
 }
 
-fn white_level(device: &[u16; 32]) -> Option<u32> {
+fn active_target(device: &[u16; 32]) -> Option<(u32, Option<DISPLAYCONFIG_PATH_TARGET_INFO>)> {
     let flags = QDC_ONLY_ACTIVE_PATHS;
     let (mut n, mut m) = (0, 0);
     // All display paths are read into owned structs. Only the initialized
@@ -124,6 +157,7 @@ fn white_level(device: &[u16; 32]) -> Option<u32> {
         .ok()
         .ok()?;
         let name = |v: &[u16; 32]| v.iter().position(|c| *c == 0).unwrap_or(32);
+        let mut matched = None;
         for path in paths.iter().take(n as usize) {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -140,6 +174,11 @@ fn white_level(device: &[u16; 32]) -> Option<u32> {
             {
                 continue;
             }
+            // Mirrored targets have the same GDI name. Keep the reported
+            // white level and avoid picking one panel's metadata arbitrarily.
+            if let Some((white, _)) = matched {
+                return Some((white, None));
+            }
             let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
@@ -149,12 +188,16 @@ fn white_level(device: &[u16; 32]) -> Option<u32> {
                 },
                 ..Default::default()
             };
-            if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 {
-                return Some(white.SDRWhiteLevel);
-            }
+            let level =
+                if DisplayConfigGetDeviceInfo(&mut white.header) == 0 && white.SDRWhiteLevel > 0 {
+                    white.SDRWhiteLevel
+                } else {
+                    1000
+                };
+            matched = Some((level, Some(path.targetInfo)));
         }
+        matched
     }
-    None
 }
 
 pub enum WindowEvent {
@@ -236,6 +279,63 @@ unsafe extern "system" fn watch_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a non-mirrored physical primary monitor with EDID"]
+    fn primary_monitor_descriptor() {
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW,
+        };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        unsafe {
+            let monitor = MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY);
+            assert!(GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool());
+        }
+        let (white, target) = active_target(&info.szDevice).unwrap();
+        let target = target.unwrap();
+        let bytes = edid::descriptor(target).expect("monitor interface returned no descriptor");
+        assert!(bytes.len() >= 128 && bytes.len().is_multiple_of(128));
+        eprintln!(
+            "EDID bytes={}, white level={}, HDR limits={:?}",
+            bytes.len(),
+            white,
+            edid::read(target)
+        );
+    }
+    #[test]
+    fn edid_substitution_uses_release_thresholds() {
+        let hdr = || {
+            Some(edid::Limits {
+                peak: 1000.,
+                sustained: Some(240.),
+            })
+        };
+        assert!(!Display::resolve(2500, 800., 200., || panic!("reliable peak")).edid_peak);
+        assert!(!Display::resolve(2500, 800., 800., hdr).edid_peak);
+        assert!(!Display::resolve(2500, 400., 391., || panic!("more than 2% apart")).edid_peak);
+        for (peak, full) in [(400., 392.), (0., 0.), (200., 0.), (f32::NAN, 0.)] {
+            let resolved = Display::resolve(2500, peak, full, hdr);
+            assert!(resolved.edid_peak);
+            assert_eq!((resolved.peak, resolved.sustained), (12.5, 3.));
+        }
+        let no_average = || {
+            Some(edid::Limits {
+                peak: 800.,
+                sustained: None,
+            })
+        };
+        assert_eq!(Display::resolve(2500, 0., 240., no_average).sustained, 3.);
+        assert_eq!(
+            Display::resolve(2500, 0., 240., || None),
+            Display::hdr(2500, 0., 240.)
+        );
+        // Windows reports 1000 units per 80 nits. At 10,000 units
+        // an 800 nit EDID peak equals SDR white, while 1,000 exceeds it.
+        assert!(!Display::resolve(10000, 0., 0., no_average).edid_peak);
+        assert!(Display::resolve(10000, 0., 0., hdr).edid_peak);
+    }
+
     #[test]
     fn normalize_luminance_and_reject_missing_limits() {
         let display = Display::hdr(2500, 800., 200.);

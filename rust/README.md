@@ -65,7 +65,9 @@ $preview = .\rust\package-msix.ps1
 9. 单张、裁剪和批量导出共用 GPU 转换。JPEG XL 在进程内送入 libjxl。AVIF 和 HEIC 在着色器里将 BT.2020 转为 10 位全范围 YUV，计算场景亮度统计，分别交给 libavif 和 libheif。JPEG XR 使用系统 WIC 编码器。增益图导出则将线性 BT.2100 半精度数据送入 libultrahdr。以上路径均不需要外部编码程序或临时 PNG。
 10. WIC 高位深和 JPEG XL 路径可在同一窗口内复用一块 16 位 CPU 缓冲，最大 128 MiB。只有纹理上传成功后才归还缓冲，空闲约 2 秒后释放。
 
-目前优先显示 PQ / HLG 主图，无法解析增益图时保留主图。HEIF 和 AVIF 需要在备用色域重建时，读取 tmap 项目关联的 nclx 或 ICC，未识别时按 Display P3 处理。scRGB 1.0 对应 80 尼特，HLG 按目标屏幕峰值调整，SDR 预览使用 1000 尼特参考峰值。显示器亮度取自 Windows，未经物理校准。
+目前优先显示 PQ / HLG 主图，无法解析增益图时保留主图。HEIF 和 AVIF 需要在备用色域重建时，读取 tmap 项目关联的 nclx 或 ICC，未识别时按 Display P3 处理。scRGB 1.0 对应 80 尼特，HLG 按目标屏幕峰值调整，SDR 预览使用 1000 尼特参考峰值。
+
+显示器亮度优先采用 Windows 上报值。当峰值无效或与全屏持续亮度接近时，程序会检查当前屏幕的 EDID。若改用其标称峰值，「详情」里的峰值旁会显示 EDID。复制屏幕时不使用这项补偿。这些值未经物理校准。
 
 ## 验证
 

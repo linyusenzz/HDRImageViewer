@@ -459,7 +459,11 @@ impl Viewer {
             row(tr!(SdrWhite), nits(screen.white)).into(),
         ];
         if screen.hdr {
-            facts.push(row(tr!(HistogramPeakLuminance_Text), nits(screen.peak)).into());
+            let mut peak = nits(screen.peak);
+            if screen.edid_peak {
+                peak.push_str(" (EDID)");
+            }
+            facts.push(row(tr!(HistogramPeakLuminance_Text), peak).into());
             facts.push(row(tr!(Sustained), nits(screen.sustained)).into());
         }
         facts.push(

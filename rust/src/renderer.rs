@@ -985,6 +985,7 @@ mod tests {
     fn test_display() -> crate::display::Display {
         crate::display::Display {
             hdr: true,
+            edid_peak: false,
             white: 2.,
             peak: 8.,
             sustained: 3.,
