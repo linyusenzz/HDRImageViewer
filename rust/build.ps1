@@ -3,7 +3,8 @@ param(
     [ValidateSet('Release', 'Debug')]
     [string]$Configuration = 'Release',
     [switch]$CompileShader,
-    [switch]$SkipCodecs
+    [switch]$SkipCodecs,
+    [string]$StageTo
 )
 
 $ErrorActionPreference = 'Stop'
@@ -91,6 +92,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }
 $output = Join-Path $target $Configuration.ToLowerInvariant()
 $exe = Join-Path $output 'hdr-image-viewer.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing build output $exe" }
+if ($StageTo) {
+    # The staging directory is always new. Copy only files from this build,
+    # never stale DLLs or Cargo's other output from an existing target.
+    $output = (New-Item -ItemType Directory -Path $StageTo -ErrorAction Stop).FullName
+    $exe = (Copy-Item -LiteralPath $exe -Destination $output -PassThru).FullName
+}
 Copy-Item -LiteralPath (Join-Path $repo 'Assets\AppIcon.ico') -Destination $output -Force
 if (-not $SkipCodecs) {
     $destination = Join-Path $output 'encoders\x64'
