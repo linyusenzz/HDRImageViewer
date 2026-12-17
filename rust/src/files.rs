@@ -1,3 +1,4 @@
+pub mod actions;
 mod index;
 pub use index::{Album, Catalog};
 use std::ffi::OsString;

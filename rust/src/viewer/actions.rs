@@ -1,0 +1,298 @@
+use super::*;
+use crate::files::actions as file;
+use std::time::Duration;
+use windows::Storage::Streams::InMemoryRandomAccessStream;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    Save,
+    Copy,
+    Path,
+    Reveal,
+    Info,
+    Delete,
+}
+
+pub enum Update {
+    Closed(ContentDialogResult),
+    Picked(Key, Result<Option<file::Destination>, String>),
+    Copied(Result<file::CopyData, String>),
+    Deleted(Key, Result<(), String>),
+    Saved(Result<(), String>),
+    ClearNotice,
+}
+
+#[derive(Default)]
+pub(super) struct FileActions {
+    dialog: Option<(Key, Command)>,
+    busy: bool,
+    stream: Option<InMemoryRandomAccessStream>,
+    pub notice: Option<String>,
+    timer: Option<ComponentTimer>,
+}
+
+impl FileActions {
+    fn notify(&mut self, ctx: &ComponentContext<Viewer>, text: &str) {
+        self.notice = Some(text.into());
+        self.timer =
+            Some(ctx.set_timeout(Duration::from_secs(2), Message::File(Update::ClearNotice)));
+    }
+    pub fn modal(&self) -> bool {
+        self.dialog.is_some()
+    }
+}
+
+fn remaining(paths: &[PathBuf], path: &std::path::Path) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let Some(index) = paths.iter().position(|p| p == path) else {
+        return (paths.to_vec(), None);
+    };
+    let mut paths = paths.to_vec();
+    paths.remove(index);
+    let next = paths.get(index).or_else(|| paths.last()).cloned();
+    (paths, next)
+}
+
+impl Viewer {
+    pub(super) fn context_menu(&self, ctx: &ViewContext<Self>) -> Menu {
+        Menu::new(
+            [
+                MenuItem::item("save", "另存为…    Ctrl+S"),
+                MenuItem::item("copy", "复制图像    Ctrl+C"),
+                MenuItem::item("path", "复制路径    Ctrl+Shift+C"),
+                MenuItem::item("show", "在文件资源管理器中显示    Ctrl+E"),
+                MenuItem::separator("separator"),
+                MenuItem::item("info", "文件信息    I"),
+                MenuItem::item("delete", "删除    Delete"),
+            ],
+            ctx.callback(|key: windows_reactor::Key| {
+                Message::Action(Action::File(match key.as_str().unwrap_or_default() {
+                    "save" => Command::Save,
+                    "copy" => Command::Copy,
+                    "path" => Command::Path,
+                    "show" => Command::Reveal,
+                    "delete" => Command::Delete,
+                    _ => Command::Info,
+                }))
+            }),
+        )
+    }
+    pub(super) fn file_dialog(&self, ctx: &ViewContext<Self>) -> ContentDialog {
+        let dialog = ContentDialog::new()
+            .is_open(self.file_actions.modal())
+            .default_button(ContentDialogButton::Close)
+            .close_button_text("取消")
+            .on_closed(ctx.callback(|result| Message::File(Update::Closed(result))));
+        let Some((key, command)) = &self.file_actions.dialog else {
+            return dialog;
+        };
+        let name = key.path.file_name().unwrap_or_default().to_string_lossy();
+        if *command == Command::Delete {
+            dialog
+                .title(format!("删除“{name}”？"))
+                .primary_button_text("删除")
+                .content(
+                    TextBlock::new()
+                        .text(format!(
+                            "将删除以下原文件。能否从回收站恢复取决于所在位置。\n\n{}",
+                            key.path.display()
+                        ))
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+        } else {
+            dialog.title("导出图片").primary_button_text("原文件副本").secondary_button_text("SDR PNG")
+                .content(TextBlock::new().text(format!("{name}\n\n原文件副本保留原始图像和元数据。SDR PNG 按原始尺寸转换为 sRGB，使用不透明背景。")).text_wrapping(TextWrapping::Wrap))
+        }
+    }
+
+    pub(super) fn command(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        command: Command,
+    ) -> Result<(), String> {
+        let Some(key) = self.current.clone() else {
+            return Ok(());
+        };
+        if self.file_actions.busy || self.file_actions.modal() || self.loading {
+            return Ok(());
+        }
+        self.error = None;
+        match command {
+            Command::Save | Command::Delete => self.file_actions.dialog = Some((key, command)),
+            Command::Info => return self.handle(Message::Action(Action::Inspector), ctx),
+            Command::Path => {
+                file::copy_path(&key.path).map_err(|e| format!("复制路径失败。{e}"))?;
+                self.file_actions.notify(ctx, "已复制文件路径");
+            }
+            Command::Reveal => {
+                file::reveal(&key.path).map_err(|e| format!("无法在资源管理器中显示。{e}"))?
+            }
+            Command::Copy => {
+                // For common SDR files the original stream also preserves alpha.
+                let direct = !self.hdr
+                    && key.path.extension().is_some_and(|s| {
+                        ["png", "jpg", "jpeg", "bmp", "gif"]
+                            .iter()
+                            .any(|v| s.eq_ignore_ascii_case(v))
+                    });
+                let bitmap = if direct {
+                    None
+                } else {
+                    Some(
+                        self.renderer
+                            .as_ref()
+                            .unwrap()
+                            .sdr_bitmap()
+                            .map_err(|e| e.to_string())?,
+                    )
+                };
+                self.file_actions.busy = true;
+                ctx.spawn_background(move |_| {
+                    Message::File(Update::Copied(
+                        file::image_package(&key.path, bitmap)
+                            .map_err(|e| format!("复制图像失败。{e}")),
+                    ))
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_file(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        update: Update,
+    ) -> Result<(), String> {
+        match update {
+            Update::ClearNotice => {
+                self.file_actions.notice = None;
+                self.file_actions.timer = None;
+            }
+            Update::Closed(result) => {
+                let Some((key, command)) = self.file_actions.dialog.take() else {
+                    return Ok(());
+                };
+                if self.current.as_ref() != Some(&key) || self.loading {
+                    return Ok(());
+                }
+                _ = self.canvas.request_focus();
+                match (command, result) {
+                    (Command::Delete, ContentDialogResult::Primary) => {
+                        self.file_actions.busy = true;
+                        ctx.spawn_background(move |_| {
+                            let result = file::delete(&key);
+                            Message::File(Update::Deleted(key, result))
+                        });
+                    }
+                    (
+                        Command::Save,
+                        ContentDialogResult::Primary | ContentDialogResult::Secondary,
+                    ) => {
+                        let png = result == ContentDialogResult::Secondary;
+                        self.file_actions.busy = ctx.run_window(move |window| {
+                            let result =
+                                file::choose_destination(window.as_raw() as isize, &key.path, png)
+                                    .map_err(|e| format!("无法选择保存位置。{e}"));
+                            Message::File(Update::Picked(key, result))
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Update::Picked(key, result) => {
+                self.file_actions.busy = false;
+                let Some(dest) = result? else {
+                    return Ok(());
+                };
+                if self.current.as_ref() != Some(&key) || self.loading {
+                    return Err("当前图片已更改，已取消导出".into());
+                }
+                let image = if dest.png {
+                    Some(
+                        self.renderer
+                            .as_ref()
+                            .unwrap()
+                            .sdr_bitmap()
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                self.file_actions.busy = true;
+                ctx.spawn_background(move |_| {
+                    Message::File(Update::Saved(file::save(&key, dest, image)))
+                });
+            }
+            Update::Saved(result) => {
+                self.file_actions.busy = false;
+                result.map_err(|e| format!("导出失败。{e}"))?;
+                self.file_actions.notify(ctx, "已保存图片");
+            }
+            Update::Copied(result) => {
+                self.file_actions.busy = false;
+                let copy = result?;
+                file::publish(&copy.package).map_err(|e| format!("无法写入剪贴板。{e}"))?;
+                self.file_actions.stream = copy.stream;
+                self.file_actions.notify(ctx, "已复制图像");
+            }
+            Update::Deleted(key, result) => {
+                self.file_actions.busy = false;
+                result.map_err(|e| format!("删除失败。{e}"))?;
+                self.after_delete(ctx, key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn after_delete(&mut self, ctx: &ComponentContext<Self>, key: Key) -> Result<(), String> {
+        if self.current.as_ref() != Some(&key) || self.loading {
+            return Ok(());
+        }
+        let paths = self
+            .active_explicit
+            .as_ref()
+            .unwrap_or(&self.strip.album.paths);
+        let (remaining, next) = remaining(paths, &key.path);
+        if self.active_explicit.is_some() {
+            self.explicit = (!remaining.is_empty()).then(|| Arc::from(remaining));
+            self.active_explicit = self.explicit.clone();
+        }
+        self.cancel_worker();
+        if let Some(job) = self.neighbours.take() {
+            job.cancel();
+        }
+        self.queue.clear();
+        self.current = None;
+        self.strip.select(files::Album::default(), None, false);
+        self.navigation.update(ctx, [false; 2]);
+        self.cache = Cache::default();
+        self.renderer.as_mut().unwrap().clear();
+        self.tools.clear();
+        self.tools.heatmap = false;
+        self.tools.split = None;
+        self.draw()?;
+        if let Some(path) = next {
+            self.reload = true;
+            self.start(ctx, path, 0);
+        } else if self.chrome.fullscreen() {
+            self.chrome.toggle(self.window).map_err(|e| e.to_string())?;
+            self.navigation.set_top(48.);
+            self.navigation.immersive = false;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn deleting_prefers_next_then_previous_and_handles_the_last_file() {
+        let paths: Vec<_> = ["a.png", "b.png", "c.png"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(remaining(&paths, &paths[1]).1.as_ref(), Some(&paths[2]));
+        assert_eq!(remaining(&paths, &paths[2]).1.as_ref(), Some(&paths[1]));
+        assert_eq!(remaining(&paths[..1], &paths[0]), (vec![], None));
+    }
+}

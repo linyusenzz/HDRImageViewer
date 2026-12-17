@@ -152,6 +152,16 @@ impl Viewer {
                     false,
                 )
                 .tooltip("打开图片 (Ctrl+O)"),
+                command(
+                    "\u{e74e}",
+                    "导出",
+                    "SingleLayerHdrSaveAsButton",
+                    "另存为 (Ctrl+S)",
+                    Action::File(actions::Command::Save),
+                    false,
+                )
+                .is_enabled(loaded)
+                .tooltip("另存为 (Ctrl+S)"),
                 Border::new()
                     .width(1.)
                     .height(22.)

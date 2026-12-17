@@ -163,6 +163,20 @@ try {
     Assert-ViewerText '关闭信息面板'
     Invoke-ViewerInput invoke '切换增益图模式'
     Assert-ViewerText '自适应 HDR'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+F10'
+    Assert-ViewerText '复制路径'
+    Assert-ViewerText '在文件资源管理器中显示'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x1b'
+    Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
+    Assert-ViewerText 'PrimaryButton Button "原文件副本"'
+    Assert-ViewerText 'SecondaryButton Button "SDR PNG"'
+    Invoke-ViewerInput invoke CloseButton
+    Assert-ViewerText 'PrimaryButton Button "原文件副本"' -Absent
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x2e'
+    Assert-ViewerText '删除“a.jpg”？'
+    Invoke-ViewerInput invoke CloseButton
+    Assert-ViewerText '删除“a.jpg”？' -Absent
+    if (!(Test-Path -LiteralPath $gain)) { throw 'Cancelled delete lost the test file.' }
     $process.Refresh()
     if (![ProbeSize]::Resize($process.MainWindowHandle, 460, 570)) { throw 'Could not resize test window.' }
     Assert-ViewerText 'InspectorSectionSelector' -Absent

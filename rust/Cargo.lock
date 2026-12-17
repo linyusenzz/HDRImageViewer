@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "roxmltree",
  "windows",
+ "windows-collections",
  "windows-reactor",
 ]
 

@@ -2,6 +2,7 @@
 //! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
 
 pub mod analysis;
+pub mod output;
 mod samples;
 pub mod thumbnail;
 mod tone;
@@ -242,6 +243,14 @@ pub struct Prepared {
     pub spare: Option<Vec<u16>>,
     texture: Texture,
     commands: Option<ID3D11CommandList>,
+}
+
+struct Scene {
+    size: (u32, u32),
+    layout: [f32; 4],
+    controls: Controls,
+    split: Option<f32>,
+    clean: bool,
 }
 
 pub struct Renderer {
@@ -772,7 +781,21 @@ impl Renderer {
         let Some(texture) = &self.texture else {
             return;
         };
-        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+        self.render_to(
+            target,
+            texture,
+            Scene {
+                size: self.size,
+                layout: self.layout(texture, zoom),
+                controls: self.controls,
+                split: self.split,
+                clean,
+            },
+        );
+    }
+
+    fn render_to(&self, target: &ID3D11RenderTargetView, texture: &Texture, scene: Scene) {
+        let (width, height) = (scene.size.0 as f32, scene.size.1 as f32);
         let shader = if texture.has_gain() {
             &self.gain_shader
         } else if matches!(
@@ -787,10 +810,14 @@ impl Renderer {
             if end <= start {
                 return;
             }
-            let mut controls = self.controls;
+            let mut controls = scene.controls;
             controls.prefs.mode = mode;
-            let mut constants = texture.constants(controls, self.layout(texture, zoom));
-            constants.viewer_tools[..3].copy_from_slice(&[start, end, u8::from(clean) as f32]);
+            let mut constants = texture.constants(controls, scene.layout);
+            constants.viewer_tools[..3].copy_from_slice(&[
+                start,
+                end,
+                u8::from(scene.clean) as f32,
+            ]);
             // The constant buffer is exactly size_of::<Constants>() bytes.
             unsafe {
                 self.context.UpdateSubresource(
@@ -821,11 +848,11 @@ impl Renderer {
                     texture.gain.as_ref().map(|g| g.view.clone()),
                 ]),
             );
-            if let Some(split) = self.split {
+            if let Some(split) = scene.split {
                 draw(crate::settings::Mode::Adaptive, split, 1.);
                 draw(crate::settings::Mode::Sdr, 0., split);
             } else {
-                draw(self.controls.prefs.mode, 0., 1.);
+                draw(scene.controls.prefs.mode, 0., 1.);
             }
             self.context.PSSetShaderResources(0, Some(&[None, None]));
             self.context.OMSetRenderTargets(None, None);

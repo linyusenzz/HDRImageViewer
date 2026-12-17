@@ -7,9 +7,14 @@ publish = false
 
 [dependencies]
 roxmltree = "0.21.2"
+windows-collections = "=0.101.0"
 windows-reactor = "=0.101.0"
 windows = { version = "=0.101.0", features = [
     "Foundation",
+    "ApplicationModel_DataTransfer",
+    "Storage_Streams",
+    "Graphics_Imaging",
+    "Win32_System_WinRT",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_System_Threading",

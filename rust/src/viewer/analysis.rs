@@ -34,7 +34,7 @@ pub enum Update {
 }
 
 impl Tools {
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.timer = None;
         if let Some(job) = self.job.take() {

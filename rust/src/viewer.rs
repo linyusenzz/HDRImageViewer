@@ -1,3 +1,4 @@
+mod actions;
 mod analysis;
 mod chrome;
 mod filmstrip;
@@ -21,6 +22,7 @@ pub const TITLE: &str = "HDR Image Viewer · Rust";
 #[derive(Clone, Copy)]
 pub enum Action {
     Open,
+    File(actions::Command),
     Step(i32),
     Reload,
     Zoom(i32),
@@ -43,6 +45,7 @@ pub enum Action {
 
 pub enum Message {
     Window(isize),
+    File(actions::Update),
     Size(WindowSize),
     OutputChanged,
     ExifExpanded(bool),
@@ -112,6 +115,7 @@ pub struct Viewer {
     tab: usize,
     tools: analysis::Tools,
     chrome: chrome::Chrome,
+    file_actions: actions::FileActions,
     error: Option<String>,
     loading: bool,
     pending: Option<PathBuf>,
@@ -368,6 +372,8 @@ impl Viewer {
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match message {
+            Message::File(update) => self.update_file(ctx, update)?,
+            Message::Action(Action::File(command)) => self.command(ctx, command)?,
             Message::Tools(update) => self.update_analysis(ctx, update)?,
             Message::Size(size) => {
                 if size.width > 0. {
@@ -389,6 +395,9 @@ impl Viewer {
                 self.refresh(ctx);
             }
             Message::Wheel(delta, ctrl, position) => {
+                if self.file_actions.modal() {
+                    return Ok(());
+                }
                 if self.inspector_visible()
                     && !self.chrome.wide()
                     && f64::from(position.X) >= self.viewport.0 - 352.
@@ -759,6 +768,26 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
             Some(Action::Fullscreen)
         }
         (VirtualKey(0x1b), InputModifiers::NONE) if !info.status.was_down => Some(Action::Escape),
+        (VirtualKey::S, InputModifiers::CONTROL) if !info.status.was_down => {
+            Some(Action::File(actions::Command::Save))
+        }
+        (VirtualKey::E, InputModifiers::CONTROL) if !info.status.was_down => {
+            Some(Action::File(actions::Command::Reveal))
+        }
+        (VirtualKey::C, InputModifiers::CONTROL) if !info.status.was_down => {
+            Some(Action::File(actions::Command::Copy))
+        }
+        (VirtualKey::C, mods)
+            if !info.status.was_down
+                && mods.contains(InputModifiers::SHIFT)
+                && mods.contains(InputModifiers::CONTROL)
+                && !mods.contains(InputModifiers::ALT) =>
+        {
+            Some(Action::File(actions::Command::Path))
+        }
+        (VirtualKey(0x2e), InputModifiers::NONE) if !info.status.was_down => {
+            Some(Action::File(actions::Command::Delete))
+        }
         (VirtualKey::B, InputModifiers::NONE) if !info.status.was_down => Some(Action::Filmstrip),
         (VirtualKey::I, InputModifiers::NONE) if !info.status.was_down => Some(Action::Inspector),
         (VirtualKey::G, InputModifiers::NONE) if !info.status.was_down => Some(Action::GainMode),
@@ -891,8 +920,15 @@ impl Component for Viewer {
                 ));
             surface.push(intro.into());
         }
-        if (self.loading && (!loaded || self.requested.is_some())) || self.error.is_some() {
-            let status = self.error.as_deref().unwrap_or("正在打开图片…");
+        if (self.loading && (!loaded || self.requested.is_some()))
+            || self.error.is_some()
+            || self.file_actions.notice.is_some()
+        {
+            let status = self
+                .error
+                .as_deref()
+                .or(self.file_actions.notice.as_deref())
+                .unwrap_or("正在打开图片…");
             surface.push(
                 Border::new()
                     .corner_radius(7.0)
@@ -939,7 +975,12 @@ impl Component for Viewer {
             .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(None)))
             .on_double_tapped(action(Action::Scale(Zoom::Fit)));
 
-        let mut content = vec![self.navigation.overlay(canvas, ctx)];
+        let scene = self.navigation.overlay(canvas, ctx);
+        let mut content = vec![if loaded {
+            scene.menu(self.context_menu(ctx))
+        } else {
+            scene
+        }];
         if loaded {
             if let Some(position) = self.tools.split {
                 content.push(self.divider(ctx, position));
@@ -955,22 +996,30 @@ impl Component for Viewer {
             }
         }
         let key_sender = ctx.sender();
+        let modal = self.file_actions.modal();
         let body =
             Border::new()
                 .on_preview_key_down(RoutedCallback::new(move |key| {
-                    shortcut(key).is_some_and(|a| {
-                        matches!(
-                            a,
-                            Action::Inspector
-                                | Action::Fullscreen
-                                | Action::Escape
-                                | Action::Filmstrip
-                                | Action::Reload
-                                | Action::GainMode
-                                | Action::Open
-                                | Action::Scale(Zoom::Pixels(_))
-                        ) && key_sender.send(Message::Action(a))
-                    })
+                    !modal
+                        && shortcut(key).is_some_and(|a| {
+                            matches!(
+                                a,
+                                Action::Inspector
+                                    | Action::Fullscreen
+                                    | Action::Escape
+                                    | Action::Filmstrip
+                                    | Action::Reload
+                                    | Action::GainMode
+                                    | Action::Open
+                                    | Action::File(
+                                        actions::Command::Delete
+                                            | actions::Command::Save
+                                            | actions::Command::Path
+                                            | actions::Command::Reveal
+                                    )
+                                    | Action::Scale(Zoom::Pixels(_))
+                            ) && key_sender.send(Message::Action(a))
+                        })
                 }))
                 .drop_policy(DragDropPolicy::new().storage_items(
                     DragDropAction::new(DragDropOperation::Copy).caption("打开图片"),
@@ -996,7 +1045,12 @@ impl Component for Viewer {
                 );
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
-            .children((self.title_bar(ctx), Border::new().grid_row(1).content(body)))
+            .children((
+                self.title_bar(ctx),
+                Border::new()
+                    .grid_row(1)
+                    .content(body.content_dialog(self.file_dialog(ctx))),
+            ))
             .into()
     }
 }
