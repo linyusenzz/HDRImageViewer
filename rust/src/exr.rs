@@ -19,6 +19,7 @@ struct Raw {
 crate::native::native_api! {
     Api, "HdrImageViewer.Native.dll";
     hdriv_exr_decode_rgba16f(*const u16,*mut Raw,*mut u16,i32) -> i32;
+    hdriv_exr_decode_rgba16f_preview(*const u16, i32, *mut Raw, *mut u16, i32) -> i32;
     hdriv_exr_free(*mut c_void);
     hdriv_exr_encode_rgba16f(*const u16, i32, i32, *const u16, *mut u16, i32) -> i32;
 }
@@ -87,6 +88,14 @@ pub fn encode(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), S
 }
 
 pub fn decode(path: &Path) -> Result<Image, String> {
+    read(path, None)
+}
+
+pub fn preview(path: &Path, side: i32) -> Result<Image, String> {
+    read(path, Some(side))
+}
+
+fn read(path: &Path, limit: Option<i32>) -> Result<Image, String> {
     let api = Api::get()?;
     let wide = HSTRING::from(path);
     let mut output = Raw {
@@ -97,12 +106,22 @@ pub fn decode(path: &Path) -> Result<Image, String> {
     let mut error = [0u16; 512];
     // All three arguments live until return. Failure leaves a cleared output.
     let status = unsafe {
-        (api.hdriv_exr_decode_rgba16f)(
-            wide.as_ptr(),
-            &mut output,
-            error.as_mut_ptr(),
-            error.len() as i32,
-        )
+        if let Some(side) = limit {
+            (api.hdriv_exr_decode_rgba16f_preview)(
+                wide.as_ptr(),
+                side,
+                &mut output,
+                error.as_mut_ptr(),
+                error.len() as i32,
+            )
+        } else {
+            (api.hdriv_exr_decode_rgba16f)(
+                wide.as_ptr(),
+                &mut output,
+                error.as_mut_ptr(),
+                error.len() as i32,
+            )
+        }
     };
     check(status, &error)?;
     let (width, height) = (output.width as u32, output.height as u32);

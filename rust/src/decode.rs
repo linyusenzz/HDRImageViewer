@@ -41,6 +41,37 @@ pub fn texture_size(mut w: u32, mut h: u32, bpp: u64, mips: bool) -> u64 {
     }
 }
 
+pub const TEXTURE_SIDE: u32 = 16384;
+pub(crate) const MAX_SOURCE_SIDE: u32 = 131072;
+
+// The allocation limit below guarantees that at most one dimension can
+// exceed TEXTURE_SIDE for a decoded RGBA plane. Adjacent strips overlap
+// for filtering. Only the non-overlapping core of each strip is drawn.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Strip {
+    pub start: u32,
+    pub end: u32,
+    pub origin: u32,
+    pub extent: u32,
+}
+
+pub(crate) fn strips(length: u32) -> impl Iterator<Item = Strip> {
+    const BORDER: u32 = 256;
+    let count = length.div_ceil(8192).max(1);
+    let step = length.div_ceil(count).next_multiple_of(BORDER);
+    (0..length).step_by(step.max(1) as usize).map(move |start| {
+        let end = (start + step).min(length);
+        let origin = start.saturating_sub(BORDER);
+        let extent = (end + BORDER).min(length) - origin;
+        Strip {
+            start,
+            end,
+            origin,
+            extent,
+        }
+    })
+}
+
 impl Image {
     pub fn texture_bytes(&self) -> u64 {
         let (bpp, mips) = match &self.pixels {
@@ -51,15 +82,22 @@ impl Image {
             Pixels::Encoded16(..) | Pixels::Exr(_) | Pixels::Half(..) => (8, false),
             Pixels::Heif(p) => (if p.bits == 8 { 4 } else { 8 }, false),
         };
+        let side = self.width.max(self.height);
+        if side > TEXTURE_SIDE {
+            return strips(side)
+                .map(|part| texture_size(part.extent, self.width.min(self.height), bpp, mips))
+                .sum();
+        }
         texture_size(self.width, self.height, bpp, mips)
     }
 }
 
-// Check the D3D11 texture limit and cap a single allocation before asking a
-// codec to decompress potentially untrusted dimensions.
+// Bound the decoded source independently of the D3D11 per-texture limit.
+// Keep the one-GiB ceiling, including for tall and panoramic inputs.
 pub(crate) fn pixel_count(width: u32, height: u32, stride: usize) -> Result<usize, String> {
-    if !(1..=16384).contains(&width)
-        || !(1..=16384).contains(&height)
+    if !matches!(stride, 4 | 8 | 16)
+        || !(1..=MAX_SOURCE_SIDE).contains(&width)
+        || !(1..=MAX_SOURCE_SIDE).contains(&height)
         || u64::from(width) * u64::from(height) * stride as u64 > 1 << 30
     {
         return Err(format!(
@@ -136,8 +174,14 @@ pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String
 
 pub fn preview(path: &Path) -> Result<Image, String> {
     let scratch = Scratch::default();
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exr"))
+    {
+        return crate::exr::preview(path, 240);
+    }
     if path.extension().is_some_and(|ext| {
-        ["heic", "heif", "avif", "jxl", "exr", "hdr", "rgbe"]
+        ["heic", "heif", "avif", "jxl", "hdr", "rgbe"]
             .iter()
             .any(|s| ext.eq_ignore_ascii_case(s))
     }) {
@@ -352,7 +396,10 @@ fn copy_frame(
             && width.max(height) > limit
         {
             let max = width.max(height);
-            let size = |v: u32| ((v * limit + max / 2) / max).max(1);
+            let size = |v: u32| {
+                ((u64::from(v) * u64::from(limit) + u64::from(max) / 2) / u64::from(max)).max(1)
+                    as u32
+            };
             width = size(width);
             height = size(height);
             let scaler = factory.CreateBitmapScaler()?;

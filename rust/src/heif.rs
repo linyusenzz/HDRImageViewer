@@ -145,8 +145,8 @@ impl Plane {
 }
 
 fn dimensions(w: i32, h: i32, pixel_size: usize, stride: usize) -> Result<(), String> {
-    if !(1..=16384).contains(&w)
-        || !(1..=16384).contains(&h)
+    if !(1..=crate::decode::MAX_SOURCE_SIDE as i32).contains(&w)
+        || !(1..=crate::decode::MAX_SOURCE_SIDE as i32).contains(&h)
         || stride < w as usize * pixel_size
         || stride > MAX_BYTES / h as usize
     {
@@ -166,6 +166,8 @@ pub fn decode(path: &Path) -> Result<Image, String> {
     // pointers and null/default option structs. No pixel bytes are read here.
     unsafe {
         let context = Owned::new((api.heif_context_alloc)(), api.heif_context_free)?;
+        // libheif squares this value to limit total area. Keep the same
+        // security limit even when a long side spans multiple textures.
         (api.heif_context_set_maximum_image_size_limit)(context.0, 16384);
         (api.heif_context_read_from_file)(context.0, file.as_ptr(), ptr::null_mut()).check()?;
         let mut raw = ptr::null_mut();
@@ -466,7 +468,8 @@ mod tests {
         assert!(dimensions(4000, 3000, 8, 31999).is_err());
         assert!(dimensions(2, 2, 8, usize::MAX).is_err());
         assert!(dimensions(2, 0, 8, 32).is_err());
-        assert!(dimensions(16385, 1, 4, 66000).is_err());
+        assert!(dimensions(16385, 1, 4, 66000).is_ok());
+        assert!(dimensions(131073, 1, 4, 524292).is_err());
         assert!(dimensions(16384, 16384, 8, 16384 * 8).is_err());
     }
 

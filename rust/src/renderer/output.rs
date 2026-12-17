@@ -36,6 +36,20 @@ pub enum ExportFormat {
     Preserve,
 }
 impl ExportFormat {
+    pub fn supports_size(self, width: u32, height: u32) -> bool {
+        let limit = match self {
+            Self::Jpeg => 65_535,
+            Self::Png
+            | Self::Tiff
+            | Self::FloatTiff
+            | Self::Exr
+            | Self::Pq(Codec::Png | Codec::Jxl)
+            | Self::Hlg(Codec::Png | Codec::Jxl, _) => crate::decode::MAX_SOURCE_SIDE,
+            _ => crate::decode::TEXTURE_SIDE,
+        };
+        (1..=limit).contains(&width) && (1..=limit).contains(&height)
+    }
+
     pub fn choices(hdr: bool) -> &'static [Self] {
         Self::available(hdr, false)
     }
@@ -401,6 +415,53 @@ impl Renderer {
         {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
+        if !format.supports_size(width, height) {
+            return Err(Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                tr!(InvalidSize),
+            ));
+        }
+        if width.max(height) > crate::decode::TEXTURE_SIDE {
+            // Render disjoint output rectangles in source coordinates. The
+            // texture strip boundaries and output block boundaries can differ.
+            // Keep each GPU target and staging allocation at or below 64 MiB.
+            const BLOCK: u32 = 2048;
+            let stride = width as usize * bytes;
+            let length = stride * height as usize;
+            if length > 1 << 30 {
+                return Err(Error::from_hresult(E_OUTOFMEMORY));
+            }
+            let mut pixels = Vec::new();
+            pixels
+                .try_reserve_exact(length)
+                .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+            pixels.resize(length, 0);
+            for y in (0..height).step_by(BLOCK as usize) {
+                let rows = (height - y).min(BLOCK);
+                for x in (0..width).step_by(BLOCK as usize) {
+                    let cols = (width - x).min(BLOCK);
+                    let block = self.render_output(
+                        Some([left + x, top + y, cols, rows]),
+                        format,
+                        gain,
+                        targets,
+                    )?;
+                    let row_bytes = cols as usize * bytes;
+                    let start = y as usize * stride + x as usize * bytes;
+                    for (row, source) in block.pixels.chunks_exact(row_bytes).enumerate() {
+                        let offset = start + row * stride;
+                        pixels[offset..offset + row_bytes].copy_from_slice(source);
+                    }
+                }
+            }
+            return Ok(Bitmap {
+                width,
+                height,
+                format,
+                pixels,
+            });
+        }
+
         // Rebase viewport UV to the source pixel rectangle. Only the crop
         // needs a render target and staging allocation, independent of zoom.
         let layout = [

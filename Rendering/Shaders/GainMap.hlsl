@@ -808,7 +808,16 @@ float4 PSMain(VertexOutput input) : SV_TARGET
 #endif
     float3 unpremulRgb = UnpremultiplyIfNeeded(baseSample.rgb, baseSample.a);
     float3 sdr = DecodeGainMapBaseSample(unpremulRgb);
+#ifdef NATIVE_GAIN_PLANES
+    // The two decoded planes may be split at different texels. Map the
+    // current base strip to the matching gain strip. The RGB parameters
+    // only use xyz, leaving four lanes for this scale and offset.
+    float2 gainScale = float2(GainMapMin.w, GainMapMax.w);
+    float2 gainUv = uv * gainScale + float2(Gamma.w, OffsetSdr.w);
+    float3 recovery = saturate(SampleTextureFiltered(GainMapTexture, gainUv, duvDx * gainScale, duvDy * gainScale, showGainMap).rgb);
+#else
     float3 recovery = saturate(SampleTextureFiltered(GainMapTexture, uv, duvDx, duvDy, showGainMap).rgb);
+#endif
 #ifdef NATIVE_GAIN_PLANES
     recovery = saturate(recovery * Orientation.w);
     // Inverse maps start with HDR and reconstruct the SDR rendition.

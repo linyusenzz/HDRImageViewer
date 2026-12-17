@@ -50,6 +50,7 @@ impl Frame {
             Ok(Self {
                 texture: Texture {
                     view,
+                    strips: None,
                     width: width as f32,
                     height: height as f32,
                     encoding: if float {

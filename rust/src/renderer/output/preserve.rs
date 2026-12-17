@@ -38,10 +38,65 @@ impl Renderer {
         {
             return Err(E_INVALIDARG.into());
         }
-        let base = self.plane_crop(&source.view, (w, h), area)?;
-        let gain = self.plane_crop(&gain.view, (w, h), area)?;
+        let base = self.crop_source(&source.view, source.strips.as_deref(), (w, h), area)?;
+        let gain = self.crop_source(&gain.view, gain.strips.as_deref(), (w, h), area)?;
         Ok(JpegCrop { base, gain })
     }
+    fn crop_source(
+        &self,
+        view: &ID3D11ShaderResourceView,
+        strips: Option<&strips::Strips>,
+        base: (u32, u32),
+        area: [u32; 4],
+    ) -> WinResult<Bitmap> {
+        let Some(strips) = strips else {
+            return self.plane_crop(view, base, area);
+        };
+        // Project once to the full plane before intersecting with the
+        // non-overlapping core of each strip. Never copy the filter halo.
+        let [w, h] = strips.size;
+        let (x, width) = map_axis(area[0], area[2], base.0, w);
+        let (y, height) = map_axis(area[1], area[3], base.1, h);
+        let axis = strips.axis;
+        let start = [x, y][axis];
+        let end = start + [width, height][axis];
+        let stride = width as usize * 4;
+        let length = stride * height as usize;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(length)
+            .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+        pixels.resize(length, 0);
+        for (strip, plane) in &strips.parts {
+            let lo = strip.start.max(start);
+            let hi = strip.end.min(end);
+            if hi <= lo {
+                continue;
+            }
+            let mut rect = [x, y, width, height];
+            let mut size = strips.size;
+            size[axis] = strip.extent;
+            rect[axis] = lo - strip.origin;
+            rect[axis + 2] = hi - lo;
+            let part = self.plane_crop(plane, (size[0], size[1]), rect)?;
+            let offset = (lo - start) as usize * if axis == 0 { 4 } else { stride };
+            for (i, row) in part
+                .pixels
+                .chunks_exact(part.width as usize * 4)
+                .enumerate()
+            {
+                let target = offset + i * stride;
+                pixels[target..target + row.len()].copy_from_slice(row);
+            }
+        }
+        Ok(Bitmap {
+            format: ExportFormat::Jpeg,
+            width,
+            height,
+            pixels,
+        })
+    }
+
     fn plane_crop(
         &self,
         view: &ID3D11ShaderResourceView,

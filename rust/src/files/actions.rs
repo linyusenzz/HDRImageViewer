@@ -228,8 +228,7 @@ fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
     if image.format == ExportFormat::FloatTiff {
         return tiff::write(output, image).map_err(|e| e.to_string());
     }
-    if !(1..=16384).contains(&image.width)
-        || !(1..=16384).contains(&image.height)
+    if !image.format.supports_size(image.width, image.height)
         || (image.format.hdr()
             && image.pixels.len() != image.width as usize * image.height as usize * 8)
     {

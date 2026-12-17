@@ -55,7 +55,9 @@ impl Grid {
         let (sx, sy) = ((w / 128).max(1), (h / 128).max(1));
         let size = (w.div_ceil(sx) as usize, h.div_ceil(sy) as usize);
         let mut primary = Vec::with_capacity(size.0 * size.1);
-        let coord = |x: u32, from: u32, to: u32| ((2 * x + 1) * to / (2 * from)) as usize;
+        let coord = |x: u32, from: u32, to: u32| {
+            (u64::from(2 * x + 1) * u64::from(to) / u64::from(2 * from)) as usize
+        };
         for y in (0..h).step_by(sy as usize) {
             let row = unsafe {
                 data.pSysMem

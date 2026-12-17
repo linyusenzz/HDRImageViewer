@@ -4,6 +4,7 @@
 pub mod analysis;
 pub mod output;
 mod samples;
+mod strips;
 pub mod thumbnail;
 mod tone;
 mod video;
@@ -62,6 +63,13 @@ enum Encoding {
 }
 
 impl Encoding {
+    fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::ScRgb => 16,
+            Self::Srgb | Self::Codes | Self::Unorm { bits: 8, .. } => 4,
+            _ => 8,
+        }
+    }
     fn hdr(self) -> bool {
         match self {
             Self::Half { .. } | Self::ScRgb => true,
@@ -78,6 +86,7 @@ impl Encoding {
 }
 
 struct Recovery {
+    strips: Option<Box<strips::Strips>>,
     view: ID3D11ShaderResourceView,
     multiplier: f32,
     meta: crate::gain::Metadata,
@@ -85,6 +94,7 @@ struct Recovery {
 
 pub struct Texture {
     view: ID3D11ShaderResourceView,
+    strips: Option<Box<strips::Strips>>,
     width: f32,
     height: f32,
     encoding: Encoding,
@@ -494,6 +504,7 @@ impl Uploader {
             base.bytes += aux.bytes;
             base.gain = Some(Recovery {
                 view: aux.view,
+                strips: aux.strips,
                 multiplier: aux.encoding.multiplier(),
                 meta: pair.meta,
             });
@@ -525,11 +536,7 @@ impl Uploader {
     // while the validated image and its native decoder allocation remain alive.
     fn plane_data(image: &Image, raw: bool) -> Result<(Encoding, D3D11_SUBRESOURCE_DATA), String> {
         let (width, height) = (image.width, image.height);
-        let valid = 1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
-        if !valid.contains(&width) || !valid.contains(&height) {
-            return Err(format!("Invalid D3D11 texture size: {width} × {height}"));
-        }
-        let count = (width * height) as usize;
+        let count = crate::decode::pixel_count(width, height, 4)?;
         let (encoding, data, pitch) = match &image.pixels {
             Pixels::Rgba8(bytes) if bytes.len() == count * 4 => (
                 if raw { Encoding::Codes } else { Encoding::Srgb },
@@ -608,6 +615,7 @@ impl Uploader {
             }
             _ => return Err("Image buffer size does not match its dimensions".to_owned()),
         };
+        crate::decode::pixel_count(width, height, encoding.bytes_per_pixel())?;
         let data = D3D11_SUBRESOURCE_DATA {
             pSysMem: data,
             SysMemPitch: pitch,
@@ -627,8 +635,12 @@ impl Uploader {
         let (encoding, data) = Self::plane_data(image, raw)?;
         // Plane owns the libheif decode buffer. All three inputs remain
         // borrowed until D3D11 has read the last row.
-        let mut texture =
-            unsafe { self.upload(width, height, encoding, &data, deferred) }.map_err(describe)?;
+        let mut texture = if width.max(height) > crate::decode::TEXTURE_SIDE {
+            unsafe { self.upload_strips(width, height, encoding, &data, deferred) }
+        } else {
+            unsafe { self.upload(width, height, encoding, &data, deferred) }
+        }
+        .map_err(describe)?;
         if gain_grid.is_some() || encoding.hdr() {
             // Each plane is validated above, and still owned by image.
             let mut samples = unsafe {
@@ -703,14 +715,11 @@ impl Uploader {
             }
             view
         };
-        let bpp = match format {
-            DXGI_FORMAT_R32G32B32A32_FLOAT => 16u64,
-            DXGI_FORMAT_R16G16B16A16_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
-            _ => 4,
-        };
-        let bytes = crate::decode::texture_size(width, height, bpp, !direct);
+        let bytes =
+            crate::decode::texture_size(width, height, encoding.bytes_per_pixel() as u64, !direct);
         Ok(Texture {
             view,
+            strips: None,
             width: width as f32,
             height: height as f32,
             encoding,
@@ -859,37 +868,46 @@ impl Renderer {
         } else {
             &self.base_shader
         };
-        let draw = |mode, start: f32, end: f32| {
-            if end <= start {
-                return;
-            }
-            let mut controls = scene.controls;
-            controls.prefs.mode = mode;
-            let mut constants = texture.constants(controls, scene.layout);
-            if let Some(pass) = &scene.export {
-                pass.configure(&mut constants);
-            }
-            constants.viewer_tools[..3].copy_from_slice(&[
-                start,
-                end,
-                scene
-                    .export
-                    .as_ref()
-                    .map_or(u8::from(scene.clean) as f32, |pass| pass.format.flag()),
-            ]);
-            // The constant buffer is exactly size_of::<Constants>() bytes.
-            unsafe {
-                self.context.UpdateSubresource(
-                    &self.constants,
-                    0,
-                    None,
-                    (&raw const constants).cast(),
-                    0,
-                    0,
-                );
-                self.context.Draw(3, 0);
-            }
-        };
+        let draw =
+            |mode, start: f32, end: f32, base: strips::Patch, gain: Option<strips::Patch>| {
+                if end <= start {
+                    return;
+                }
+                let mut controls = scene.controls;
+                controls.prefs.mode = mode;
+                // Exposure and ABL always see the entire image, even when
+                // sampling a single strip of a panoramic texture.
+                let mut constants = texture.constants(controls, scene.layout);
+                constants.image_layout = base.layout;
+                if let Some(gain) = gain {
+                    for (parameter, v) in constants.gain_map.iter_mut().zip(base.map_to(gain)) {
+                        parameter[3] = v;
+                    }
+                }
+                if let Some(pass) = &scene.export {
+                    pass.configure(&mut constants);
+                }
+                constants.viewer_tools[..3].copy_from_slice(&[
+                    start,
+                    end,
+                    scene
+                        .export
+                        .as_ref()
+                        .map_or(u8::from(scene.clean) as f32, |pass| pass.format.flag()),
+                ]);
+                // The constant buffer is exactly size_of::<Constants>() bytes.
+                unsafe {
+                    self.context.UpdateSubresource(
+                        &self.constants,
+                        0,
+                        None,
+                        (&raw const constants).cast(),
+                        0,
+                        0,
+                    );
+                    self.context.Draw(3, 0);
+                }
+            };
         unsafe {
             self.context.PSSetShader(shader, None);
             self.context
@@ -900,19 +918,18 @@ impl Renderer {
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-            self.context.PSSetShaderResources(
-                0,
-                Some(&[
-                    Some(texture.view.clone()),
-                    texture.gain.as_ref().map(|g| g.view.clone()),
-                ]),
-            );
-            if let Some(split) = scene.split {
-                draw(crate::settings::Mode::Adaptive, split, 1.);
-                draw(crate::settings::Mode::Sdr, 0., split);
-            } else {
-                draw(scene.controls.prefs.mode, 0., 1.);
-            }
+            strips::draw(&self.context, texture, &scene, |base, gain| {
+                self.context.PSSetShaderResources(
+                    0,
+                    Some(&[Some(base.view.clone()), gain.map(|g| g.view.clone())]),
+                );
+                if let Some(split) = scene.split {
+                    draw(crate::settings::Mode::Adaptive, split, 1., base, gain);
+                    draw(crate::settings::Mode::Sdr, 0., split, base, gain);
+                } else {
+                    draw(scene.controls.prefs.mode, 0., 1., base, gain);
+                }
+            });
             self.context.PSSetShaderResources(0, Some(&[None, None]));
             self.context.OMSetRenderTargets(None, None);
         }
@@ -938,7 +955,10 @@ mod tests {
 
     // Copy linear FP16 pixels before Present rotates the back buffer.
     pub(super) fn readback(renderer: &Renderer) -> WinResult<Vec<[u16; 4]>> {
-        renderer.render_frame(1.0)?;
+        readback_at(renderer, 1.)
+    }
+    pub(super) fn readback_at(renderer: &Renderer, zoom: f32) -> WinResult<Vec<[u16; 4]>> {
+        renderer.render_frame(zoom)?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: renderer.size.0,
             Height: renderer.size.1,
@@ -1403,6 +1423,7 @@ mod tests {
         let map = upload([1023, 0, 1023, 1023]);
         base.gain = Some(Recovery {
             view: map.view,
+            strips: map.strips,
             multiplier: map.encoding.multiplier(),
             meta: crate::gain::Metadata {
                 params: [[-1.0; 4], [0.0; 4], [1.0; 4], [0.0; 4], [0.0; 4]],
