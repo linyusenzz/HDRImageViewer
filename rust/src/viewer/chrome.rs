@@ -84,11 +84,16 @@ pub(super) fn icon(glyph: &'static str, label: &'static str, id: &'static str) -
         .padding(0.)
         .content(
             FontIcon::new()
-                .font_size(if matches!(id, "PreviousImageButton" | "NextImageButton") {
-                    12.
-                } else {
-                    16.
-                })
+                .font_size(
+                    if matches!(
+                        id,
+                        "PreviousImageButton" | "NextImageButton" | "CloseInspectorButton"
+                    ) {
+                        12.
+                    } else {
+                        16.
+                    },
+                )
                 .glyph(glyph),
         )
         .automation_name(label)
@@ -98,7 +103,6 @@ pub(super) fn icon(glyph: &'static str, label: &'static str, id: &'static str) -
 impl Viewer {
     pub(super) fn inspector_visible(&self) -> bool {
         self.page == Page::Image
-            && self.current.is_some()
             && self.crop.is_none()
             && !self.chrome.fullscreen()
             && if self.chrome.wide() {
@@ -234,7 +238,7 @@ impl Viewer {
                     Action::Inspector,
                     self.inspector_visible(),
                 )
-                .is_enabled(loaded && !cropping)
+                .is_enabled(!cropping)
                 .tooltip(tr!(InspectorShortcut)),
             );
         }
@@ -248,10 +252,10 @@ impl Viewer {
                     Action::Analysis,
                     false,
                 )
-                .is_enabled(loaded && !cropping)
+                .is_enabled(!cropping)
                 .tooltip(tr!(ToolbarViewerToolsToolTip)),
             );
-        } else if loaded {
+        } else if !cropping {
             overflow.push(MenuItem::item("analysis", tr!(ToolbarViewerTools)));
         }
         if loaded {
@@ -336,6 +340,7 @@ impl Viewer {
         let arrows = self.chrome.width >= 480.;
         let mut tools = vec![
             icon("\u{e7aa}", tr!(StripShortcut), "FilmstripToggleButton")
+                .is_enabled(self.current.is_some())
                 .style(if self.controls.prefs.filmstrip {
                     ButtonStyle::Accent
                 } else {

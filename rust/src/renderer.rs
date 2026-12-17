@@ -178,7 +178,7 @@ impl Texture {
         format!("{} × {}   ·   {format}", self.width, self.height)
     }
 
-    pub fn signal(&self) -> String {
+    pub fn signal(&self) -> (&'static str, &'static str) {
         let (space, curve) = if let Some(gain) = &self.gain {
             (
                 gain.meta.base_gamut,
@@ -214,7 +214,7 @@ impl Texture {
             4 => "Adobe RGB",
             _ => "BT.709",
         };
-        format!("{gamut} / {curve}")
+        (gamut, curve)
     }
 
     pub fn is_hdr(&self) -> bool {

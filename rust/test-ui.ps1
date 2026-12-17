@@ -44,6 +44,31 @@ try {
     $env:HDR_VIEWER_SETTINGS_DIR = $root
     Copy-Item -LiteralPath $fixtures[0].FullName -Destination $gain
     Copy-Item -LiteralPath $fixtures[1].FullName -Destination $pq
+    Start-TestViewer
+    Assert-ViewerText '未打开图片'
+    Assert-ViewerText '就绪'
+    Assert-ViewerText '等待中'
+    Assert-ViewerText 'FolderPositionText Text "0 / 0"'
+    Assert-ViewerText 'ZoomLevelText Text "—"'
+    Assert-ViewerText 'ImageFilmstrip' -Absent
+    $tree = (winapp ui inspect -a $process.Id --depth 15 | Out-String -Width 500) -replace '\r?\n(?!\s+\w)', ''
+    foreach ($id in 'TopCropButton','SingleLayerHdrSaveAsButton','FilmstripToggleButton','PreviousImageButton',
+        'NextImageButton','ZoomFitButton','ZoomMenuButton','ZoomOutButton','ZoomSlider','ZoomInButton','FullScreenButton') {
+        if ($tree -notmatch "(?m)^\s*$id [^\r\n]*\[disabled\]") { throw "Expected $id disabled before opening a file. $tree" }
+        Write-Output "Verified $id disabled before opening a file."
+    }
+    Invoke-ViewerInput invoke ViewerToolsButton
+    Assert-ViewerText 'HistogramEmptyText Text "打开图片后刷新分析"'
+    Invoke-ViewerInput invoke RefreshAnalysisButton
+    Assert-ViewerText 'HistogramEmptyText'
+    Invoke-ViewerInput invoke InspectorGamutTab
+    Assert-ViewerText 'GamutSummaryText Text "打开图片后刷新分析"'
+    Invoke-ViewerInput invoke CloseInspectorButton
+    Assert-ViewerText 'InspectorSectionSelector' -Absent
+    Invoke-ViewerInput invoke TopInspectorToggleButton
+    Assert-ViewerText 'FileExpander'
+    Close-TestViewer
+
     Start-TestViewer $pq
     Assert-ViewerText '16 bit · PQ'
     Assert-ViewerText 'SidePreviousImageButton'

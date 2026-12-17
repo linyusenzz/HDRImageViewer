@@ -118,6 +118,7 @@ pub struct Viewer {
     worker: Option<(Key, ComponentTask)>,
     requested: Option<Key>,
     controls: Controls,
+    idle_mode: Option<Mode>,
     window: isize,
     display_task: Option<ComponentTask>,
     display_timer: Option<ComponentTimer>,
@@ -129,7 +130,7 @@ pub struct Viewer {
     status: String,
     format: String,
     decoder: String,
-    signal: String,
+    signal: (&'static str, &'static str),
     exif_open: bool,
     exif: Option<String>,
     exif_job: Option<ComponentTask>,
@@ -414,6 +415,12 @@ impl Viewer {
     }
 
     fn mode(&self) -> Mode {
+        if self.current.is_none() {
+            return self
+                .idle_mode
+                .unwrap_or(self.controls.prefs.mode)
+                .effective(true, false);
+        }
         self.controls.prefs.mode.effective(self.hdr, self.has_gain)
     }
 
@@ -857,9 +864,7 @@ impl Viewer {
                         }
                         _ = self.canvas.request_focus();
                     }
-                    Action::Inspector | Action::Analysis
-                        if self.current.is_some() && !self.chrome.fullscreen() =>
-                    {
+                    Action::Inspector | Action::Analysis if !self.chrome.fullscreen() => {
                         let show = matches!(action, Action::Analysis) || !self.inspector_visible();
                         self.tab = usize::from(matches!(action, Action::Analysis));
                         if self.chrome.wide() {
@@ -875,12 +880,17 @@ impl Viewer {
                     Action::GainMode if self.hdr => {
                         self.controls.prefs.mode = mode.next(self.has_gain)
                     }
-                    Action::Mode(Some(index)) if self.hdr => {
+                    Action::Mode(Some(index)) if self.hdr || self.current.is_none() => {
                         if let Some(&choice) = Mode::ALL.get(index)
                             && choice != mode
                             && (choice != Mode::Gain || self.has_gain)
                         {
-                            self.controls.prefs.mode = choice;
+                            if self.current.is_none() {
+                                // A selection in the empty window is temporary.
+                                self.idle_mode = Some(choice);
+                            } else {
+                                self.controls.prefs.mode = choice;
+                            }
                         }
                     }
                     Action::Headroom(Some(index)) if mode == Mode::Adaptive => {
@@ -1070,26 +1080,20 @@ impl Component for Viewer {
         let viewing = self.page == Page::Image;
         if viewing && !loaded && !self.loading {
             let intro = StackPanel::new()
-                .spacing(14.0)
+                .spacing(8.0)
+                .max_width(420.)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center)
                 .children((
-                    FontIcon::new()
-                        .glyph("\u{eb9f}")
-                        .font_size(46.0)
-                        .opacity(0.75),
+                    FontIcon::new().glyph("\u{eb9f}").font_size(40.0),
                     TextBlock::new()
-                        .text(tr!(DropImage))
-                        .font_size(21.0)
+                        .text(tr!(WorkspaceNoImage))
+                        .font_size(20.0)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .horizontal_alignment(HorizontalAlignment::Center),
-                    Button::new()
-                        .style(ButtonStyle::Accent)
-                        .content(tr!(ToolbarOpenImage))
-                        .padding(Thickness::xy(30.0, 7.0))
-                        .horizontal_alignment(HorizontalAlignment::Center)
-                        .on_click(action(Action::Open))
-                        .tooltip(tr!(OpenShortcut)),
+                    TextBlock::new()
+                        .text(tr!(WorkspaceReady))
+                        .horizontal_alignment(HorizontalAlignment::Center),
                 ));
             surface.push(intro.into());
         }
@@ -1122,7 +1126,7 @@ impl Component for Viewer {
         let move_sender = ctx.sender();
         let sampler = self
             .tools
-            .sampler(self.inspector_visible() && self.tab != 0, ctx);
+            .sampler(loaded && self.inspector_visible() && self.tab != 0, ctx);
         let nav = ctx.sender();
         let canvas = Border::new()
             .on_preview_key_down(RoutedCallback::new(move |key| {
@@ -1169,17 +1173,19 @@ impl Component for Viewer {
         } else if let Some(crop) = &self.crop {
             content.push(crop.overlay(ctx, self.viewport));
             content.push(crop.panel(ctx, self));
-        } else if loaded {
-            if let Some(overlay) = self.live_overlay(ctx) {
-                content.push(overlay);
-            }
-            if !self.live.active()
-                && let Some(position) = self.tools.split
-            {
-                content.push(self.divider(ctx, position));
-            }
-            if self.strip_visible() {
-                content.push(self.strip.view(ctx));
+        } else {
+            if loaded {
+                if let Some(overlay) = self.live_overlay(ctx) {
+                    content.push(overlay);
+                }
+                if !self.live.active()
+                    && let Some(position) = self.tools.split
+                {
+                    content.push(self.divider(ctx, position));
+                }
+                if self.strip_visible() {
+                    content.push(self.strip.view(ctx));
+                }
             }
             if self.inspector_visible() {
                 content.push(self.inspector(ctx));

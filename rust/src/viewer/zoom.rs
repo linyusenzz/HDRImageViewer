@@ -89,7 +89,10 @@ impl Viewer {
     pub(super) fn zoom_controls(&self, ctx: &ViewContext<Self>) -> StackPanel {
         let scale = self.magnification.scale(self.scales());
         let percentage = scale * 100.;
-        let label = if (percentage - percentage.round()).abs() < 0.05 {
+        let loaded = self.current.is_some();
+        let label = if !loaded {
+            "—".into()
+        } else if (percentage - percentage.round()).abs() < 0.05 {
             format!("{percentage:.0}%")
         } else {
             format!("{percentage:.1}%")
@@ -118,7 +121,7 @@ impl Viewer {
         );
         let button = |glyph, label, id, action, enabled| {
             chrome::icon(glyph, label, id)
-                .is_enabled(enabled)
+                .is_enabled(loaded && enabled)
                 .on_click(ctx.callback(move |()| Message::Action(action)))
                 .tooltip(label)
         };
@@ -131,11 +134,17 @@ impl Viewer {
                 self.magnification != Zoom::Fit,
             ),
             DropDownButton::new()
+                .is_enabled(loaded)
                 .width(104.)
                 .height(32.)
                 .automation_name(format!("{} {label}", tr!(ViewerZoom)))
                 .automation_id("ZoomMenuButton")
-                .content(TextBlock::new().text(label).font_size(12.))
+                .content(
+                    TextBlock::new()
+                        .automation_id("ZoomLevelText")
+                        .text(label)
+                        .font_size(12.),
+                )
                 .menu(menu),
         ];
         let width = self.chrome.width;
@@ -151,6 +160,7 @@ impl Viewer {
         if width >= 760. {
             tools.push(
                 Slider::new()
+                    .is_enabled(loaded)
                     .width(140.)
                     .minimum(1.)
                     .maximum(800.)

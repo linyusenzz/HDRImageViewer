@@ -103,7 +103,8 @@ fn classification(c: gamut::Counts) -> String {
 }
 impl Viewer {
     pub(super) fn sync_analysis(&mut self, ctx: &ComponentContext<Self>) {
-        let active = self.inspector_visible() && self.tab != 0 && !self.loading;
+        let active =
+            self.current.is_some() && self.inspector_visible() && self.tab != 0 && !self.loading;
         let t = &mut self.tools;
         let comparing = active && self.tab == 2 && self.has_gain && t.compare_requested;
         if comparing != t.comparing {
@@ -567,7 +568,7 @@ impl Viewer {
         let title = if gamut {
             tr!(GamutDistributionTitle_Text)
         } else {
-            tr!(ToolbarViewerTools)
+            tr!(HistogramTitle_Text)
         };
         let mut items = vec![View::from(
             Grid::new()
@@ -583,58 +584,92 @@ impl Viewer {
                         .tooltip(tr!(GamutRefreshToolTip)),
                 )),
         )];
-        if gamut {
-            self.gamut_options(ctx, &mut items);
-        }
-        if let Some(pair) = &t.pair
-            && gamut
-        {
-            self.comparison_view(ctx, pair, &mut items);
-        } else if let Some(snapshot) = &t.snapshot {
+        if self.current.is_none() {
             if gamut {
-                self.gamut_view(ctx, snapshot, &mut items);
-            } else {
                 items.push(
-                    Image::new()
-                        .source_data(EncodedImage::new(snapshot.histogram.clone()))
-                        .stretch(Stretch::Uniform)
-                        .height(126.)
-                        .automation_name(tr!(LumaChart))
+                    caption(tr!(GamutSummaryText_Text))
+                        .automation_id("GamutSummaryText")
                         .into(),
                 );
-                items.push(caption(tr!(LumaScale)).into());
+                return items;
+            } else {
+                items.push(caption(tr!(HistogramSubtitle_Text)).into());
                 items.push(
-                    row(
-                        tr!(HistogramAvgLuminance_Text),
-                        format!("{:.2} {}", snapshot.mean, tr!(Nits)),
-                    )
-                    .into(),
+                    Border::new()
+                        .height(126.)
+                        .background(self.ink(12))
+                        .corner_radius(7.)
+                        .content(
+                            caption(tr!(HistogramEmptyText_Text))
+                                .automation_id("HistogramEmptyText")
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        )
+                        .into(),
                 );
+                items.push(caption(tr!(HistogramWhiteText_Text)).into());
+                items.push(row(tr!(HistogramAvgLuminance_Text), "—".into()).into());
+                items.push(row(tr!(HistogramPeakLuminance_Text), "—".into()).into());
+            }
+        } else {
+            if gamut {
+                self.gamut_options(ctx, &mut items);
+            }
+            if let Some(pair) = &t.pair
+                && gamut
+            {
+                self.comparison_view(ctx, pair, &mut items);
+            } else if let Some(snapshot) = &t.snapshot {
+                if gamut {
+                    self.gamut_view(ctx, snapshot, &mut items);
+                } else {
+                    items.push(
+                        Image::new()
+                            .source_data(EncodedImage::new(snapshot.histogram.clone()))
+                            .stretch(Stretch::Uniform)
+                            .height(126.)
+                            .automation_name(tr!(LumaChart))
+                            .into(),
+                    );
+                    items.push(caption(tr!(LumaScale)).into());
+                    items.push(
+                        row(
+                            tr!(HistogramAvgLuminance_Text),
+                            format!("{:.2} {}", snapshot.mean, tr!(Nits)),
+                        )
+                        .into(),
+                    );
+                    items.push(
+                        row(
+                            tr!(HistogramPeakLuminance_Text),
+                            format!("{:.2} {}", snapshot.peak, tr!(Nits)),
+                        )
+                        .into(),
+                    );
+                }
                 items.push(
-                    row(
-                        tr!(HistogramPeakLuminance_Text),
-                        format!("{:.2} {}", snapshot.peak, tr!(Nits)),
-                    )
-                    .into(),
+                    caption(tr!(AnalysisPixelCountFormat, snapshot.count))
+                        .automation_id("AnalysisSummary")
+                        .into(),
+                );
+            } else {
+                items.push(
+                    caption(t.error.as_deref().unwrap_or(tr!(AnalysisAnalyzingPreview))).into(),
                 );
             }
-            items.push(
-                caption(tr!(AnalysisPixelCountFormat, snapshot.count))
-                    .automation_id("AnalysisSummary")
-                    .into(),
-            );
-        } else {
-            items.push(caption(t.error.as_deref().unwrap_or(tr!(AnalysisAnalyzingPreview))).into());
-        }
-        if gamut {
-            items.push(caption("CIE 2019 · CIE 1931 xy · 380–700 nm · 1 nm · CC BY-SA 4.0").into());
-            return items;
+            if gamut {
+                items.push(
+                    caption("CIE 2019 · CIE 1931 xy · 380–700 nm · 1 nm · CC BY-SA 4.0").into(),
+                );
+                return items;
+            }
         }
         let toggle =
             |id: &'static str, label: &'static str, value: bool, change: fn(bool) -> Update| {
                 ToggleButton::new()
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .min_height(36.)
+                    .is_enabled(self.current.is_some())
                     .automation_id(id)
                     .automation_name(label)
                     .content(label)
@@ -754,7 +789,9 @@ impl Viewer {
                 )
                 .into(),
         );
-        items.push(caption(tr!(HistogramSubtitle_Text)).into());
+        if self.current.is_some() {
+            items.push(caption(tr!(HistogramSubtitle_Text)).into());
+        }
         items
     }
 }

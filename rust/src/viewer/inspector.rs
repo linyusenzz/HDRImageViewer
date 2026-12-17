@@ -25,6 +25,27 @@ pub(super) fn row(name: &'static str, value: String) -> Grid {
         ))
 }
 
+// Like the release inspector, use a fixed label column for metadata and
+// keep short placeholder values next to their labels.
+fn field(label: &'static str, value: &str) -> View {
+    Grid::new()
+        .columns([GridLength::Auto, GridLength::STAR])
+        .children((
+            TextBlock::new()
+                .text(label)
+                .width(84.)
+                .margin(Thickness::new(0., 0., 12., 0.))
+                .text_wrapping(TextWrapping::Wrap)
+                .opacity(0.8),
+            TextBlock::new()
+                .text(value)
+                .grid_column(1)
+                .text_wrapping(TextWrapping::Wrap)
+                .is_text_selection_enabled(true),
+        ))
+        .into()
+}
+
 impl Viewer {
     pub(super) fn inspector(&self, ctx: &ViewContext<Self>) -> View {
         let tabs = [
@@ -119,22 +140,43 @@ impl Viewer {
         let c = self.controls;
         let screen = c.display;
         let mode = self.mode();
-        let kind = if self.has_gain {
+        let loaded = self.current.is_some();
+        let kind = if !loaded {
+            tr!(WorkspaceNone)
+        } else if self.has_gain {
             "GainMap"
         } else if self.hdr {
             "SingleLayerHdr"
         } else {
             "SDR"
         };
-        let file = self.current.as_ref().unwrap();
-        let filename = file.path.file_name().unwrap_or_default().to_string_lossy();
+        let path = self.current.as_ref().map(|file| &file.path);
+        let filename = path
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_else(|| tr!(WorkspaceNoImage).into());
+        let format = if loaded {
+            self.format.as_str()
+        } else {
+            tr!(WorkspaceNone)
+        };
+        let decoder = if loaded {
+            self.decoder.as_str()
+        } else {
+            tr!(WorkspaceWaiting)
+        };
+        let (gamut, curve) = if loaded {
+            self.signal
+        } else {
+            (tr!(WorkspaceUnknown), tr!(WorkspaceUnknown))
+        };
         let summary = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
-            .min_height(46.)
+            .min_height(47.)
             .children((
                 TextBlock::new()
                     .vertical_alignment(VerticalAlignment::Bottom)
-                    .text(&self.format)
+                    .text(format)
                     .opacity(0.8)
                     .text_trimming(TextTrimming::CharacterEllipsis),
                 TextBlock::new()
@@ -154,9 +196,17 @@ impl Viewer {
                     .automation_id(id)
                     .automation_name(label)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                    .horizontal_content_alignment(if loaded {
+                        HorizontalAlignment::Stretch
+                    } else {
+                        HorizontalAlignment::Center
+                    })
                     .is_expanded(expanded)
-                    .content(StackPanel::new().spacing(9.).children(children)),
+                    .content(
+                        StackPanel::new()
+                            .spacing(if id == "DisplayModeExpander" { 12. } else { 8. })
+                            .children(children),
+                    ),
             )
         };
         let mut details = vec![
@@ -168,12 +218,13 @@ impl Viewer {
                 vec![
                     TextBlock::new()
                         .text(&filename)
+                        .margin(Thickness::new(0., 0., 0., 4.))
                         .font_size(20.)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .text_trimming(TextTrimming::CharacterEllipsis)
-                        .tooltip(file.path.to_string_lossy()),
-                    row(tr!(InspectorLabelFormat_Text), self.format.clone()).into(),
-                    row(tr!(InspectorLabelDecoder_Text), self.decoder.clone()).into(),
+                        .tooltip(path.map(|p| p.to_string_lossy()).unwrap_or_default()),
+                    field(tr!(InspectorLabelFormat_Text), format),
+                    field(tr!(InspectorLabelDecoder_Text), decoder),
                 ],
             ),
             Expander::new()
@@ -185,19 +236,29 @@ impl Viewer {
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Stretch)
                 .content(
-                    caption(self.exif.as_deref().unwrap_or(tr!(ReadingExif)))
-                        .is_text_selection_enabled(true),
+                    caption(self.exif.as_deref().unwrap_or(if loaded {
+                        tr!(ReadingExif)
+                    } else {
+                        tr!(WorkspaceNoImage)
+                    }))
+                    .is_text_selection_enabled(true),
                 )
                 .into(),
             group(
                 tr!(InspectorSectionHdrInfoHeader),
                 "HdrInfoExpander",
                 true,
-                vec![
-                    row(tr!(InspectorSectionHdr_Header), kind.into()).into(),
-                    caption(&self.info).is_text_selection_enabled(true).into(),
-                    caption(&self.signal).into(),
-                ],
+                {
+                    let mut fields = vec![
+                        field(tr!(InspectorLabelType_Text), kind),
+                        field(tr!(InspectorLabelCurve_Text), curve),
+                        field(tr!(InspectorLabelColor_Text), gamut),
+                    ];
+                    if loaded {
+                        fields.push(caption(&self.info).is_text_selection_enabled(true).into());
+                    }
+                    fields
+                },
             ),
         ];
         if let Some(clip) = &self.live.clip {
@@ -223,7 +284,7 @@ impl Viewer {
             details.push(group(tr!(Photo), "CompanionVideoExpander", true, info));
         }
         let mut items = Vec::new();
-        if self.hdr {
+        if self.hdr || !loaded {
             items.push(
                 ComboBox::new()
                     .automation_id("DisplayModeSelector")
@@ -237,20 +298,36 @@ impl Viewer {
                         Mode::ALL
                             .into_iter()
                             .take(if self.has_gain { 4 } else { 3 })
-                            .map(Mode::label),
+                            .map(|choice| {
+                                if !loaded && choice == Mode::Adaptive {
+                                    tr!(HdrPreviewModeAdaptive)
+                                } else {
+                                    choice.label()
+                                }
+                            }),
                     )
                     .selected_index(mode as usize)
                     .on_selection_changed(ctx.callback(|i| Message::Action(Action::Mode(i))))
                     .into(),
             );
             if mode == Mode::Adaptive {
+                let selector = ComboBox::new();
+                let selector = if loaded {
+                    selector.header(tr!(PeakSource))
+                } else {
+                    selector
+                };
                 items.push(
-                    ComboBox::new()
-                        .header(tr!(PeakSource))
-                        .automation_name(tr!(PeakSource))
+                    selector
+                        .automation_id("HdrHeadroomModeSelector")
+                        .automation_name(if loaded {
+                            tr!(PeakSource)
+                        } else {
+                            tr!(InspectorHeadroomSource)
+                        })
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .items_source([
-                            tr!(SettingsThemeSystem),
+                            tr!(HdrHeadroomSystemAuto),
                             tr!(HdrHeadroomManualOverride),
                             tr!(HdrHeadroomAblSimulation),
                         ])
@@ -292,7 +369,7 @@ impl Viewer {
                     items.push(caption(tr!(AblHelp)).into());
                 }
             }
-            if mode.uses_white() {
+            if loaded && mode.uses_white() {
                 let reference = c.reference(self.apple);
                 let nits = c.white_nits.unwrap_or(reference);
                 items.push(
@@ -344,6 +421,8 @@ impl Viewer {
                     .on_click(ctx.callback(|()| Message::Action(Action::GainMode)))
                     .into(),
             );
+        }
+        if !items.is_empty() {
             details.push(group(
                 tr!(InspectorSectionDisplayMode_Header),
                 "DisplayModeExpander",

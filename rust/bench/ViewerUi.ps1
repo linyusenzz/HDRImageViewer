@@ -1,8 +1,9 @@
 # Shared by the desktop smoke tests. Scope all inputs to the launched PID.
 function Start-TestViewer([string]$Image, [string]$Also) {
-    $arguments = @('"' + $Image + '"')
-    if ($Also) { $arguments += '"' + $Also + '"' }
-    $script:process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    $start = @{ FilePath = $exe; WindowStyle = 'Hidden'; PassThru = $true }
+    if ($Image) { $start.ArgumentList = @('"' + $Image + '"') }
+    if ($Also) { $start.ArgumentList += '"' + $Also + '"' }
+    $script:process = Start-Process @start
     if (!$process.WaitForInputIdle(10000)) { throw 'Viewer failed to create its first window.' }
 }
 
