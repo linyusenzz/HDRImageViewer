@@ -202,6 +202,7 @@ impl Viewer {
         ScrollViewer::new()
             .width(304.)
             .grid_column(1)
+            .grid_row_span(2)
             .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
             .content(StackPanel::new().margin(20.).spacing(16.).children(items))

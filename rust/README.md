@@ -11,11 +11,11 @@
 .\rust\target\release\hdr-image-viewer.exe
 ```
 
-指定 Cargo 目标目录时以脚本输出的路径为准。可将图片路径作为第一个参数传入，也可以拖入文件或按 Ctrl+O。左右方向键、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片或按 0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或点击底部的模式按钮，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
+指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片或按 0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或点击底部的模式按钮，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
 
 按 **I** 打开「显示与 HDR」。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
 
-显示模式、色域裁剪、滚轮行为和侧栏开关保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust\viewer.ini`。手动亮度和白点覆盖仅本次运行有效。设置 `HDR_VIEWER_SETTINGS_DIR` 可指定独立测试目录。
+显示模式、色域裁剪、滚轮行为、胶片栏和侧栏开关保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust\viewer.ini`。手动亮度和白点覆盖仅本次运行有效。设置 `HDR_VIEWER_SETTINGS_DIR` 可指定独立测试目录。
 
 - HEIF、HEIC、AVIF 和 JPEG XL 使用现有的 `external/encoders/x64` 解码组件。缺少时按照[编解码器说明](../docs/CODEC_UPGRADE_2026-10.md)恢复。仅测试 WIC 或 Radiance 可使用 `-SkipCodecs` 跳过复制。运行时保留 EXE 旁的 `encoders/x64` 目录。
 - OpenEXR 复用[项目的原生库](../native/HdrImageViewer.Native/README.md)。先生成 x64 Release 版本，再运行 Rust 构建脚本。找不到该库时脚本会提示，其他格式仍可使用。
@@ -32,7 +32,8 @@
 4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息，保留 16 位样本，浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
 5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
 6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。Radiance RGBE / XYZE 由 Rust 解码。
-7. 后台按翻图方向优先预加载相邻图片，最多保留前后各一张。缓存按路径、文件大小和修改时间校验，跳过隐藏、脱机和标有按需下载属性的条目。相邻纹理的预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
+7. 后台按翻图方向优先预加载相邻图片，最多保留前后各一张。缓存按路径、文件大小和修改时间校验，预加载跳过脱机和标有按需下载属性的条目。相邻纹理的预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
+8. 文件夹索引监听变化通知，在不支持通知的目录中短暂缓存结果。胶片栏只创建可见范围附近的控件，用解码缓冲生成小预览，按需加载其他本地文件。WIC 支持先缩放再取像素，部分原生格式仍需整图解码。对云端占位文件只查询系统缩略图缓存，主动打开图片可能触发下载。
 8. WIC 高位深和 JPEG XL 路径可在同一窗口内复用一块 16 位 CPU 缓冲，最大 128 MiB。只有纹理上传成功后才归还缓冲，空闲约 2 秒后释放。
 
 目前优先显示 PQ / HLG 主图，无法解析增益图时保留主图。HEIF 增益图的备用色域暂按 Display P3 处理。scRGB 1.0 对应 80 尼特，HLG 按目标屏幕峰值调整，SDR 预览使用 1000 尼特参考峰值。显示器亮度取自 Windows，未经物理校准。

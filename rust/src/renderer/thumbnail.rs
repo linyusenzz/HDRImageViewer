@@ -1,0 +1,346 @@
+//! Small SDR filmstrip previews. When a foreground or prefetched frame is
+//! already decoded, sample it before the native buffers go away. No second
+//! full-sized bitmap, GPU upload or swap-chain readback is needed.
+use super::{Encoding, Image, Pixels, Uploader, samples};
+use crate::{decode, files};
+use std::{
+    path::Path,
+    ptr,
+    sync::{Arc, OnceLock},
+};
+use windows::{
+    Win32::{
+        Foundation::{E_FAIL, E_INVALIDARG},
+        Graphics::{Gdi::HPALETTE, Imaging::*},
+        System::Com::*,
+        UI::Shell::*,
+    },
+    core::{HSTRING, Result as WinResult},
+};
+
+#[derive(Clone, Debug)]
+pub struct Preview {
+    pub bmp: Arc<[u8]>,
+    pub aspect: f64,
+}
+
+const HEADER: usize = 14 + 124;
+const WIDTH: u32 = 224;
+const HEIGHT: u32 = 100;
+
+impl Preview {
+    pub fn load(path: &Path) -> Option<Self> {
+        if !files::can_read_background(path) {
+            // Never open a cloud-only stream, even on a Shell cache miss.
+            return cached(path).ok();
+        }
+        decode::preview(path)
+            .and_then(|image| Self::from_image(&image))
+            .ok()
+            .or_else(|| cached(path).ok())
+    }
+
+    fn size(w: u32, h: u32) -> (u32, u32) {
+        let scale = (WIDTH as f64 / w as f64)
+            .min(HEIGHT as f64 / h as f64)
+            .min(1.);
+        (
+            ((w as f64 * scale).round() as u32).max(1),
+            ((h as f64 * scale).round() as u32).max(1),
+        )
+    }
+
+    pub(super) fn from_image(image: &Image) -> Result<Self, String> {
+        // Gain-map thumbnails show the SDR rendition. Use the same oriented
+        // base as the viewer rather than rendering the auxiliary map.
+        let (image, meta) = match &image.pixels {
+            Pixels::Gain(pair) => (&pair.base, Some(pair.meta)),
+            _ => (image, None),
+        };
+        let (encoding, data) = Uploader::plane_data(image, false)?;
+        let (width, height) = (image.width, image.height);
+        let (w, h) = Self::size(width, height);
+        let (transfer, gamut, white) = match encoding {
+            Encoding::Half { gamut, white } => (5., gamut, white),
+            Encoding::ScRgb => (5., 0., 1.),
+            Encoding::Unorm {
+                transfer, gamut, ..
+            } => (transfer, gamut, 1.),
+            _ => (0., 0., 1.),
+        };
+        let gamut = meta.map_or(gamut, |m| m.base_gamut);
+        let transfer = meta.map_or(transfer, |m| u8::from(m.rec709) as f32);
+        let to_byte = output_table(transfer >= 2.);
+        let input = match transfer as u8 {
+            3 => Some(samples::pq_table()),
+            2 => {
+                static HLG: OnceLock<Vec<f32>> = OnceLock::new();
+                Some(
+                    HLG.get_or_init(|| {
+                        (0..=4096).map(|i| samples::hlg(i as f32 / 4096.)).collect()
+                    })
+                    .as_slice(),
+                )
+            }
+            _ => None,
+        };
+        let mut bmp = header(w, h);
+        // Integrate four sub-pixel locations for large frames. WIC's
+        // independently loaded previews already pass through a box filter.
+        let taps = if width > w * 2 || height > h * 2 {
+            2
+        } else {
+            1
+        };
+        let coord = |v: u32, t: u32, n: u32, m: u32| {
+            ((2 * (v * taps + t) + 1) * n / (m * 2 * taps)) as usize
+        };
+        let inv = 1. / (taps * taps) as f32;
+        // EXR and linear JXL use the same 16-bit representation. Images
+        // tend to use a small subset of the possible exponents.
+        let half = matches!(encoding, Encoding::Half { .. }).then(|| {
+            static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+            TABLE.get_or_init(|| (0..=u16::MAX).map(samples::half).collect())
+        });
+        let read = |x: usize, y: usize| {
+            // plane_data checked pitch, bit depth, buffer length and both
+            // dimensions. The coordinates are strictly within the source.
+            unsafe {
+                let row = data.pSysMem.cast::<u8>().add(y * data.SysMemPitch as usize);
+                match encoding {
+                    Encoding::ScRgb => row.cast::<[f32; 4]>().add(x).read_unaligned(),
+                    Encoding::Half { .. } => row
+                        .cast::<[u16; 4]>()
+                        .add(x)
+                        .read_unaligned()
+                        .map(|v| half.unwrap()[v as usize]),
+                    Encoding::Unorm { bits, .. } if bits > 8 => {
+                        let scale = 1. / ((1u32 << bits) - 1) as f32;
+                        row.cast::<[u16; 4]>()
+                            .add(x)
+                            .read_unaligned()
+                            .map(|v| v as f32 * scale)
+                    }
+                    _ => row
+                        .cast::<[u8; 4]>()
+                        .add(x)
+                        .read_unaligned()
+                        .map(|v| v as f32 / 255.),
+                }
+            }
+        };
+        let coordinates: Vec<_> = (0..w)
+            .map(|x| [coord(x, 0, width, w), coord(x, taps - 1, width, w)])
+            .collect();
+        for y in 0..h {
+            let rows = [coord(y, 0, height, h), coord(y, taps - 1, height, h)];
+            for columns in &coordinates {
+                let mut sum = [0.; 4];
+                for &sy in &rows[..taps as usize] {
+                    for &sx in &columns[..taps as usize] {
+                        let rgba = read(sx, sy);
+                        let alpha = rgba[3].clamp(0., 1.);
+                        for c in 0..3 {
+                            let channel = input.map_or(rgba[c], |lut| {
+                                lut[(rgba[c].clamp(0., 1.) * 4096. + 0.5) as usize]
+                            });
+                            sum[c] += channel * alpha;
+                        }
+                        sum[3] += alpha;
+                    }
+                }
+                let [r, g, b, a] = sum;
+                let rgb = [r, g, b].map(|v| v / a.max(0.00001));
+                let [r, g, b] = map_color(rgb, transfer, gamut, white, to_byte);
+                bmp.extend_from_slice(&[b, g, r, byte(a * inv)]);
+            }
+        }
+        Ok(Self {
+            bmp: bmp.into(),
+            aspect: width as f64 / height as f64,
+        })
+    }
+}
+
+fn byte(v: f32) -> u8 {
+    (v.clamp(0., 1.) * 255. + 0.5) as u8
+}
+// Tone-map once per table entry, not per pixel. ACES reaches white
+// below 8 scRGB units at this exposure. Higher levels saturate.
+fn output_table(hdr: bool) -> &'static [u8] {
+    static HDR: OnceLock<Vec<u8>> = OnceLock::new();
+    static SDR: OnceLock<Vec<u8>> = OnceLock::new();
+    let table = if hdr { &HDR } else { &SDR };
+    table.get_or_init(|| {
+        (0..=if hdr { 32768 } else { 4096 })
+            .map(|i| {
+                let v = i as f32 / 4096.;
+                let v = if hdr {
+                    // Same exposure and ACES curve as ThumbnailPixelConverter.cs.
+                    let x = v * 0.6;
+                    x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)
+                } else {
+                    v
+                };
+                byte(if v <= 0.0031308 {
+                    v * 12.92
+                } else {
+                    1.055 * v.powf(1. / 2.4) - 0.055
+                })
+            })
+            .collect()
+    })
+}
+fn map_color(rgb: [f32; 3], transfer: f32, gamut: f32, white: f32, table: &[u8]) -> [u8; 3] {
+    if transfer == 0. && gamut == 0. {
+        return rgb.map(byte);
+    }
+    let linear = match transfer as u8 {
+        3 => rgb,
+        2 => {
+            let [r, g, b] = rgb;
+            let luma = 0.2627 * r + 0.678 * g + 0.0593 * b;
+            let scale = 12.5 * luma.max(1e-6).powf(0.2);
+            [r, g, b].map(|v| v * scale)
+        }
+        4 | 5 => rgb.map(|v| v * white),
+        1 => rgb.map(samples::rec709),
+        _ if gamut == 4. => rgb.map(|v| v.powf(563. / 256.)),
+        _ if gamut == 3. => rgb.map(|v| if v < 0.03125 { v / 16. } else { v.powf(1.8) }),
+        _ => rgb.map(samples::srgb),
+    };
+    samples::convert(linear, gamut, false)
+        .map(|v| table[((v * 4096. + 0.5) as usize).min(table.len() - 1)])
+}
+
+// A top-down sRGB BITMAPV5HEADER lets WinUI consume the BGRA pixels
+// losslessly with transparency and no extra JPEG/PNG encoding pass.
+fn header(w: u32, h: u32) -> Vec<u8> {
+    let size = w * h * 4;
+    let mut bmp = Vec::with_capacity(HEADER + size as usize);
+    bmp.resize(HEADER, 0);
+    bmp[..2].copy_from_slice(b"BM");
+    for (offset, value) in [
+        (2, size + HEADER as u32),
+        (10, HEADER as u32),
+        (14, 124),
+        (18, w),
+        (22, h.wrapping_neg()),
+        (26, (32 << 16) | 1),
+        (30, 3),
+        (34, size),
+        (54, 0xff0000),
+        (58, 0xff00),
+        (62, 0xff),
+        (66, 0xff000000),
+        (70, 0x73524742),
+        (122, 4),
+    ] {
+        bmp[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bmp
+}
+
+fn cached(path: &Path) -> WinResult<Preview> {
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+    // Only consult the Windows thumbnail cache. Keep ISharedBitmap alive
+    // until WIC finishes copying its borrowed HBITMAP.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _apartment = Apartment;
+        let cache: IThumbnailCache =
+            CoCreateInstance(&LocalThumbnailCache, None, CLSCTX_INPROC_SERVER)?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+        let mut shared = None;
+        cache.GetThumbnail(
+            &item,
+            WIDTH,
+            WTS_INCACHEONLY | WTS_SCALETOREQUESTEDSIZE,
+            Some(&mut shared),
+            None,
+            None,
+        )?;
+        let shared = shared.ok_or(E_FAIL)?;
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER)?;
+        let alpha = if shared.GetFormat()? == WTSAT_ARGB {
+            WICBitmapUsePremultipliedAlpha
+        } else {
+            WICBitmapIgnoreAlpha
+        };
+        let bitmap = factory.CreateBitmapFromHBITMAP(
+            shared.GetSharedBitmap()?,
+            HPALETTE::default(),
+            alpha,
+        )?;
+        let (mut w, mut h) = (0, 0);
+        bitmap.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 || w.max(h) > 1024 {
+            return Err(E_INVALIDARG.into());
+        }
+        let (sw, sh) = Preview::size(w, h);
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&bitmap, sw, sh, WICBitmapInterpolationModeFant)?;
+        let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &scaler)?;
+        let mut bmp = header(sw, sh);
+        bmp.resize(HEADER + (sw * sh * 4) as usize, 0);
+        converted.CopyPixels(ptr::null(), sw * 4, &mut bmp[HEADER..])?;
+        Ok(Preview {
+            bmp: bmp.into(),
+            aspect: w as f64 / h as f64,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preview_keeps_aspect_alpha_and_channel_order() {
+        let image = Image {
+            width: 2,
+            height: 1,
+            pixels: Pixels::Rgba8(vec![64, 32, 128, 128, 255, 0, 0, 255]),
+        };
+        let preview = Preview::from_image(&image).unwrap();
+        assert_eq!(preview.aspect, 2.);
+        assert_eq!(&preview.bmp[HEADER..], &[128, 32, 64, 128, 0, 0, 255, 255]);
+        assert_eq!(Preview::size(2400, 1200), (200, 100));
+        assert_eq!(Preview::size(1, 16384), (1, 100));
+        assert_eq!(Preview::size(16384, 1), (224, 1));
+    }
+    #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
+    fn cold_previews_cover_oriented_hdr_formats() {
+        let root = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
+        for path in [
+            "synthetic-hdr-pq-640x320.png",
+            "codecs/ultrahdr-Monochrome.jpg",
+            "codecs/linear-direct.tif",
+            "codecs/codec-Hlg.jxl",
+            "synthetic-seed.exr",
+            "codecs/gainmap-Rgb.avif",
+        ] {
+            let image = decode::preview(&root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let preview = Preview::from_image(&image).unwrap();
+            assert!((preview.aspect - 2.).abs() < 0.01, "{path}");
+            assert_eq!(preview.bmp.len(), HEADER + 200 * 100 * 4, "{path}");
+            let center = HEADER + (200 * 50 + 100) * 4;
+            eprintln!(
+                "{path}: {} × {}, BGRA {:?}",
+                image.width,
+                image.height,
+                &preview.bmp[center..center + 4]
+            );
+            assert!(
+                preview.bmp[center..center + 3].iter().all(|c| *c > 0),
+                "{path}"
+            );
+        }
+    }
+}

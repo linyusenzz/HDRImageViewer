@@ -4,10 +4,7 @@ use crate::{
     decode, files,
     renderer::{Prepared, Texture, Uploader},
 };
-use std::{
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::{path::PathBuf, time::SystemTime};
 
 pub const BUDGET: u64 = 256 * 1024 * 1024;
 
@@ -34,6 +31,12 @@ impl Key {
         limit: Option<u64>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<Prepared>, String> {
+        if cancelled() {
+            return Err("已取消加载".into());
+        }
+        if limit.is_some() && !files::can_read_background(&self.path) {
+            return Ok(None);
+        }
         let image = decode::load_with_scratch(&self.path, &device.scratch)?;
         if cancelled() || Self::read(self.path.clone())? != *self {
             return Err("图片已更改或已取消加载".into());
@@ -45,21 +48,16 @@ impl Key {
     }
 }
 
-pub fn neighbours(path: &Path, direction: i32) -> ([bool; 2], Vec<Key>) {
+pub fn neighbours(album: &files::Album, direction: i32) -> Vec<Key> {
     // Pop from the end so the current direction has priority.
-    let mut paths = files::adjacent(path).unwrap_or_default();
-    let available = [paths[0].is_some(), paths[1].is_some()];
-    if direction < 0 {
-        paths.reverse();
-    }
-    (
-        available,
-        paths
-            .into_iter()
-            .flatten()
-            .filter_map(|p| Key::read(p).ok())
-            .collect(),
-    )
+    let sides = if direction < 0 { [1, -1] } else { [-1, 1] };
+    sides
+        .into_iter()
+        .filter(|&d| album.available()[usize::from(d > 0)])
+        .filter_map(|d| album.target(d))
+        .filter(|path| files::can_read_background(path))
+        .filter_map(|p| Key::read(p.to_owned()).ok())
+        .collect()
 }
 
 #[derive(Default)]
@@ -72,6 +70,10 @@ impl Cache {
 
     pub fn retain(&mut self, keys: &[Key]) {
         self.0.retain(|(k, _)| keys.contains(k));
+    }
+
+    pub fn thumbnail(&self, key: &Key) -> Option<&crate::renderer::thumbnail::Preview> {
+        self.0.iter().find(|(k, _)| k == key)?.1.thumbnail.as_ref()
     }
 
     pub fn contains(&self, key: &Key) -> bool {

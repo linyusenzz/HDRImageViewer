@@ -103,12 +103,13 @@ fn adjacent_texture_switch() -> Result<(), String> {
         next.clone(),
         renderer.finish(upload(&next, Some(cache.remaining()))?),
     );
+    let catalog = files::Catalog::default();
     let mut lookup = Vec::new();
     let mut switch = Vec::new();
     for round in 0..18 {
         for step in [1, -1] {
             let start = Instant::now();
-            let target = Key::read(files::navigate(&current.path, step)?)?;
+            let target = Key::read(catalog.navigate(&current.path, step, &None, || false)?)?;
             let found = Instant::now();
             let texture = cache
                 .take(&target)
@@ -124,7 +125,7 @@ fn adjacent_texture_switch() -> Result<(), String> {
         }
     }
     println!(
-        "30 cache hits, CPU medians excluding draw/present: folder scan + file stamp + swap {:.3} ms, swap alone {:.3} us; extra texture {:.2} MiB",
+        "30 cache hits, CPU medians excluding draw/present: folder index + file stamp + swap {:.3} ms, swap alone {:.3} us; extra texture {:.2} MiB",
         median_ms(&mut lookup),
         median_ms(&mut switch) * 1000.0,
         (BUDGET - cache.remaining()) as f64 / 1048576.0

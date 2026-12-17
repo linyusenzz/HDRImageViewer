@@ -131,10 +131,22 @@ pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String
         let file = File::open(path).map_err(|e| e.to_string())?;
         return radiance::decode(BufReader::new(file)).map_err(|e| e.to_string());
     }
-    wic(path, scratch).map_err(|e| e.to_string())
+    wic(path, scratch, None).map_err(|e| e.to_string())
 }
 
-fn wic(path: &Path, scratch: &Scratch) -> WinResult<Image> {
+pub fn preview(path: &Path) -> Result<Image, String> {
+    let scratch = Scratch::default();
+    if path.extension().is_some_and(|ext| {
+        ["heic", "heif", "avif", "jxl", "exr", "hdr", "rgbe"]
+            .iter()
+            .any(|s| ext.eq_ignore_ascii_case(s))
+    }) {
+        return load_with_scratch(path, &scratch);
+    }
+    wic(path, &scratch, Some(240)).map_err(|e| e.to_string())
+}
+
+fn wic(path: &Path, scratch: &Scratch, max_side: Option<u32>) -> WinResult<Image> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -158,7 +170,8 @@ fn wic(path: &Path, scratch: &Scratch) -> WinResult<Image> {
         let frame = decoder.GetFrame(0)?;
         let orientation = exif_orientation(&frame);
         let container = decoder.GetContainerFormat()?;
-        if container == GUID_ContainerFormatJpeg
+        if max_side.is_none()
+            && container == GUID_ContainerFormatJpeg
             && let Some((meta, bytes)) = crate::gain::jpeg(path)
         {
             // Gain codes are data, not sRGB, and share the primary orientation.
@@ -180,6 +193,7 @@ fn wic(path: &Path, scratch: &Scratch) -> WinResult<Image> {
                     Output::Raw,
                     orientation,
                     scratch,
+                    None,
                 )
             };
             if let Ok(map) = read_gain() {
@@ -196,6 +210,7 @@ fn wic(path: &Path, scratch: &Scratch) -> WinResult<Image> {
                     },
                     orientation,
                     scratch,
+                    None,
                 )?;
                 return Ok(crate::gain::Pair::combine(base, map, meta));
             }
@@ -252,7 +267,7 @@ fn wic(path: &Path, scratch: &Scratch) -> WinResult<Image> {
                 Output::Managed(icc)
             }
         };
-        copy_frame(&factory, &frame, output, orientation, scratch)
+        copy_frame(&factory, &frame, output, orientation, scratch, max_side)
     }
 }
 
@@ -312,6 +327,7 @@ fn copy_frame(
     output: Output,
     orientation: WICBitmapTransformOptions,
     scratch: &Scratch,
+    max_side: Option<u32>,
 ) -> WinResult<Image> {
     // SAFETY: the decoder, stream and COM apartment live through CopyPixels.
     unsafe {
@@ -322,7 +338,7 @@ fn copy_frame(
             Output::Encoded16(_) => 8,
             _ => 4,
         };
-        let count = pixel_count(width, height, bpp)
+        pixel_count(width, height, bpp)
             .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, e))?;
         let mut source = match output {
             Output::Linear => WICConvertBitmapSource(&GUID_WICPixelFormat128bppRGBAFloat, frame)?,
@@ -332,12 +348,29 @@ fn copy_frame(
             }
             Output::Managed(ref icc) => srgb(factory, frame, icc.as_ref())?,
         };
+        if let Some(limit) = max_side
+            && width.max(height) > limit
+        {
+            let max = width.max(height);
+            let size = |v: u32| ((v * limit + max / 2) / max).max(1);
+            width = size(width);
+            height = size(height);
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
+            // WIC can negotiate a different format (notably PRGBA float
+            // for high-depth PNG). Restore the promised channel layout
+            // before CopyPixels uses the precomputed row pitch.
+            let format = source.GetPixelFormat()?;
+            source = WICConvertBitmapSource(&format, &scaler)?;
+        }
         if orientation != WICBitmapTransformRotate0 {
             let rotator = factory.CreateBitmapFlipRotator()?;
             rotator.Initialize(&source, orientation)?;
             source = rotator.cast()?;
             source.GetSize(&mut width, &mut height)?;
         }
+        let count = pixel_count(width, height, bpp)
+            .map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?;
         let pixels = if let Output::Encoded16(color) = output {
             let mut data = scratch.words(count * 4);
             let bytes = std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), count * 8);

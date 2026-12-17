@@ -2,6 +2,7 @@
 //! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
 
 mod samples;
+pub mod thumbnail;
 mod tone;
 use crate::{
     decode::{Image, Pixels},
@@ -86,6 +87,7 @@ pub struct Texture {
     encoding: Encoding,
     gain: Option<Recovery>,
     samples: Option<Box<Grid>>,
+    pub thumbnail: Option<thumbnail::Preview>,
     pub bytes: u64,
 }
 
@@ -393,7 +395,7 @@ impl Uploader {
 
     pub fn prepare(&self, image: &Image) -> Result<Prepared, String> {
         let mut deferred = None;
-        let texture = if let Pixels::Gain(pair) = &image.pixels {
+        let mut texture = if let Pixels::Gain(pair) = &image.pixels {
             let size = Some((pair.base.width, pair.base.height));
             let mut base = self.plane(&pair.base, false, &mut deferred, size)?;
             let aux = self.plane(&pair.map, true, &mut deferred, size)?;
@@ -414,6 +416,9 @@ impl Uploader {
         if texture.samples.is_some() {
             let _ = texture.constants(self.controls, [1., 1., 0., 0.]);
         }
+        if self.controls.prefs.filmstrip {
+            texture.thumbnail = thumbnail::Preview::from_image(image).ok();
+        }
         let commands = deferred
             .map(|ctx: ID3D11DeviceContext| unsafe {
                 created(|out| ctx.FinishCommandList(false, Some(out)))
@@ -427,13 +432,9 @@ impl Uploader {
         })
     }
 
-    fn plane(
-        &self,
-        image: &Image,
-        raw: bool,
-        deferred: &mut Option<ID3D11DeviceContext>,
-        gain_grid: Option<(u32, u32)>,
-    ) -> Result<Texture, String> {
+    // The returned data borrows image. Only pass it to synchronous consumers
+    // while the validated image and its native decoder allocation remain alive.
+    fn plane_data(image: &Image, raw: bool) -> Result<(Encoding, D3D11_SUBRESOURCE_DATA), String> {
         let (width, height) = (image.width, image.height);
         let valid = 1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
         if !valid.contains(&width) || !valid.contains(&height) {
@@ -523,6 +524,18 @@ impl Uploader {
             SysMemPitch: pitch,
             ..Default::default()
         };
+        Ok((encoding, data))
+    }
+
+    fn plane(
+        &self,
+        image: &Image,
+        raw: bool,
+        deferred: &mut Option<ID3D11DeviceContext>,
+        gain_grid: Option<(u32, u32)>,
+    ) -> Result<Texture, String> {
+        let (width, height) = (image.width, image.height);
+        let (encoding, data) = Self::plane_data(image, raw)?;
         // Plane owns the libheif decode buffer. All three inputs remain
         // borrowed until D3D11 has read the last row.
         let mut texture =
@@ -614,12 +627,17 @@ impl Uploader {
             encoding,
             gain: None,
             samples: None,
+            thumbnail: None,
             bytes,
         })
     }
 }
 
 impl Renderer {
+    pub fn thumbnail(&self) -> Option<thumbnail::Preview> {
+        self.texture.as_ref()?.thumbnail.clone()
+    }
+
     pub fn scales(&self) -> Option<(f32, f32)> {
         let texture = self.texture.as_ref()?;
         let x = self.size.0 as f32 / texture.width;

@@ -1,3 +1,4 @@
+mod filmstrip;
 mod inspector;
 mod navigation;
 mod zoom;
@@ -9,7 +10,7 @@ use crate::{
     settings::{Controls, Headroom, Mode, Preferences},
     wheel,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use windows_reactor::*;
 use zoom::Zoom;
 
@@ -19,10 +20,12 @@ pub const TITLE: &str = "HDR Image Viewer · Rust";
 pub enum Action {
     Open,
     Step(i32),
+    Reload,
     Zoom(i32),
     Scale(Zoom),
     GainMode,
     Inspector,
+    Filmstrip,
     Mode(Option<usize>),
     Headroom(Option<usize>),
     Target(Option<f32>),
@@ -40,9 +43,10 @@ pub enum Message {
     Surface(SwapChainPanelEvent),
     Attached(Result<(), String>),
     Action(Action),
-    Selected(Result<Option<PathBuf>, String>),
+    Selected(Result<Vec<PathBuf>, String>),
     Located(Result<Key, String>),
-    Neighbours(([bool; 2], Vec<Key>)),
+    Neighbours((files::Album, Vec<Key>)),
+    Strip(filmstrip::Update),
     ShowArrows,
     HideArrows,
     ArrowFocus(bool),
@@ -65,6 +69,13 @@ pub struct Viewer {
     direction: i32,
     queue: Vec<Key>,
     neighbours: Option<ComponentTask>,
+    catalog: files::Catalog,
+    strip: filmstrip::Strip,
+    explicit: Option<Arc<[PathBuf]>>,
+    active_explicit: Option<Arc<[PathBuf]>>,
+    reload: bool,
+    skipped: Vec<PathBuf>,
+    retry: i32,
     navigation: navigation::Navigation,
     wheel: Option<wheel::Subscription>,
     idle: Option<ComponentTimer>,
@@ -143,14 +154,26 @@ impl Viewer {
 
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
         self.loading = true;
+        self.strip.stop();
         self.error = None;
         self.queue.clear();
         if let Some(job) = self.neighbours.take() {
             job.cancel();
         }
         self.direction = if steps < 0 { -1 } else { 1 };
-        ctx.spawn_background(move |_| {
-            Message::Located(files::navigate(&path, steps).and_then(Key::read))
+        self.retry = match steps {
+            i32::MIN => 1,
+            i32::MAX => -1,
+            _ => steps.signum(),
+        };
+        let catalog = self.catalog.clone();
+        let explicit = self.explicit.clone();
+        ctx.spawn_background(move |cancel| {
+            Message::Located(
+                catalog
+                    .navigate(&path, steps, &explicit, || cancel.is_cancelled())
+                    .and_then(Key::read),
+            )
         });
     }
 
@@ -186,6 +209,21 @@ impl Viewer {
                     break;
                 }
             }
+        }
+        self.load_strip(ctx);
+    }
+
+    fn strip_visible(&self) -> bool {
+        self.controls.prefs.filmstrip && self.strip.album.paths.len() > 1
+    }
+
+    fn load_strip(&mut self, ctx: &ComponentContext<Self>) {
+        if !self.loading
+            && self.neighbours.is_none()
+            && self.worker.is_none()
+            && self.strip_visible()
+        {
+            self.strip.load(ctx);
         }
     }
 
@@ -230,15 +268,33 @@ impl Viewer {
         _ = self.canvas.request_focus();
         self.draw()?;
         self.schedule_neighbours(ctx, path);
+        if let Some(last) = self.skipped.last() {
+            self.error = Some(format!(
+                "已跳过 {} 张无法打开的图片，最后一张为 {}",
+                self.skipped.len(),
+                last.file_name().unwrap_or_default().to_string_lossy()
+            ));
+        }
+        self.skipped.clear();
         Ok(())
     }
 
     fn schedule_neighbours(&mut self, ctx: &ComponentContext<Self>, path: PathBuf) {
         let direction = self.direction;
-        self.neighbours =
-            Some(ctx.spawn_background(move |_| {
-                Message::Neighbours(cache::neighbours(&path, direction))
-            }));
+        let explicit = self.explicit.clone();
+        if let Some(previous) = self.neighbours.take() {
+            previous.cancel();
+        }
+        let catalog = self.catalog.clone();
+        let force = std::mem::take(&mut self.reload);
+        self.neighbours = Some(ctx.spawn_background(move |cancel| {
+            let album = catalog
+                .album(&path, &explicit, force, || cancel.is_cancelled())
+                .unwrap_or_default();
+            let keys = cache::neighbours(&album, direction);
+            Message::Neighbours((album, keys))
+        }));
+        self.active_explicit = self.explicit.clone();
     }
 
     fn mode(&self) -> Mode {
@@ -271,6 +327,16 @@ impl Viewer {
                 self.refresh(ctx);
             }
             Message::Wheel(delta, ctrl, position) => {
+                if self.strip_visible()
+                    && let Some((_, y)) = self.navigation.local_point(
+                        position,
+                        (self.viewport.0, self.viewport.1 + filmstrip::HEIGHT),
+                    )
+                    && y >= self.viewport.1
+                {
+                    self.strip.wheel(delta);
+                    return Ok(());
+                }
                 let Some(point) = self.navigation.local_point(position, self.viewport) else {
                     return Ok(());
                 };
@@ -325,13 +391,24 @@ impl Viewer {
                 }
             }
             Message::Selected(result) => {
-                if let Some(path) = result? {
+                let paths = files::selection(result?);
+                if let Some(path) = paths.first().cloned() {
+                    self.explicit = (paths.len() > 1).then(|| Arc::from(paths));
                     self.steps = 0;
+                    self.skipped.clear();
                     if self.loading || self.binding.is_none() {
                         self.pending = Some(path);
                     } else {
                         self.start(ctx, path, 0);
                     }
+                }
+            }
+            Message::Action(Action::Reload) => {
+                if !self.loading && self.current.is_some() {
+                    self.cancel_worker();
+                    self.reload = true;
+                    self.cache = Cache::default();
+                    self.start(ctx, self.current.as_ref().unwrap().path.clone(), 0);
                 }
             }
             Message::Action(Action::Step(direction)) => {
@@ -356,7 +433,14 @@ impl Viewer {
                     self.loading = false;
                     return Err("暂不支持此图片格式".into());
                 }
-                if self.current.as_ref() == Some(&key) {
+                if self.skipped.last() == Some(&key.path) {
+                    self.loading = false;
+                    return Err(format!(
+                        "已到达边界，跳过 {} 张无法打开的图片",
+                        self.skipped.len()
+                    ));
+                }
+                if !self.reload && self.current.as_ref() == Some(&key) {
                     // A step beyond the end keeps the active texture and zoom.
                     self.loading = false;
                     self.schedule_neighbours(ctx, key.path);
@@ -371,9 +455,43 @@ impl Viewer {
             Message::ShowArrows => self.navigation.show(ctx),
             Message::HideArrows => self.navigation.expire(ctx),
             Message::ArrowFocus(keyboard) => self.navigation.focus(ctx, keyboard),
-            Message::Neighbours((available, keys)) => {
+            Message::Strip(update) => {
+                match update {
+                    filmstrip::Update::Recenter => {
+                        self.strip.center();
+                        return Ok(());
+                    }
+                    filmstrip::Update::Jump(path) => {
+                        self.steps = 0;
+                        if self.loading {
+                            self.pending = Some(path);
+                        } else {
+                            self.start(ctx, path, 0);
+                        }
+                    }
+                    filmstrip::Update::Metrics(metrics) => self.strip.moved(metrics),
+                    filmstrip::Update::Ready(batch) => self.strip.ready(batch),
+                }
+                self.strip.settle(ctx);
+                self.load_strip(ctx);
+            }
+            Message::Neighbours((album, keys)) => {
+                self.neighbours = None;
                 if !self.loading {
-                    self.navigation.update(ctx, available);
+                    self.navigation.update(ctx, album.available());
+                    let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
+                    self.strip
+                        .select(album, preview, self.controls.prefs.filmstrip);
+                    if self.strip_visible() {
+                        for key in &keys {
+                            if let Some(preview) = self.cache.thumbnail(key) {
+                                self.strip.seed(&key.path, preview);
+                            }
+                        }
+                    }
+                    if self.strip_visible() {
+                        self.strip.settle(ctx);
+                    }
                     self.cache.retain(&keys);
                     self.queue = keys;
                     self.prefetch(ctx);
@@ -401,6 +519,11 @@ impl Viewer {
                         return Ok(());
                     }
                     self.loading = false;
+                    if result.is_err() && self.retry != 0 && !self.skipped.contains(&key.path) {
+                        self.skipped.push(key.path.clone());
+                        self.start(ctx, key.path, self.retry);
+                        return Ok(());
+                    }
                     let Some(prepared) = result? else {
                         // The active request overtook a prefetch with a smaller budget.
                         self.loading = true;
@@ -413,6 +536,11 @@ impl Viewer {
                 } else {
                     if let Ok(Some(prepared)) = result {
                         let texture = self.renderer.as_ref().unwrap().finish(*prepared);
+                        if self.strip_visible()
+                            && let Some(preview) = &texture.thumbnail
+                        {
+                            self.strip.seed(&key.path, preview);
+                        }
                         self.cache.insert(key, texture);
                     }
                     self.prefetch(ctx);
@@ -425,6 +553,17 @@ impl Viewer {
                 let previous = self.controls;
                 let mode = self.mode();
                 match action {
+                    Action::Filmstrip if self.current.is_some() => {
+                        self.controls.prefs.filmstrip = !previous.prefs.filmstrip;
+                        if self.strip_visible() {
+                            let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
+                            self.strip.select(self.strip.album.clone(), preview, true);
+                            self.load_strip(ctx);
+                        } else {
+                            self.strip.hide();
+                        }
+                        _ = self.canvas.request_focus();
+                    }
                     Action::Inspector if self.current.is_some() => {
                         self.controls.prefs.inspector = !previous.prefs.inspector;
                         if !self.controls.prefs.inspector {
@@ -497,9 +636,13 @@ impl Viewer {
 
 fn shortcut(info: KeyEventInfo) -> Option<Action> {
     match (info.key, info.modifiers) {
+        (VirtualKey::B, InputModifiers::NONE) if !info.status.was_down => Some(Action::Filmstrip),
         (VirtualKey::I, InputModifiers::NONE) if !info.status.was_down => Some(Action::Inspector),
         (VirtualKey::G, InputModifiers::NONE) if !info.status.was_down => Some(Action::GainMode),
         (VirtualKey::O, InputModifiers::CONTROL) if !info.status.was_down => Some(Action::Open),
+        (VirtualKey::HOME, InputModifiers::NONE) => Some(Action::Step(i32::MIN)),
+        (VirtualKey::END, InputModifiers::NONE) => Some(Action::Step(i32::MAX)),
+        (VirtualKey(0x74), InputModifiers::NONE) if !info.status.was_down => Some(Action::Reload),
         (VirtualKey::LEFT | VirtualKey::PAGE_UP, InputModifiers::NONE) => Some(Action::Step(-1)),
         (VirtualKey::RIGHT | VirtualKey::PAGE_DOWN, InputModifiers::NONE) => Some(Action::Step(1)),
         (VirtualKey(0xbb | 0x6b), _) => Some(Action::Zoom(1)),
@@ -511,7 +654,7 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
 }
 
 impl Component for Viewer {
-    type Input = Option<PathBuf>;
+    type Input = Vec<PathBuf>;
     type Message = Message;
 
     fn create(path: &Self::Input, ctx: &ComponentContext<Self>) -> Self {
@@ -541,19 +684,26 @@ impl Component for Viewer {
         Self {
             panel,
             navigation,
+            strip: filmstrip::Strip::new(ctx),
             controls: Controls {
                 prefs: Preferences::load(),
                 ..Controls::default()
             },
             visuals,
             _observation: Some(observation),
-            pending: path.clone(),
+            pending: path.first().cloned(),
+            explicit: (path.len() > 1).then(|| Arc::from(path.clone())),
             ..Self::default()
         }
     }
 
     fn update(&mut self, message: Message, ctx: &ComponentContext<Self>) {
         if let Err(message) = self.handle(message, ctx) {
+            if !self.loading {
+                self.explicit = self.active_explicit.clone();
+                self.reload = false;
+                self.skipped.clear();
+            }
             self.error = Some(message);
         }
     }
@@ -640,6 +790,9 @@ impl Component for Viewer {
 
         let mut content = vec![self.navigation.overlay(canvas, ctx)];
         if loaded {
+            if self.strip_visible() {
+                content.push(self.strip.view(ctx));
+            }
             if self.controls.prefs.inspector {
                 content.push(self.inspector(ctx));
             }
@@ -658,12 +811,39 @@ impl Component for Viewer {
                     .automation_name(label)
                     .tooltip(label)
             };
+            let count = self.strip.album.paths.len();
+            let position = if count > 0 {
+                format!("{} / {count}", self.strip.album.index + 1)
+            } else {
+                String::new()
+            };
             let left = StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(4.0)
                 .children((
                     button("\u{e8e5}", "打开图片 (Ctrl+O)", Action::Open),
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .width(38.)
+                        .height(34.)
+                        .content(FontIcon::new().font_size(16.).glyph("\u{e7aa}").opacity(
+                            if self.controls.prefs.filmstrip {
+                                1.
+                            } else {
+                                0.55
+                            },
+                        ))
+                        .automation_id("FilmstripToggleButton")
+                        .automation_name("胶片栏 (B)")
+                        .on_click(action(Action::Filmstrip))
+                        .tooltip("胶片栏 (B)"),
                     button("\u{e76b}", "上一张 (←)", Action::Step(-1)),
+                    TextBlock::new()
+                        .text(position)
+                        .automation_id("FolderPositionText")
+                        .font_size(12.)
+                        .opacity(0.85)
+                        .vertical_alignment(VerticalAlignment::Center),
                     button("\u{e76c}", "下一张 (→)", Action::Step(1)),
                 ));
             let right = self.zoom_controls(ctx);
@@ -704,7 +884,7 @@ impl Component for Viewer {
             };
             content.push(
                 Grid::new()
-                    .grid_row(1)
+                    .grid_row(2)
                     .grid_column_span(2)
                     .margin(Thickness::xy(12.0, 9.0))
                     .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
@@ -720,6 +900,8 @@ impl Component for Viewer {
                         matches!(
                             a,
                             Action::Inspector
+                                | Action::Filmstrip
+                                | Action::Reload
                                 | Action::GainMode
                                 | Action::Open
                                 | Action::Scale(Zoom::Pixels(_))
@@ -730,19 +912,22 @@ impl Component for Viewer {
                     DragDropAction::new(DragDropOperation::Copy).caption("打开图片"),
                 ))
                 .on_drop(ctx.callback(|data| {
-                    let path = match data {
-                        DroppedData::StorageItems(items) => items
-                            .into_iter()
-                            .map(|i| PathBuf::from(i.path))
-                            .find(|path| files::supported(path)),
-                        _ => None,
+                    let paths = match data {
+                        DroppedData::StorageItems(items) => {
+                            files::selection(items.into_iter().map(|item| PathBuf::from(item.path)))
+                        }
+                        _ => Vec::new(),
                     };
-                    Message::Selected(path.map(Some).ok_or_else(|| "请拖入支持的图片".into()))
+                    Message::Selected(if paths.is_empty() {
+                        Err("请拖入支持的图片".into())
+                    } else {
+                        Ok(paths)
+                    })
                 }))
                 .content(
                     Grid::new()
                         .columns([GridLength::STAR, GridLength::Auto])
-                        .rows([GridLength::STAR, GridLength::Auto])
+                        .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
                         .children(content),
                 );
         ctx.window_frame(title, body)

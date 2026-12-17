@@ -1,17 +1,18 @@
-use std::cmp::Ordering;
+mod index;
+pub use index::{Album, Catalog};
 use std::ffi::OsString;
-use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
-    Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
-    FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, StrCmpLogicalW,
+    Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -27,11 +28,11 @@ pub fn supported(path: &Path) -> bool {
 }
 
 /// Called on the WinUI STA. Cancelling the dialog leaves the current image alone.
-pub fn pick(owner: isize) -> Result<Option<PathBuf>, String> {
+pub fn pick(owner: isize) -> Result<Vec<PathBuf>, String> {
     pick_image(HWND(owner as *mut _)).map_err(|error| format!("无法选择图片：{error}"))
 }
 
-fn pick_image(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
+fn pick_image(owner: HWND) -> windows::core::Result<Vec<PathBuf>> {
     let pattern = HSTRING::from(format!("*.{}", EXTENSIONS.join(";*.")));
     // The filter strings live through Show. The shell owns the dialog and
     // transfers the selected path to us as a CoTaskMem allocation.
@@ -39,7 +40,11 @@ fn pick_image(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(
-            dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR,
+            dialog.GetOptions()?
+                | FOS_ALLOWMULTISELECT
+                | FOS_FORCEFILESYSTEM
+                | FOS_FILEMUSTEXIST
+                | FOS_NOCHANGEDIR,
         )?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("支持的图片"),
@@ -47,101 +52,44 @@ fn pick_image(owner: HWND) -> windows::core::Result<Option<PathBuf>> {
         }])?;
         if let Err(error) = dialog.Show(Some(owner)) {
             return if error.code() == ERROR_CANCELLED.to_hresult() {
-                Ok(None)
+                Ok(Vec::new())
             } else {
                 Err(error)
             };
         }
-        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let file = OsString::from_wide(path.as_wide());
-        CoTaskMemFree(Some(path.as_ptr().cast()));
-        Ok(Some(file.into()))
+        let selected = dialog.GetResults()?;
+        let mut paths = Vec::new();
+        for i in 0..selected.GetCount()? {
+            let path = selected.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let file = OsString::from_wide(path.as_wide());
+            CoTaskMemFree(Some(path.as_ptr().cast()));
+            paths.push(file.into());
+        }
+        Ok(paths)
     }
 }
 
-fn local_visible(attributes: u32) -> bool {
-    let excluded = FILE_ATTRIBUTE_HIDDEN
-        | FILE_ATTRIBUTE_OFFLINE
+pub fn selection(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| supported(path))
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
+        .filter(|path| seen.insert(path.as_os_str().to_string_lossy().to_lowercase()))
+        .collect()
+}
+
+fn local(attributes: u32) -> bool {
+    let excluded = FILE_ATTRIBUTE_OFFLINE
         | FILE_ATTRIBUTE_RECALL_ON_OPEN
         | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
-    attributes & excluded.0 == 0
+    attributes != INVALID_FILE_ATTRIBUTES && attributes & excluded.0 == 0
 }
 
-fn compare(left: &HSTRING, right: &HSTRING) -> Ordering {
-    // Both HSTRINGs include a trailing NUL for the duration of this call.
-    unsafe { StrCmpLogicalW(left, right) }.cmp(&0)
-}
-
-fn candidates(current: &Path) -> Result<(HSTRING, impl Iterator<Item = HSTRING>), String> {
-    let current_name = HSTRING::from(current.file_name().ok_or("缺少图片文件名")?);
-    let folder = current
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let entries = std::fs::read_dir(folder).map_err(|error| format!("无法读取文件夹：{error}"))?;
-    let names = entries.flatten().filter_map(|entry| {
-        let name = entry.file_name();
-        (supported(Path::new(&name))
-            && entry
-                .metadata()
-                .is_ok_and(|m| m.is_file() && local_visible(m.file_attributes())))
-        .then(|| HSTRING::from(name))
-    });
-    Ok((current_name, names))
-}
-
-/// Find the nearest candidate on each side in one pass with constant storage.
-pub fn adjacent(current: &Path) -> Result<[Option<PathBuf>; 2], String> {
-    let (name, entries) = candidates(current)?;
-    let mut closest: [Option<HSTRING>; 2] = [None, None];
-    for candidate in entries {
-        let side = compare(&candidate, &name);
-        if side == Ordering::Equal {
-            continue;
-        }
-        let slot = &mut closest[usize::from(side == Ordering::Greater)];
-        if slot
-            .as_ref()
-            .is_none_or(|best| compare(best, &candidate) == side)
-        {
-            *slot = Some(candidate);
-        }
-    }
-    Ok(closest.map(|item| item.map(|s| current.with_file_name(s.to_os_string()))))
-}
-
-/// Move in Explorer order, clamping a burst of steps to the first or last
-/// available image. Enumerate the folder once without opening any images.
-pub fn navigate(current: &Path, steps: i32) -> Result<PathBuf, String> {
-    if steps == 0 {
-        return Ok(current.to_owned());
-    }
-    let (current_name, entries) = candidates(current)?;
-    let direction = steps.cmp(&0);
-    let candidates = entries.filter(|candidate| compare(candidate, &current_name) == direction);
-    let nearest_first = |a: &HSTRING, b: &HSTRING| {
-        if steps > 0 {
-            compare(a, b)
-        } else {
-            compare(b, a)
-        }
-    };
-    let distance = steps.unsigned_abs() as usize;
-    if distance == 1 {
-        // The usual arrow-key case needs only the closest name in memory.
-        return Ok(candidates.min_by(nearest_first).map_or_else(
-            || current.to_owned(),
-            |name| current.with_file_name(name.to_os_string()),
-        ));
-    }
-    let mut names: Vec<_> = candidates.collect();
-    if names.is_empty() {
-        return Ok(current.to_owned());
-    }
-    // Select the requested rank without sorting or allocating by step count.
-    let index = distance.min(names.len()) - 1;
-    let (_, name, _) = names.select_nth_unstable_by(index, nearest_first);
-    Ok(current.with_file_name(name.to_os_string()))
+/// Directory listings include online-only items. Recheck at the last
+/// possible moment before any speculative decode, even after a cache hit.
+pub fn can_read_background(path: &Path) -> bool {
+    local(unsafe { GetFileAttributesW(&HSTRING::from(path.as_os_str())) })
 }
 
 #[cfg(test)]
@@ -161,14 +109,13 @@ mod tests {
         assert!(supported(Path::new("photo.WEBP")));
         assert!(!supported(Path::new("image.png.txt")));
         assert!(!supported(Path::new("no-extension")));
-        assert!(local_visible(0));
+        assert!(local(0));
         for attr in [
-            FILE_ATTRIBUTE_HIDDEN,
             FILE_ATTRIBUTE_OFFLINE,
             FILE_ATTRIBUTE_RECALL_ON_OPEN,
             FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
         ] {
-            assert!(!local_visible(attr.0));
+            assert!(!local(attr.0));
         }
     }
 
@@ -185,6 +132,17 @@ mod tests {
         for path in files {
             std::fs::write(path, [])?;
         }
+        let catalog = Catalog::default();
+        let navigate = |p: &Path, step| catalog.navigate(p, step, &None, || false);
+        let adjacent = |p: &Path| {
+            catalog.album(p, &None, false, || false).map(|a| {
+                let [prev, next] = a.available();
+                [
+                    prev.then(|| a.target(-1).unwrap().to_owned()),
+                    next.then(|| a.target(1).unwrap().to_owned()),
+                ]
+            })
+        };
         assert_eq!(adjacent(&first).unwrap(), [None, Some(middle.clone())]);
         assert_eq!(
             adjacent(&third).unwrap(),
@@ -203,6 +161,7 @@ mod tests {
         assert_eq!(navigate(&first, -1).unwrap(), first);
         assert_eq!(navigate(&last, 5).unwrap(), last);
         assert_eq!(navigate(&first, -5).unwrap(), first);
+        drop(catalog);
         for path in files {
             std::fs::remove_file(path)?;
         }

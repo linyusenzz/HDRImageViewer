@@ -133,8 +133,7 @@ impl Grid {
         } else if let Encoding::Unorm { transfer, .. } = encoding {
             if transfer == 3. {
                 // 12-bit interpolation keeps the sparse PQ pass off the powf hot path.
-                static PQ: OnceLock<Vec<f32>> = OnceLock::new();
-                let lut = PQ.get_or_init(|| (0..=4096).map(|i| pq(i as f32 / 4096.)).collect());
+                let lut = pq_table();
                 for rgb in &mut self.primary {
                     *rgb = rgb.map(|v| {
                         let x = v.clamp(0., 1.) * 4096.;
@@ -281,26 +280,30 @@ fn reconstruct(base: Rgb, boost: Rgb, m: Metadata, weight: f32) -> Rgb {
     )
 }
 
-fn srgb(v: f32) -> f32 {
+pub(super) fn srgb(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
     } else {
         ((v + 0.055) / 1.055).powf(2.4)
     }
 }
-fn rec709(v: f32) -> f32 {
+pub(super) fn rec709(v: f32) -> f32 {
     if v < 0.081 {
         v / 4.5
     } else {
         ((v + 0.099) / 1.099).powf(1. / 0.45)
     }
 }
+pub(super) fn pq_table() -> &'static [f32] {
+    static PQ: OnceLock<Vec<f32>> = OnceLock::new();
+    PQ.get_or_init(|| (0..=4096).map(|i| pq(i as f32 / 4096.)).collect())
+}
 fn pq(v: f32) -> f32 {
     let y = v.powf(32. / 2523.);
     125. * ((y - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * y).max(1e-6))
         .powf(16384. / 2610.)
 }
-fn hlg(v: f32) -> f32 {
+pub(super) fn hlg(v: f32) -> f32 {
     if v <= 0.5 {
         v * v / 3.
     } else {
@@ -313,7 +316,7 @@ pub(super) fn hlg_gamma(target: f32) -> f32 {
 
 // Match the matrices in Rendering/Shaders/GainMap.hlsl.
 #[allow(clippy::excessive_precision)]
-fn convert([r, g, b]: Rgb, gamut: f32, from_709: bool) -> Rgb {
+pub(super) fn convert([r, g, b]: Rgb, gamut: f32, from_709: bool) -> Rgb {
     match (gamut as u8, from_709) {
         (2, false) => [
             1.660491 * r - 0.587641 * g - 0.072850 * b,

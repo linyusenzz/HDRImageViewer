@@ -17,10 +17,13 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ("hdr-rust-ui-" + [guid]::NewGuid()
 $null = New-Item -ItemType Directory -Path $root
 $gain = Join-Path $root 'a.jpg'
 $pq = Join-Path $root 'b.png'
+$broken = Join-Path $root 'aa.jpg'
 $process = $null
 
-function Start-TestViewer([string]$Image) {
-    $script:process = Start-Process -FilePath $exe -ArgumentList ('"' + $Image + '"') -WindowStyle Hidden -PassThru
+function Start-TestViewer([string]$Image, [string]$Also) {
+    $arguments = @('"' + $Image + '"')
+    if ($Also) { $arguments += '"' + $Also + '"' }
+    $script:process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
     if (!$process.WaitForInputIdle(10000)) { throw 'Viewer failed to create its first window.' }
 }
 
@@ -69,6 +72,24 @@ try {
     Assert-ViewerText 'SideNextImageButton'
     Invoke-ViewerInput scroll '图片查看区' --wheel -1
     Assert-ViewerText '16 bit · PQ'
+    Assert-ViewerText 'ImageFilmstrip'
+    Assert-ViewerText 'FolderPositionText Text "2 / 2"'
+    Invoke-ViewerInput invoke FilmstripItem1
+    Assert-ViewerText 'FolderPositionText Text "1 / 2"'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x42'
+    Assert-ViewerText 'ImageFilmstrip' -Absent
+    Invoke-ViewerInput invoke FilmstripToggleButton
+    Assert-ViewerText 'ImageFilmstrip'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x23'
+    Assert-ViewerText 'FolderPositionText Text "2 / 2"'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x24'
+    Assert-ViewerText 'FolderPositionText Text "1 / 2"'
+    [IO.File]::WriteAllText($broken, 'bad image')
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x74'
+    Assert-ViewerText 'FolderPositionText Text "1 / 3"'
+    Invoke-ViewerInput scroll '图片查看区' --wheel -1
+    Assert-ViewerText '已跳过 1 张'
+    Assert-ViewerText 'FolderPositionText Text "3 / 3"'
     Invoke-ViewerInput invoke '显示与 HDR (I)'
     Assert-ViewerText '峰值亮度来源'
     Invoke-ViewerInput invoke '滚轮缩放'
@@ -86,7 +107,11 @@ try {
     Invoke-ViewerInput invoke '切换 HDR 模式'
     Assert-ViewerText '完整 HDR'
     Close-TestViewer
-    Start-TestViewer $gain
+    Start-TestViewer $pq $gain
+    Assert-ViewerText 'FolderPositionText Text "1 / 2"'
+    Assert-ViewerText '16 bit · PQ'
+    Invoke-ViewerInput invoke FilmstripItem2
+    Assert-ViewerText 'FolderPositionText Text "2 / 2"'
     Assert-ViewerText '完整 HDR'
     Assert-ViewerText '关闭面板'
     Invoke-ViewerInput invoke '切换增益图模式'
@@ -95,7 +120,7 @@ try {
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $oldSettings
     Close-TestViewer
-    foreach ($file in @($gain, $pq, (Join-Path $root 'viewer.ini'))) {
+    foreach ($file in @($gain, $pq, $broken, (Join-Path $root 'viewer.ini'))) {
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
     }
     if (!(Get-ChildItem -LiteralPath $root -Force)) { [IO.Directory]::Delete($root, $false) }

@@ -59,11 +59,12 @@ pub enum Headroom {
     Abl,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preferences {
     pub mode: Mode,
     pub clip: bool,
     pub inspector: bool,
+    pub filmstrip: bool,
     pub wheel_zoom: bool,
 }
 
@@ -89,6 +90,18 @@ impl Controls {
             self.display.white * 80.
         } else {
             203.
+        }
+    }
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Adaptive,
+            inspector: false,
+            clip: false,
+            wheel_zoom: false,
+            filmstrip: true,
         }
     }
 }
@@ -122,6 +135,7 @@ impl Preferences {
                 }
                 "clip" => result.clip = value == "true",
                 "wheel_zoom" => result.wheel_zoom = value == "true",
+                "filmstrip" => result.filmstrip = value != "false",
                 "inspector" => result.inspector = value == "true",
                 _ => {}
             }
@@ -142,8 +156,8 @@ impl Preferences {
         fs::write(
             &temp,
             format!(
-                "mode={}\nclip={}\ninspector={}\nwheel_zoom={}\n",
-                self.mode as u8, self.clip, self.inspector, self.wheel_zoom
+                "mode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\n",
+                self.mode as u8, self.clip, self.inspector, self.wheel_zoom, self.filmstrip
             ),
         )?;
         fs::rename(temp, path)
@@ -168,6 +182,7 @@ mod tests {
             mode: Mode::Alternate,
             clip: true,
             inspector: true,
+            filmstrip: false,
             wheel_zoom: true,
         };
         Preferences::default().write(&path).unwrap();
