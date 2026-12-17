@@ -1,0 +1,141 @@
+//! Apple HDRGainMap stores a linear boost ratio, unlike ISO's log2 curve.
+//! Keep MakerNote offsets relative to the Apple iOS signature.
+use crate::gain::Metadata;
+
+pub const AUX: &[u8] = b"urn:com:apple:photo:2020:aux:hdrgainmap";
+
+pub fn metadata(ratio: f32) -> Metadata {
+    let ratio = ratio.clamp(1.0, 64.0);
+    Metadata {
+        params: [
+            [0.0; 4],
+            [ratio, ratio, ratio, 0.0],
+            [1.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+        ],
+        headroom: [0.0, ratio.log2()],
+        apple: true,
+        use_base: true,
+        base_gamut: 0.0,
+        alternate_gamut: 1.0,
+        rec709: false,
+    }
+}
+
+pub fn xmp(data: &[u8]) -> Option<f32> {
+    let start = data.iter().position(|&b| b == b'<')?;
+    let text = std::str::from_utf8(&data[start..]).ok()?;
+    let doc = roxmltree::Document::parse(text.trim_end_matches('\0')).ok()?;
+    const KEY: &str = "HDRGainMapHeadroom";
+    doc.descendants().find_map(|node| {
+        let raw = if node.is_element() && node.tag_name().name() == KEY {
+            node.text()
+        } else {
+            node.attributes()
+                .find(|a| a.name() == KEY)
+                .map(|a| a.value())
+        }?;
+        raw.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 1.0)
+    })
+}
+
+pub fn maker(data: &[u8]) -> Option<f32> {
+    const PREFIX: &[u8] = b"Apple iOS\0\0\x01";
+    let start = data.windows(PREFIX.len()).position(|s| s == PREFIX)?;
+    let note = &data[start..];
+    let little = match note.get(12..14)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let word = |i: usize| -> Option<u16> {
+        let bytes = note.get(i..i + 2)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let long = |i: usize| -> Option<u32> {
+        let bytes = note.get(i..i + 4)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    let number = |i: usize| -> Option<f32> {
+        if long(i + 4)? == 0 {
+            return None;
+        }
+        let raw = long(i + 8)?;
+        let offset = raw as usize;
+        let value = match word(i + 2)? {
+            3 => word(i + 8)? as f32,
+            4 => raw as f32,
+            kind @ (5 | 10) => {
+                let cast = |v: u32| {
+                    if kind == 10 {
+                        v as i32 as f32
+                    } else {
+                        v as f32
+                    }
+                };
+                let denominator = cast(long(offset + 4)?);
+                if denominator == 0.0 {
+                    return None;
+                }
+                cast(long(offset)?) / denominator
+            }
+            11 => f32::from_bits(raw),
+            12 => {
+                let b = note.get(offset..offset + 8)?.try_into().ok()?;
+                (if little {
+                    f64::from_le_bytes(b)
+                } else {
+                    f64::from_be_bytes(b)
+                }) as f32
+            }
+            _ => return None,
+        };
+        value.is_finite().then_some(value)
+    };
+    let (mut a, mut b) = (None, None);
+    let end = 16 + usize::from(word(14)?) * 12;
+    note.get(..end)?;
+    for i in (16..end).step_by(12) {
+        match word(i)? {
+            33 => a = number(i),
+            48 => b = number(i),
+            _ => {}
+        }
+    }
+    let a = a?;
+    let stops = match b {
+        Some(b) if a >= 1.0 && b <= 0.01 => 3.0 - 70.0 * b,
+        Some(_) => 0.8 * a + 1.0,
+        None => a,
+    };
+    (stops > 0.0 && stops.is_finite()).then(|| stops.min(6.0).exp2())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn maker_note_ratios_and_bad_offsets() {
+        let mut note = b"Apple iOS\0\0\x01MM\0\x02".to_vec();
+        note.extend([0, 33, 0, 5, 0, 0, 0, 1, 0, 0, 0, 40]);
+        note.extend([0, 48, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0]);
+        note.extend([0, 0, 0, 5, 0, 0, 0, 4]);
+        assert_eq!(maker(&note), Some(8.0));
+        note[37] = 1;
+        assert_eq!(maker(&note), Some(4.0));
+        note[24..28].fill(255);
+        assert_eq!(maker(&note), None);
+    }
+}

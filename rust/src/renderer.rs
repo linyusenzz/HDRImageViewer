@@ -40,7 +40,11 @@ enum Encoding {
     Srgb,
     Codes,
     ScRgb,
-    Heif {
+    Half {
+        gamut: f32,
+        white: f32,
+    },
+    Unorm {
         bits: u32,
         transfer: f32,
         gamut: f32,
@@ -50,7 +54,7 @@ enum Encoding {
 impl Encoding {
     fn multiplier(self) -> f32 {
         match self {
-            Self::Heif { bits, .. } if bits > 8 => 65535.0 / ((1u32 << bits) - 1) as f32,
+            Self::Unorm { bits, .. } if bits > 8 => 65535.0 / ((1u32 << bits) - 1) as f32,
             _ => 1.0,
         }
     }
@@ -78,11 +82,14 @@ impl Texture {
         } else {
             match self.encoding {
                 Encoding::ScRgb => "线性 scRGB".into(),
-                Encoding::Heif { bits, transfer, .. } => {
+                Encoding::Half { .. } => "16 bit · 线性 HDR".into(),
+                Encoding::Unorm { bits, transfer, .. } => {
                     let kind = if transfer == 3.0 {
                         "PQ"
                     } else if transfer == 2.0 {
                         "HLG"
+                    } else if transfer >= 4.0 {
+                        "线性"
                     } else {
                         "SDR"
                     };
@@ -103,14 +110,19 @@ impl Texture {
 // immediate context. Background mip generation uses a private command list.
 #[derive(Clone)]
 pub struct Uploader {
+    pub scratch: crate::decode::Scratch,
     device: ID3D11Device,
 }
 pub struct Prepared {
+    // Return a buffer only on delivery, so a cancelled upload can't leave
+    // a spare allocation behind after the window's idle timer fires.
+    pub spare: Option<Vec<u16>>,
     texture: Texture,
     commands: Option<ID3D11CommandList>,
 }
 
 pub struct Renderer {
+    pub scratch: crate::decode::Scratch,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     chain: IDXGISwapChain3,
@@ -216,6 +228,7 @@ impl Renderer {
             context.PSSetSamplers(0, Some(&[Some(sampler)]));
             context.PSSetConstantBuffers(0, Some(&[Some(constants.clone())]));
             Ok(Self {
+                scratch: crate::decode::Scratch::default(),
                 device,
                 context,
                 chain,
@@ -262,11 +275,23 @@ impl Renderer {
 
     pub fn uploader(&self) -> Uploader {
         Uploader {
+            scratch: self.scratch.clone(),
             device: self.device.clone(),
         }
     }
 
+    #[cfg(test)]
+    pub fn flush(&self) {
+        // Match the C# comparison harness outside of the timed interval.
+        unsafe {
+            self.context.Flush();
+        }
+    }
+
     pub fn finish(&self, prepared: Prepared) -> Texture {
+        if let Some(spare) = prepared.spare {
+            self.scratch.recycle(spare);
+        }
         if let Some(commands) = prepared.commands {
             // Restore all shader, sampler and constant bindings after execution.
             unsafe { self.context.ExecuteCommandList(&commands, true) }
@@ -288,6 +313,16 @@ impl Renderer {
 }
 
 impl Uploader {
+    pub fn submit(&self, image: Image) -> Result<Prepared, String> {
+        let mut prepared = self.prepare(&image)?;
+        if let Pixels::Encoded16(data, _) | Pixels::Half(data, _) = image.pixels
+            && data.capacity() * 2 <= 128 * 1024 * 1024
+        {
+            prepared.spare = Some(data);
+        }
+        Ok(prepared)
+    }
+
     pub fn prepare(&self, image: &Image) -> Result<Prepared, String> {
         let mut deferred = None;
         let texture = if let Pixels::Gain(pair) = &image.pixels {
@@ -309,7 +344,11 @@ impl Uploader {
             })
             .transpose()
             .map_err(describe)?;
-        Ok(Prepared { texture, commands })
+        Ok(Prepared {
+            texture,
+            commands,
+            spare: None,
+        })
     }
 
     fn plane(
@@ -330,14 +369,50 @@ impl Uploader {
                 bytes.as_ptr().cast(),
                 width * 4,
             ),
+            Pixels::Encoded8(data, color) if data.len() == count * 4 => (
+                Encoding::Unorm {
+                    bits: 8,
+                    transfer: color.transfer,
+                    gamut: color.gamut,
+                },
+                data.as_ptr().cast(),
+                width * 4,
+            ),
+            Pixels::Encoded16(data, color) if data.len() == count * 4 => (
+                Encoding::Unorm {
+                    bits: 16,
+                    transfer: color.transfer,
+                    gamut: color.gamut,
+                },
+                data.as_ptr().cast(),
+                width * 8,
+            ),
             Pixels::ScRgb(values) if values.len() == count => {
                 (Encoding::ScRgb, values.as_ptr().cast(), width * 16)
             }
+            Pixels::Half(data, gamut) if data.len() == count * 4 => (
+                Encoding::Half {
+                    gamut: *gamut,
+                    white: 1.0,
+                },
+                data.as_ptr().cast(),
+                width * 8,
+            ),
+            Pixels::Exr(plane) if (width, height) == plane.size() => (
+                Encoding::Half {
+                    gamut: plane.gamut,
+                    white: plane.white,
+                },
+                plane.data(),
+                width * 8,
+            ),
             Pixels::Heif(plane) if (width, height) == (plane.width(), plane.height()) => {
                 let transfer = if plane.pq {
                     3.0
                 } else if plane.hlg {
                     2.0
+                } else if plane.rec709 {
+                    1.0
                 } else {
                     0.0
                 };
@@ -355,7 +430,7 @@ impl Uploader {
                     return Err("Invalid libheif image plane".to_owned());
                 }
                 (
-                    Encoding::Heif {
+                    Encoding::Unorm {
                         bits: plane.bits,
                         transfer,
                         gamut,
@@ -389,9 +464,10 @@ impl Uploader {
         let format = match encoding {
             Encoding::Srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
             Encoding::Codes => DXGI_FORMAT_R8G8B8A8_UNORM,
+            Encoding::Half { .. } => DXGI_FORMAT_R16G16B16A16_FLOAT,
             Encoding::ScRgb => DXGI_FORMAT_R32G32B32A32_FLOAT,
-            Encoding::Heif { bits: 8, .. } => DXGI_FORMAT_R8G8B8A8_UNORM,
-            Encoding::Heif { .. } => DXGI_FORMAT_R16G16B16A16_UNORM,
+            Encoding::Unorm { bits: 8, .. } => DXGI_FORMAT_R8G8B8A8_UNORM,
+            Encoding::Unorm { .. } => DXGI_FORMAT_R16G16B16A16_UNORM,
         };
         let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width,
@@ -402,11 +478,10 @@ impl Uploader {
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        // HEIF goes directly from the decoder into an immutable texture.
-        // Its nonlinear samples are filtered by Heif.PS instead of generating
-        // mip levels in the PQ/HLG encoding.
-        let heif = matches!(encoding, Encoding::Heif { .. });
-        if heif {
+        // Direct uploads retain the decoder's row pitch and use the area
+        // sampler to avoid downsampling nonlinear samples in code space.
+        let direct = matches!(encoding, Encoding::Unorm { .. } | Encoding::Half { .. });
+        if direct {
             desc.MipLevels = 1;
             desc.Usage = D3D11_USAGE_IMMUTABLE;
         } else {
@@ -414,13 +489,13 @@ impl Uploader {
             desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
         }
         let view = unsafe {
-            let initial = heif.then_some(data as *const _);
+            let initial = direct.then_some(data as *const _);
             let texture = created(|out| self.device.CreateTexture2D(&desc, initial, Some(out)))?;
             let view = created(|out| {
                 self.device
                     .CreateShaderResourceView(&texture, None, Some(out))
             })?;
-            if !heif {
+            if !direct {
                 if deferred.is_none() {
                     *deferred = Some(created(|out| {
                         self.device.CreateDeferredContext(0, Some(out))
@@ -434,10 +509,10 @@ impl Uploader {
         };
         let bpp = match format {
             DXGI_FORMAT_R32G32B32A32_FLOAT => 16u64,
-            DXGI_FORMAT_R16G16B16A16_UNORM => 8,
+            DXGI_FORMAT_R16G16B16A16_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
             _ => 4,
         };
-        let bytes = crate::decode::texture_size(width, height, bpp, !heif);
+        let bytes = crate::decode::texture_size(width, height, bpp, !direct);
         Ok(Texture {
             view,
             width: width as f32,
@@ -497,7 +572,8 @@ impl Renderer {
         let (mut shader, transfer, gamut, multiplier) = match texture.encoding {
             Encoding::Srgb | Encoding::Codes => (&self.base_shader, 0.0, 0.0, 1.0),
             Encoding::ScRgb => (&self.base_shader, 4.0, 0.0, 1.0),
-            Encoding::Heif {
+            Encoding::Half { gamut, .. } => (&self.heif_shader, 5.0, gamut, 1.0),
+            Encoding::Unorm {
                 transfer, gamut, ..
             } => (
                 &self.heif_shader,
@@ -506,7 +582,7 @@ impl Renderer {
                 texture.encoding.multiplier(),
             ),
         };
-        let linear = if matches!(texture.encoding, Encoding::Heif { .. }) {
+        let linear = if matches!(texture.encoding, Encoding::Unorm { .. }) {
             0.0
         } else {
             1.0
@@ -520,11 +596,14 @@ impl Renderer {
             viewer_tools: [0.0, 1.0, 0.0, multiplier],
             ..Default::default()
         };
+        if let Encoding::Half { white, .. } = texture.encoding {
+            constants.view_mode[2] = white;
+        }
         if let Some(gain) = &texture.gain {
             shader = &self.gain_shader;
             let m = &gain.meta;
             constants.gain_map[..5].copy_from_slice(&m.params);
-            constants.gain_map[5] = [1.0, 0.0, m.base_gamut, 0.0];
+            constants.gain_map[5] = [1.0, u8::from(m.apple) as f32, m.base_gamut, 0.0];
             constants.source_encoding = [
                 u8::from(m.rec709) as f32,
                 0.0,
@@ -646,6 +725,7 @@ mod tests {
             Metadata {
                 params: [[0.0; 4], [1.0, 2.0, 3.0, 0.0], [1.0; 4], [0.0; 4], [0.0; 4]],
                 headroom: [0.0, 3.0],
+                apple: false,
                 use_base: true,
                 base_gamut: 0.0,
                 alternate_gamut: 0.0,
@@ -674,6 +754,28 @@ mod tests {
     }
 
     #[test]
+    fn apple_headroom_uses_linear_boost_with_rec709_gain() {
+        let white = || Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba8(vec![255; 4]),
+        };
+        let map = Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba8(vec![255, 0, 128, 255]),
+        };
+        let image = crate::gain::Pair::combine(white(), map, crate::apple::metadata(4.0));
+        let mut renderer = Renderer::new(1, 1).unwrap();
+        renderer.load(&image).unwrap();
+        let actual = first_pixel(&renderer).unwrap().map(half);
+        let mid = ((128.0f32 / 255.0 + 0.099) / 1.099).powf(1.0 / 0.45);
+        for (v, expected) in actual.iter().zip([4.0, 1.0, 1.0 + 3.0 * mid]) {
+            assert!((v - expected).abs() < 0.01, "{actual:?}");
+        }
+    }
+
+    #[test]
     fn native_ten_bit_inverse_map_preserves_hdr_base_and_recovers_sdr() {
         let mut renderer = Renderer::new(1, 1).unwrap();
         let upload = |pixel: [u16; 4]| {
@@ -682,7 +784,7 @@ mod tests {
                 SysMemPitch: 8,
                 ..Default::default()
             };
-            let encoding = Encoding::Heif {
+            let encoding = Encoding::Unorm {
                 bits: 10,
                 transfer: 0.0,
                 gamut: 0.0,
@@ -703,6 +805,7 @@ mod tests {
             meta: crate::gain::Metadata {
                 params: [[-1.0; 4], [0.0; 4], [1.0; 4], [0.0; 4], [0.0; 4]],
                 headroom: [1.0, 0.0],
+                apple: false,
                 use_base: true,
                 base_gamut: 0.0,
                 alternate_gamut: 0.0,
@@ -783,6 +886,138 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION pointing at the release integration output"]
+    fn release_hdr_roundtrips() {
+        let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
+        let mut renderer = Renderer::new(640, 320).unwrap();
+        let mut render = |name: &str| {
+            let image =
+                crate::decode::load(&dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((image.width, image.height), (640, 320));
+            let bytes = image.texture_bytes();
+            renderer.load(&image).unwrap();
+            drop(image);
+            let texture = renderer.texture.as_ref().unwrap();
+            assert_eq!(bytes, texture.bytes);
+            let pixels = readback(&renderer).unwrap();
+            println!(
+                "{name}, {}: center {:?}",
+                texture.info(),
+                pixels[160 * 640 + 320].map(half)
+            );
+            pixels
+        };
+        let reference = render("synthetic-seed.exr");
+        let original: Vec<[f32; 4]> = (0..640 * 320)
+            .map(|i| {
+                let t = (i % 640) as f32 / 639.0;
+                [
+                    0.05 + 6.0 * t,
+                    0.05 + 4.0 * (i / 640) as f32 / 319.0,
+                    0.1 + 2.5 * t,
+                    1.0,
+                ]
+            })
+            .collect();
+        fn rms(actual: &[[u16; 4]], expected: &[[f32; 4]]) -> f64 {
+            let mut error = 0.0;
+            let mut energy = 0.0;
+            for (a, b) in actual.iter().zip(expected) {
+                for i in 0..3 {
+                    let value = half(a[i]);
+                    assert!(value.is_finite() && b[i].is_finite());
+                    error += f64::from(value - b[i]).powi(2);
+                    energy += f64::from(b[i]).powi(2);
+                }
+                assert_eq!(a[3], 0x3c00);
+            }
+            (error / energy).sqrt()
+        }
+        let linear: Vec<_> = render("codecs/linear-direct.exr")
+            .into_iter()
+            .map(|v| v.map(half))
+            .collect();
+        for (name, pixels, expected, tolerance) in [
+            ("EXR", reference, &original, 0.001),
+            ("PQ JXL", render("codecs/codec-Pq.jxl"), &original, 0.025),
+            ("HLG JXL", render("codecs/codec-Hlg.jxl"), &original, 0.025),
+            (
+                "PQ PNG",
+                render("synthetic-hdr-pq-640x320.png"),
+                &original,
+                0.005,
+            ),
+            (
+                "EXR from PQ",
+                render("codecs/codec-Pq.exr"),
+                &original,
+                0.005,
+            ),
+            (
+                "Float TIFF",
+                render("codecs/linear-direct.tif"),
+                &linear,
+                0.002,
+            ),
+            (
+                "PQ from gain",
+                render("codecs/orientation-reference.png"),
+                &linear,
+                0.01,
+            ),
+        ] {
+            let relative = rms(&pixels, expected);
+            println!("{name} relative RMS {:.4}%", relative * 100.0);
+            assert!(relative < tolerance, "{name}: {relative}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION with the C# EXIF regression exports"]
+    fn gain_orientation_matches_release_exports() {
+        let directory =
+            std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap())
+                .join("codecs");
+        let original = std::fs::read(directory.join("ultrahdr-Rgb.jpg")).unwrap();
+        let path = std::env::temp_dir().join(format!("hdr-exif-{}.jpg", std::process::id()));
+        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut render = |file: &std::path::Path| {
+            let image = crate::decode::load(file).unwrap();
+            renderer.resize(image.width, image.height).unwrap();
+            renderer.load(&image).unwrap();
+            (image.width, image.height, readback(&renderer).unwrap())
+        };
+        for orientation in 1..=8 {
+            let mut data =
+                b"\xff\xd8\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0"
+                    .to_vec();
+            data.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+            data.extend(&original[2..]);
+            std::fs::write(&path, data).unwrap();
+            let expected = if orientation == 1 {
+                "orientation-reference.png".to_owned()
+            } else {
+                format!("orientation-{orientation}.png")
+            };
+            let (w, h, actual) = render(&path);
+            let (rw, rh, reference) = render(&directory.join(expected));
+            assert_eq!((w, h), (rw, rh));
+            let (mut error, mut energy) = (0.0, 0.0);
+            for (pixel, want) in actual.iter().zip(&reference) {
+                for c in 0..3 {
+                    let e = f64::from(half(want[c]));
+                    energy += e * e;
+                    error += (f64::from(half(pixel[c])) - e).powi(2);
+                }
+            }
+            let rms = (error / energy).sqrt();
+            println!("EXIF {orientation} RMS {:.3}%", rms * 100.0);
+            assert!(rms < 0.015, "orientation {orientation}: {rms}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn pan_clamps_to_the_visible_edges() {
         let visible = |extent, pan| offset(extent, clamp_pan(extent, pan));
         assert_eq!(visible(0.5, 1.0), 0.25);
@@ -806,7 +1041,7 @@ mod tests {
                 SysMemPitch: 8,
                 ..Default::default()
             };
-            let encoding = Encoding::Heif {
+            let encoding = Encoding::Unorm {
                 bits,
                 transfer,
                 gamut: 2.0,
@@ -833,7 +1068,7 @@ mod tests {
             SysMemPitch: 16,
             ..Default::default()
         };
-        let encoding = Encoding::Heif {
+        let encoding = Encoding::Unorm {
             bits: 10,
             transfer: 3.0,
             gamut: 2.0,

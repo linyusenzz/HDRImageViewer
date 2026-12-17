@@ -20,9 +20,13 @@ $runtime = @(
     'libgcc_s_seh-1.dll', 'libjpeg-8.dll', 'libkvazaar-7.dll', 'libopenh264-7.dll',
     'libopenjp2-7.dll', 'libopenjph-0.32.dll', 'librav1e.dll', 'libsharpyuv-0.dll',
     'libstdc++-6.dll', 'libSvtAv1Enc-4.dll', 'libwinpthread-1.dll', 'libx264-165.dll',
-    'libx265-217.dll', 'zlib1.dll'
+    'libx265-217.dll', 'zlib1.dll',
+    'libdeflate.dll', 'libImath-3_2.dll', 'libzstd.dll',
+    'libhwy.dll', 'liblcms2-2.dll', 'libjxl.dll', 'libjxl_cms.dll', 'libjxl_threads.dll'
 )
 if (-not $SkipCodecs) {
+    $native = Join-Path $repo 'native\HdrImageViewer.Native\build\x64\Release'
+    $bridge = Join-Path $native 'HdrImageViewer.Native.dll'
     $hashes = $null
     $bundle = Join-Path $codecs 'codec-manifest.json'
     if (Test-Path -LiteralPath $bundle -PathType Leaf) {
@@ -89,6 +93,14 @@ if (-not $SkipCodecs) {
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
     foreach ($name in $runtime) {
         Copy-Item -LiteralPath (Join-Path $codecs $name) -Destination $destination -Force
+    }
+    if (Test-Path -LiteralPath $bridge -PathType Leaf) {
+        Copy-Item -LiteralPath $bridge -Destination $destination -Force
+        Get-ChildItem -LiteralPath $native -File -Filter '*.dll' |
+            Where-Object { $_.Name -match '^lib(Iex|IlmThread|OpenEXR|OpenEXRCore)-[\d_]+\.dll$' } |
+            Copy-Item -Destination $destination -Force
+    } else {
+        Write-Warning 'OpenEXR unavailable. Build native/HdrImageViewer.Native first.'
     }
 }
 Write-Output $exe

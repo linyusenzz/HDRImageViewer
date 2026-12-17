@@ -24,6 +24,7 @@ pub enum Message {
     Selected(Result<Option<PathBuf>, String>),
     Located(Result<Key, String>),
     Neighbours(Vec<Key>),
+    ReleaseScratch,
     Ready(Key, Result<Option<Box<Prepared>>, String>),
     Drag(Option<(f64, f64)>),
 }
@@ -42,6 +43,7 @@ pub struct Viewer {
     direction: i32,
     queue: Vec<Key>,
     neighbours: Option<ComponentTask>,
+    idle: Option<ComponentTimer>,
     worker: Option<(Key, ComponentTask)>,
     requested: Option<Key>,
     has_gain: bool,
@@ -281,7 +283,18 @@ impl Viewer {
                     self.prefetch(ctx);
                 }
             }
+            Message::ReleaseScratch => {
+                if let Some(r) = &self.renderer {
+                    r.scratch.release();
+                }
+                self.idle = None;
+            }
             Message::Ready(key, result) => {
+                if matches!(&result,Ok(Some(item)) if item.spare.is_some()) {
+                    self.idle = Some(
+                        ctx.set_timeout(std::time::Duration::from_secs(2), Message::ReleaseScratch),
+                    );
+                }
                 if !self.worker.as_ref().is_some_and(|(k, _)| k == &key) {
                     return Ok(());
                 }

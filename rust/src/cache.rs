@@ -34,14 +34,14 @@ impl Key {
         limit: Option<u64>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<Prepared>, String> {
-        let image = decode::load(&self.path)?;
+        let image = decode::load_with_scratch(&self.path, &device.scratch)?;
         if cancelled() || Self::read(self.path.clone())? != *self {
             return Err("图片已更改或已取消加载".into());
         }
         if limit.is_some_and(|available| image.texture_bytes() > available) {
             return Ok(None);
         }
-        device.prepare(&image).map(Some)
+        device.submit(image).map(Some)
     }
 }
 

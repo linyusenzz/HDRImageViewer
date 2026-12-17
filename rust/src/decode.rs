@@ -1,3 +1,4 @@
+use crate::color::{self, Color};
 use std::{fs::File, io::BufReader, path::Path, ptr};
 use windows::{
     Win32::{
@@ -19,8 +20,12 @@ pub struct Image {
 
 pub enum Pixels {
     Rgba8(Vec<u8>),
+    Encoded8(Vec<u8>, Color),
+    Encoded16(Vec<u16>, Color),
     ScRgb(Vec<[f32; 4]>),
     Heif(crate::heif::Plane),
+    Exr(crate::exr::Plane),
+    Half(Vec<u16>, f32),
     Gain(Box<crate::gain::Pair>),
 }
 
@@ -42,6 +47,8 @@ impl Image {
             Pixels::Gain(pair) => return pair.base.texture_bytes() + pair.map.texture_bytes(),
             Pixels::Rgba8(_) => (4, true),
             Pixels::ScRgb(_) => (16, true),
+            Pixels::Encoded8(..) => (4, false),
+            Pixels::Encoded16(..) | Pixels::Exr(_) | Pixels::Half(..) => (8, false),
             Pixels::Heif(p) => (if p.bits == 8 { 4 } else { 8 }, false),
         };
         texture_size(self.width, self.height, bpp, mips)
@@ -50,7 +57,7 @@ impl Image {
 
 // Check the D3D11 texture limit and cap a single allocation before asking a
 // codec to decompress potentially untrusted dimensions.
-fn pixel_count(width: u32, height: u32, stride: usize) -> Result<usize, String> {
+pub(crate) fn pixel_count(width: u32, height: u32, stride: usize) -> Result<usize, String> {
     if !(1..=16384).contains(&width)
         || !(1..=16384).contains(&height)
         || u64::from(width) * u64::from(height) * stride as u64 > 1 << 30
@@ -62,8 +69,54 @@ fn pixel_count(width: u32, height: u32, stride: usize) -> Result<usize, String> 
     Ok((width * height) as usize)
 }
 
-/// Decode on a background MTA thread. No COM objects cross into the UI.
+// A single reusable 16-bit buffer per window, released after a short idle
+// period. No lock is held while a codec or D3D11 owns the pixels.
+#[derive(Default, Clone)]
+pub struct Scratch(std::sync::Arc<std::sync::Mutex<Vec<u16>>>);
+impl Scratch {
+    pub fn words(&self, len: usize) -> Vec<u16> {
+        let mut data = std::mem::take(&mut *self.0.lock().unwrap());
+        if data.capacity() < len {
+            return vec![0; len];
+        }
+        data.resize(len, 0);
+        data
+    }
+
+    pub fn recycle(&self, data: Vec<u16>) {
+        let mut slot = self.0.lock().unwrap();
+        if data.capacity() > slot.capacity() {
+            let previous = std::mem::replace(&mut *slot, data);
+            drop(slot);
+            drop(previous);
+        }
+    }
+
+    pub fn release(&self) {
+        let old = std::mem::take(&mut *self.0.lock().unwrap());
+        drop(old);
+    }
+}
+
+#[cfg(test)]
 pub fn load(path: &Path) -> Result<Image, String> {
+    load_with_scratch(path, &Scratch::default())
+}
+
+/// Decode on a background MTA thread. No COM objects cross into the UI.
+pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
+    {
+        return crate::jxl::decode(path, scratch);
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exr"))
+    {
+        return crate::exr::decode(path);
+    }
     if path.extension().is_some_and(|ext| {
         ["heic", "heif", "avif"]
             .iter()
@@ -78,10 +131,10 @@ pub fn load(path: &Path) -> Result<Image, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         return radiance::decode(BufReader::new(file)).map_err(|e| e.to_string());
     }
-    wic(path).map_err(|e| e.to_string())
+    wic(path, scratch).map_err(|e| e.to_string())
 }
 
-fn wic(path: &Path) -> WinResult<Image> {
+fn wic(path: &Path, scratch: &Scratch) -> WinResult<Image> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -104,7 +157,8 @@ fn wic(path: &Path) -> WinResult<Image> {
         )?;
         let frame = decoder.GetFrame(0)?;
         let orientation = exif_orientation(&frame);
-        if decoder.GetContainerFormat()? == GUID_ContainerFormatJpeg
+        let container = decoder.GetContainerFormat()?;
+        if container == GUID_ContainerFormatJpeg
             && let Some((meta, bytes)) = crate::gain::jpeg(path)
         {
             // Gain codes are data, not sRGB, and share the primary orientation.
@@ -120,37 +174,163 @@ fn wic(path: &Path) -> WinResult<Image> {
                 if second.GetContainerFormat()? != GUID_ContainerFormatJpeg {
                     return Err(windows::Win32::Foundation::E_INVALIDARG.into());
                 }
-                copy_frame(&factory, &second.GetFrame(0)?, false, orientation, true)
+                copy_frame(
+                    &factory,
+                    &second.GetFrame(0)?,
+                    Output::Raw,
+                    orientation,
+                    scratch,
+                )
             };
             if let Ok(map) = read_gain() {
-                let base = copy_frame(&factory, &frame, false, orientation, true)?;
+                let base = copy_frame(
+                    &factory,
+                    &frame,
+                    if meta.base_gamut >= 3.0 || meta.rec709 {
+                        Output::Encoded8(Color {
+                            gamut: meta.base_gamut,
+                            transfer: if meta.rec709 { 1.0 } else { 0.0 },
+                        })
+                    } else {
+                        Output::Raw
+                    },
+                    orientation,
+                    scratch,
+                )?;
                 return Ok(crate::gain::Pair::combine(base, map, meta));
             }
         }
-        let linear = decoder.GetContainerFormat()? == GUID_ContainerFormatWmp;
-        copy_frame(&factory, &frame, linear, orientation, false)
+        let fmt = frame.GetPixelFormat()?;
+        let linear = container == GUID_ContainerFormatWmp
+            || [
+                GUID_WICPixelFormat128bppRGBAFloat,
+                GUID_WICPixelFormat128bppPRGBAFloat,
+                GUID_WICPixelFormat128bppRGBFloat,
+                GUID_WICPixelFormat96bppRGBFloat,
+                GUID_WICPixelFormat64bppRGBAHalf,
+                GUID_WICPixelFormat64bppPRGBAHalf,
+                GUID_WICPixelFormat64bppRGBHalf,
+                GUID_WICPixelFormat48bppRGBHalf,
+                GUID_WICPixelFormat16bppGrayHalf,
+                GUID_WICPixelFormat32bppGrayFloat,
+            ]
+            .contains(&fmt);
+        let high = [
+            GUID_WICPixelFormat16bppGray,
+            GUID_WICPixelFormat48bppRGB,
+            GUID_WICPixelFormat48bppBGR,
+            GUID_WICPixelFormat64bppRGB,
+            GUID_WICPixelFormat64bppRGBA,
+            GUID_WICPixelFormat64bppPRGBA,
+            GUID_WICPixelFormat64bppBGRA,
+            GUID_WICPixelFormat64bppPBGRA,
+        ]
+        .contains(&fmt);
+        let output = if linear {
+            Output::Linear
+        } else {
+            let cicp = if container == GUID_ContainerFormatPng {
+                File::open(path)
+                    .ok()
+                    .and_then(|file| color::png(BufReader::new(file)))
+            } else {
+                None
+            };
+            let icc = if cicp.is_none() {
+                embedded_profile(&factory, &frame)
+            } else {
+                None
+            };
+            let profile = cicp.or_else(|| icc.as_ref().and_then(profile_tags));
+            if high {
+                Output::Encoded16(profile.unwrap_or_default())
+            } else if let Some(tags) = profile
+                && tags != Color::default()
+            {
+                Output::Encoded8(tags)
+            } else {
+                Output::Managed(icc)
+            }
+        };
+        copy_frame(&factory, &frame, output, orientation, scratch)
+    }
+}
+
+enum Output {
+    Raw,
+    Managed(Option<IWICColorContext>),
+    Linear,
+    Encoded8(Color),
+    Encoded16(Color),
+}
+
+fn embedded_profile(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+) -> Option<IWICColorContext> {
+    // Some WIC codecs require a null array for size queries. The windows-rs
+    // wrapper passes a non-null dangling pointer for an empty Rust slice.
+    unsafe {
+        let mut n = 0;
+        (frame.vtable().GetColorContexts)(frame.as_raw(), 0, ptr::null_mut(), &mut n)
+            .ok()
+            .ok()?;
+        if !(1..=8).contains(&n) {
+            return None;
+        }
+        let mut contexts = (0..n)
+            .map(|_| factory.CreateColorContext().map(Some))
+            .collect::<WinResult<Vec<_>>>()
+            .ok()?;
+        frame.GetColorContexts(&mut contexts, &mut n).ok()?;
+        contexts
+            .into_iter()
+            .flatten()
+            .find(|p| p.GetType().ok() == Some(WICColorContextProfile))
+    }
+}
+
+fn profile_tags(profile: &IWICColorContext) -> Option<Color> {
+    // As above, query the size with a null buffer before copying profile bytes.
+    unsafe {
+        let mut size = 0;
+        (profile.vtable().GetProfileBytes)(profile.as_raw(), 0, ptr::null_mut(), &mut size)
+            .ok()
+            .ok()?;
+        if !(132..=4 * 1024 * 1024).contains(&size) {
+            return None;
+        }
+        let mut data = vec![0; size as usize];
+        profile.GetProfileBytes(&mut data, &mut size).ok()?;
+        color::icc(&data)
     }
 }
 
 fn copy_frame(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
-    linear: bool,
+    output: Output,
     orientation: WICBitmapTransformOptions,
-    raw: bool,
+    scratch: &Scratch,
 ) -> WinResult<Image> {
     // SAFETY: the decoder, stream and COM apartment live through CopyPixels.
     unsafe {
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
-        let count = pixel_count(width, height, if linear { 16 } else { 4 })
+        let bpp = match output {
+            Output::Linear => 16,
+            Output::Encoded16(_) => 8,
+            _ => 4,
+        };
+        let count = pixel_count(width, height, bpp)
             .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, e))?;
-        let mut source = if linear {
-            WICConvertBitmapSource(&GUID_WICPixelFormat128bppRGBAFloat, frame)?
-        } else if raw {
-            WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, frame)?
-        } else {
-            srgb(factory, frame)?
+        let mut source = match output {
+            Output::Linear => WICConvertBitmapSource(&GUID_WICPixelFormat128bppRGBAFloat, frame)?,
+            Output::Encoded16(_) => WICConvertBitmapSource(&GUID_WICPixelFormat64bppRGBA, frame)?,
+            Output::Raw | Output::Encoded8(_) => {
+                WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, frame)?
+            }
+            Output::Managed(ref icc) => srgb(factory, frame, icc.as_ref())?,
         };
         if orientation != WICBitmapTransformRotate0 {
             let rotator = factory.CreateBitmapFlipRotator()?;
@@ -158,7 +338,12 @@ fn copy_frame(
             source = rotator.cast()?;
             source.GetSize(&mut width, &mut height)?;
         }
-        let pixels = if linear {
+        let pixels = if let Output::Encoded16(color) = output {
+            let mut data = scratch.words(count * 4);
+            let bytes = std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), count * 8);
+            source.CopyPixels(ptr::null(), width * 8, bytes)?;
+            Pixels::Encoded16(data, color)
+        } else if matches!(output, Output::Linear) {
             let mut data = vec![[0f32; 4]; count];
             // WIC writes native IEEE-754 RGBA directly into the aligned output.
             let bytes = std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), count * 16);
@@ -167,7 +352,11 @@ fn copy_frame(
         } else {
             let mut data = vec![0; count * 4];
             source.CopyPixels(ptr::null(), width * 4, &mut data)?;
-            Pixels::Rgba8(data)
+            if let Output::Encoded8(color) = output {
+                Pixels::Encoded8(data, color)
+            } else {
+                Pixels::Rgba8(data)
+            }
         };
         Ok(Image {
             width,
@@ -180,29 +369,19 @@ fn copy_frame(
 fn srgb(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
+    profile: Option<&IWICColorContext>,
 ) -> WinResult<IWICBitmapSource> {
     // SAFETY: both interfaces belong to this worker's COM apartment.
     unsafe {
-        let mut count = 0;
-        if frame.GetColorContexts(&mut [], &mut count).is_ok() && (1..=8).contains(&count) {
-            let mut contexts = (0..count)
-                .map(|_| factory.CreateColorContext().map(Some))
-                .collect::<WinResult<Vec<_>>>()?;
-            if frame.GetColorContexts(&mut contexts, &mut count).is_ok() {
-                for profile in contexts.iter().flatten() {
-                    if profile.GetType()? != WICColorContextProfile {
-                        continue;
-                    }
-                    let dest = factory.CreateColorContext()?;
-                    dest.InitializeFromExifColorSpace(1)?;
-                    let transform = factory.CreateColorTransformer()?;
-                    if transform
-                        .Initialize(frame, profile, &dest, &GUID_WICPixelFormat32bppBGRA)
-                        .is_ok()
-                    {
-                        return WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &transform);
-                    }
-                }
+        if let Some(profile) = profile {
+            let dest = factory.CreateColorContext()?;
+            dest.InitializeFromExifColorSpace(1)?;
+            let transform = factory.CreateColorTransformer()?;
+            if transform
+                .Initialize(frame, profile, &dest, &GUID_WICPixelFormat32bppBGRA)
+                .is_ok()
+            {
+                return WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &transform);
             }
         }
         WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, frame)
@@ -247,6 +426,32 @@ fn exif_orientation(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scratch_buffer_is_reused_only_after_return_and_released_on_idle() {
+        let scratch = Scratch::default();
+        let data = scratch.words(16);
+        let ptr = data.as_ptr();
+        let other = scratch.words(16);
+        assert_ne!(ptr, other.as_ptr());
+        scratch.recycle(data);
+        let next = scratch.words(16);
+        assert_eq!(ptr, next.as_ptr());
+        scratch.recycle(next);
+        scratch.release();
+        assert_eq!(scratch.0.lock().unwrap().capacity(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires the release integration P3 JPEG"]
+    fn wide_gamut_wic_keeps_p3_codes() {
+        let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
+        let image = load(&dir.join("codecs/alternate-auxiliary.jpg")).unwrap();
+        assert!(matches!(
+            image.pixels,
+            Pixels::Encoded8(_, Color { gamut: 1.0, .. })
+        ));
+    }
 
     #[test]
     fn decodes_packaged_logo_as_straight_rgba() {

@@ -17,7 +17,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 pub const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jpe", "png", "bmp", "tiff", "tif", "gif", "hdr", "rgbe", "jxr", "hdp", "wdp",
-    "heic", "heif", "avif",
+    "heic", "heif", "avif", "exr", "webp", "jxl",
 ];
 
 pub fn supported(path: &Path) -> bool {
@@ -156,6 +156,9 @@ mod tests {
         assert!(supported(Path::new("photo.HEIC")));
         assert!(supported(Path::new("photo.heif")));
         assert!(supported(Path::new("photo.AVIF")));
+        assert!(supported(Path::new("photo.JXL")));
+        assert!(supported(Path::new("photo.exr")));
+        assert!(supported(Path::new("photo.WEBP")));
         assert!(!supported(Path::new("image.png.txt")));
         assert!(!supported(Path::new("no-extension")));
         assert!(local_visible(0));

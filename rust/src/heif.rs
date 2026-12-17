@@ -3,16 +3,8 @@
 use crate::decode::{Image, Pixels};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
-    path::{Path, PathBuf},
+    path::Path,
     ptr,
-    sync::OnceLock,
-};
-use windows::{
-    Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        LoadLibraryExW,
-    },
-    core::{HSTRING, PCSTR},
 };
 
 const RGB: i32 = 1;
@@ -55,68 +47,21 @@ struct Nclx {
     transfer: i32,
 }
 
-fn library_path() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = exe.parent().ok_or("无法定位程序目录")?;
-    let relative = r"encoders\x64\libheif.dll";
-    let path = dir.join(relative);
-    if path.is_file() {
-        return Ok(path);
-    }
-    #[cfg(test)]
-    if let Some(dir) = dir.parent() {
-        let staged = dir.join(relative);
-        if staged.is_file() {
-            return Ok(staged);
-        }
-    }
-    #[cfg(any(test, debug_assertions))]
-    {
-        let dev = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(r"..\external")
-            .join(relative);
-        if dev.is_file() {
-            return Ok(dev);
-        }
-    }
-    Err(format!("找不到解码器 {}", path.display()))
-}
-
-// Keep the DLL loaded for the process lifetime so function pointers, including
-// the destructor carried by a Plane, stay valid across worker/UI handoff.
-macro_rules! heif_api {
-    ($($name:ident($($arg:ty),*) $(-> $out:ty)?;)+) => {
-        #[allow(non_snake_case)] // Resolve the exact C export names, including item_IDs.
-        struct Api { $($name: unsafe extern "C" fn($($arg),*) $(-> $out)?,)+ }
-        impl Api {
-            fn load() -> Result<Self, String> {
-                let path = library_path()?;
-                // SAFETY: only the app's pinned library is used. Signatures
-                // below follow libheif 1.23's C headers, with opaque pointers.
-                unsafe {
-                    let dll = LoadLibraryExW(&HSTRING::from(path.as_path()), None,
-                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
-                        .map_err(|e| format!("无法加载 {}：{e}", path.display()))?;
-                    Ok(Self { $($name: {
-                        let symbol = concat!(stringify!($name), "\0");
-                        let addr = GetProcAddress(dll, PCSTR(symbol.as_ptr()))
-                            .ok_or_else(|| format!("libheif 缺少 {}", stringify!($name)))?;
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize,
-                            unsafe extern "C" fn($($arg),*) $(-> $out)?>(addr)
-                    },)+ })
-                }
-            }
-        }
-    }
-}
-
-heif_api! {
+crate::native::native_api! {
+    Api, "libheif.dll";
     heif_context_alloc() -> Handle;
     heif_context_free(Handle);
     heif_context_set_maximum_image_size_limit(Handle, i32);
     heif_context_read_from_file(Handle, *const c_char, Handle) -> Error;
     heif_context_get_primary_image_handle(Handle, *mut Handle) -> Error;
     heif_image_handle_get_item_id(Handle) -> u32;
+    heif_image_handle_get_list_of_auxiliary_image_IDs(Handle,i32,*mut u32,i32)->i32;
+    heif_image_handle_get_auxiliary_image_handle(Handle,u32,*mut Handle)->Error;
+    heif_image_handle_get_auxiliary_type(Handle,*mut *const c_char)->Error;
+    heif_image_handle_release_auxiliary_type(Handle,*mut *const c_char);
+    heif_image_handle_get_list_of_metadata_block_IDs(Handle,*const c_char,*mut u32,i32)->i32;
+    heif_image_handle_get_metadata_size(Handle,u32)->usize;
+    heif_image_handle_get_metadata(Handle,u32,*mut c_void)->Error;
     heif_context_get_number_of_items(Handle) -> i32;
     heif_context_get_list_of_item_IDs(Handle, *mut u32, i32) -> i32;
     heif_item_get_item_type(Handle, u32) -> u32;
@@ -171,6 +116,7 @@ pub struct Plane {
     pub rec709: bool,
     pub bt2020: bool,
     pub p3: bool,
+    bt709: bool,
 }
 
 // SAFETY: only the decoded, immutable, independently owned heif_image crosses
@@ -206,8 +152,7 @@ fn dimensions(w: i32, h: i32, pixel_size: usize, stride: usize) -> Result<(), St
 }
 
 pub fn decode(path: &Path) -> Result<Image, String> {
-    static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    let api = API.get_or_init(Api::load).as_ref().map_err(Clone::clone)?;
+    let api = Api::get()?;
     // libheif's Windows file reader accepts UTF-8, including Chinese paths.
     let file = CString::new(path.to_str().ok_or("无法转换图片路径")?).map_err(|e| e.to_string())?;
     // SAFETY: all calls use matching live libheif handles, initialized output
@@ -223,26 +168,109 @@ pub fn decode(path: &Path) -> Result<Image, String> {
         if let Pixels::Heif(base) = &primary.pixels
             && !base.pq
             && !base.hlg
-            && let Some((map_id, mut meta)) = tmap(api, &context, &handle)
+            && let Some((map, mut meta)) = decode_map(api, &context, &handle)
         {
-            let mut aux = ptr::null_mut();
-            if (api.heif_context_get_image_handle)(context.0, map_id, &mut aux).code == 0
-                && let Ok(aux) = Owned::new(aux, api.heif_image_handle_release)
-                && let Ok(map) = decode_plane(api, &aux)
-            {
-                meta.base_gamut = if base.bt2020 {
-                    2.0
-                } else if base.p3 {
-                    1.0
-                } else {
-                    0.0
-                };
-                meta.rec709 = base.rec709;
-                return Ok(crate::gain::Pair::combine(primary, map, meta));
-            }
+            meta.base_gamut = if base.bt2020 {
+                2.0
+            } else if base.p3 || (meta.apple && !base.bt709) {
+                1.0
+            } else {
+                0.0
+            };
+            meta.rec709 = base.rec709;
+            return Ok(crate::gain::Pair::combine(primary, map, meta));
         }
         Ok(primary)
     }
+}
+
+fn decode_map(
+    api: &Api,
+    context: &Owned,
+    primary: &Owned,
+) -> Option<(Image, crate::gain::Metadata)> {
+    // SAFETY: these handles remain live for the lifetime of all auxiliary
+    // lookups. Only the independently owned decoded plane escapes.
+    unsafe {
+        if let Some((id, meta)) = tmap(api, context, primary) {
+            let mut raw = ptr::null_mut();
+            if (api.heif_context_get_image_handle)(context.0, id, &mut raw).code == 0
+                && let Ok(aux) = Owned::new(raw, api.heif_image_handle_release)
+                && let Ok(map) = decode_plane(api, &aux)
+            {
+                return Some((map, meta));
+            }
+        }
+        let mut ids = [0; 32];
+        let n = (api.heif_image_handle_get_list_of_auxiliary_image_IDs)(
+            primary.0,
+            0,
+            ids.as_mut_ptr(),
+            ids.len() as i32,
+        );
+        for &id in ids.get(..n as usize)? {
+            let mut raw = ptr::null_mut();
+            if (api.heif_image_handle_get_auxiliary_image_handle)(primary.0, id, &mut raw).code != 0
+            {
+                continue;
+            }
+            let aux = Owned::new(raw, api.heif_image_handle_release).ok()?;
+            let mut kind = ptr::null();
+            if (api.heif_image_handle_get_auxiliary_type)(aux.0, &mut kind).code != 0
+                || kind.is_null()
+            {
+                continue;
+            }
+            let apple = CStr::from_ptr(kind)
+                .to_bytes()
+                .eq_ignore_ascii_case(crate::apple::AUX);
+            (api.heif_image_handle_release_auxiliary_type)(aux.0, &mut kind);
+            if apple {
+                let ratio = apple_headroom(api, primary)
+                    .or_else(|| apple_headroom(api, &aux))
+                    .unwrap_or(8.0);
+                return Some((decode_plane(api, &aux).ok()?, crate::apple::metadata(ratio)));
+            }
+        }
+    }
+    None
+}
+
+fn apple_headroom(api: &Api, handle: &Owned) -> Option<f32> {
+    // Read only bounded XMP and Exif blocks. libheif writes exactly the
+    // advertised metadata size into the supplied output.
+    unsafe {
+        for kind in [c"mime", c"Exif"] {
+            let mut ids = [0; 16];
+            let n = (api.heif_image_handle_get_list_of_metadata_block_IDs)(
+                handle.0,
+                kind.as_ptr(),
+                ids.as_mut_ptr(),
+                ids.len() as i32,
+            );
+            for &id in ids.get(..n as usize)? {
+                let size = (api.heif_image_handle_get_metadata_size)(handle.0, id);
+                if !(1..=4 * 1024 * 1024).contains(&size) {
+                    continue;
+                }
+                let mut data = vec![0u8; size];
+                if (api.heif_image_handle_get_metadata)(handle.0, id, data.as_mut_ptr().cast()).code
+                    != 0
+                {
+                    continue;
+                }
+                let ratio = if kind == c"mime" {
+                    crate::apple::xmp(&data)
+                } else {
+                    crate::apple::maker(&data)
+                };
+                if ratio.is_some() {
+                    return ratio;
+                }
+            }
+        }
+    }
+    None
 }
 
 fn tmap(api: &Api, context: &Owned, primary: &Owned) -> Option<(u32, crate::gain::Metadata)> {
@@ -356,6 +384,7 @@ fn decode_plane(api: &Api, handle: &Owned) -> Result<Image, String> {
             rec709: matches!(transfer, 1 | 6),
             bt2020: primaries == 9,
             p3: primaries == 12,
+            bt709: primaries == 1,
         };
         Ok(Image {
             width: plane.width(),
@@ -370,6 +399,52 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the pinned avifenc encoder and libheif"]
+    fn apple_auxiliary_is_distinct_from_alpha_and_reads_primary_headroom() {
+        use std::{fs, process::Command};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let folder = std::env::temp_dir().join(format!("hdr-apple-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let xmp = folder.join("apple.xmp");
+        fs::write(
+            &xmp,
+            br#"<x xmlns:a="http://ns.apple.com/HDRGainMap/1.0/" a:HDRGainMapHeadroom="4"/>"#,
+        )
+        .unwrap();
+        let avif = folder.join("aux.avif");
+        let status = Command::new(repo.join("external/encoders/x64/avifenc.exe"))
+            .args(["--speed", "10", "--xmp"])
+            .arg(&xmp)
+            .arg(repo.join("Assets/TitleBarIcon.png"))
+            .arg(&avif)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        assert!(matches!(decode(&avif).unwrap().pixels, Pixels::Heif(_)));
+        // Reuse a real auxiliary monochrome codestream, with an Apple auxC
+        // type and zero subtype bytes. Keep all box extents/offsets intact.
+        let mut bytes = fs::read(&avif).unwrap();
+        let alpha = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
+        let start = bytes.windows(alpha.len()).position(|s| s == alpha).unwrap();
+        bytes[start..start + alpha.len()].fill(0);
+        bytes[start..start + crate::apple::AUX.len()].copy_from_slice(crate::apple::AUX);
+        fs::write(&avif, bytes).unwrap();
+        let Pixels::Gain(pair) = decode(&avif).unwrap().pixels else {
+            panic!("Apple auxiliary missing")
+        };
+        assert!(pair.meta.apple);
+        assert_eq!(pair.meta.headroom, [0.0, 2.0]);
+        assert_eq!(pair.map.width, pair.base.width);
+        fs::remove_file(avif).unwrap();
+        fs::remove_file(xmp).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
     fn rejects_unsafe_layouts() {
         assert!(dimensions(4000, 3000, 8, 32064).is_ok());
         assert!(dimensions(4000, 3000, 8, 31999).is_err());
@@ -382,7 +457,7 @@ mod tests {
     #[test]
     #[ignore = "Set HDR_VIEWER_HEIF_SAMPLES to a directory with 10-bit pq.avif and hlg-test.heic"]
     fn native_planes_survive_decoder_and_worker() {
-        let dir = PathBuf::from(std::env::var_os("HDR_VIEWER_HEIF_SAMPLES").unwrap());
+        let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_HEIF_SAMPLES").unwrap());
         for (name, pq) in [("pq.avif", true), ("hlg-test.heic", false)] {
             let path = dir.join(name);
             let image = std::thread::spawn(move || decode(&path).unwrap())

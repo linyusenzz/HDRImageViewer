@@ -43,16 +43,18 @@ fn decode_and_upload() -> Result<(), String> {
             };
             let path = &paths[index];
             let start = Instant::now();
-            let image = decode::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let image = decode::load_with_scratch(path, &renderer.scratch)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             let decoded = Instant::now();
-            renderer.load(&image)?;
+            let size = (image.width, image.height);
+            let prepared = renderer.uploader().submit(image)?;
+            renderer.select(renderer.finish(prepared));
             let submitted = Instant::now();
-            // Keep resource turnover realistic. Present, VSync and GPU completion
-            // are deliberately outside the measured CPU intervals.
-            renderer.draw(1.0)?;
+            // Match the C# hardware benchmark, without draw or VSync.
+            renderer.flush();
             if round >= WARMUP {
                 let s = &mut samples[index];
-                (s.width, s.height) = (image.width, image.height);
+                (s.width, s.height) = size;
                 s.decode.push(decoded - start);
                 s.upload.push(submitted - decoded);
                 s.total.push(submitted - start);

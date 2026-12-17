@@ -1,0 +1,80 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using HdrImageViewer.Services;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+
+static class Compare {
+    const int Runs = 15;
+    static double Median(double[] values) {
+        Array.Sort(values);
+        return values[Runs / 2];
+    }
+
+    static ID3D11ShaderResourceView Submit(ID3D11Device device, DecodedBitmap image) {
+        uint w = checked((uint)image.PixelWidth), h = checked((uint)image.PixelHeight);
+        uint pitch = checked(w * (uint)image.BytesPerPixel);
+        if (image.RgbaPixels.Length != checked(pitch * h)) throw new InvalidOperationException("Invalid stride");
+        var format = image.PixelFormat switch {
+            DecodedBitmapPixelFormat.Rgba16Unorm => Format.R16G16B16A16_UNorm,
+            DecodedBitmapPixelFormat.Rgba16Float => Format.R16G16B16A16_Float,
+            _ => Format.R8G8B8A8_UNorm_SRgb
+        };
+        var desc = new Texture2DDescription(format, w, h, arraySize:1, mipLevels:1, BindFlags.ShaderResource,
+            ResourceUsage.Immutable, CpuAccessFlags.None, sampleCount:1, sampleQuality:0, ResourceOptionFlags.None);
+        var handle = GCHandle.Alloc(image.RgbaPixels, GCHandleType.Pinned);
+        try {
+            var data = new SubresourceData(handle.AddrOfPinnedObject(), pitch, checked(pitch * h));
+            using var texture = device.CreateTexture2D(in desc, data);
+            return device.CreateShaderResourceView(texture, null);
+        } finally {
+            handle.Free();
+        }
+    }
+
+    static async Task Main(string[] paths) {
+        using var device = D3D11.D3D11CreateDevice(DriverType.Hardware, DeviceCreationFlags.BgraSupport, new[] { FeatureLevel.Level_11_0 });
+        using var context = device.ImmediateContext;
+        using var dxgi = device.QueryInterface<IDXGIDevice>();
+        using var adapter = dxgi.GetAdapter();
+        Console.WriteLine($"C# {typeof(BitmapDecodeService).Assembly.GetName().Version} on {adapter.Description.Description}");
+        var docs = new HdrImageViewer.Models.HdrImageDocument[paths.Length];
+        var times = new (double[] decode, double[] upload, double[] total)[paths.Length];
+        for (int i = 0; i < paths.Length; ++i) {
+            docs[i] = (await ImageDocumentLoader.LoadAsync(paths[i])).Document;
+            if (docs[i].HasRenderableGainMap) throw new InvalidOperationException("Use single-layer HDR inputs");
+            times[i] = (new double[Runs], new double[Runs], new double[Runs]);
+        }
+        ID3D11ShaderResourceView current = null;
+        for (int round = 0; round < 3 + Runs; round++) {
+            for (int offset = 0; offset < paths.Length; offset++) {
+                int i = round % 2 == 0 ? offset : paths.Length - 1 - offset;
+                long start = Stopwatch.GetTimestamp();
+                var image = await BitmapDecodeService.DecodeDocumentAsync(docs[i]);
+                long decoded = Stopwatch.GetTimestamp();
+                var next = Submit(device, image);
+                current?.Dispose();
+                current = next;
+                long submitted = Stopwatch.GetTimestamp();
+                context.Flush();
+                if (!image.IsHdrEncoded) throw new Exception("Unexpected SDR conversion: " + image.RenderEncodingSummary);
+                if (round == 0) Console.WriteLine($"{paths[i]} {image.PixelWidth}x{image.PixelHeight} {image.RenderEncodingSummary}");
+                if (round >= 3) {
+                    var sample = times[i];
+                    sample.decode[round - 3] = Stopwatch.GetElapsedTime(start, decoded).TotalMilliseconds;
+                    sample.upload[round - 3] = Stopwatch.GetElapsedTime(decoded, submitted).TotalMilliseconds;
+                    sample.total[round - 3] = Stopwatch.GetElapsedTime(start, submitted).TotalMilliseconds;
+                }
+            }
+        }
+        current?.Dispose();
+        for (int i = 0; i < paths.Length; i++) {
+            var sample = times[i];
+            Console.WriteLine($"{Path.GetFileName(paths[i])}: decode {Median(sample.decode):F2}, texture submission {Median(sample.upload):F2}, combined {Median(sample.total):F2} ms");
+        }
+    }
+}

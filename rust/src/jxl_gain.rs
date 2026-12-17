@@ -1,0 +1,162 @@
+//! ISO gain maps in a JPEG XL jhgm box, optionally wrapped in brob.
+use crate::{color, gain::Metadata};
+use std::{borrow::Cow, ffi::c_void, ptr};
+
+type Context = *mut c_void;
+crate::native::native_api! {
+    Brotli,"libbrotlidec.dll";
+    BrotliDecoderCreateInstance(Context,Context,Context)->Context;
+    BrotliDecoderDestroyInstance(Context);
+    BrotliDecoderDecompressStream(Context,*mut usize,*mut *const u8,*mut usize,*mut *mut u8,*mut usize)->i32;
+}
+
+const LIMIT: usize = 128 << 20;
+
+fn expand(bytes: &[u8]) -> Option<Vec<u8>> {
+    let api = Brotli::get().ok()?;
+    let mut left = bytes.len();
+    let mut next = bytes.as_ptr();
+    let mut output = Vec::new();
+    // The decoder uses default allocators. Each call receives a fresh writable
+    // slice and updates the unread input pointer inside the original buffer.
+    unsafe {
+        let n = ptr::null_mut();
+        let raw = (api.BrotliDecoderCreateInstance)(n, n, n);
+        if raw.is_null() {
+            return None;
+        }
+        let _state = super::Owned(raw, api.BrotliDecoderDestroyInstance);
+        while output.len() < LIMIT {
+            let start = output.len();
+            output.resize(start + 65536, 0u8);
+            let mut dest = output[start..].as_mut_ptr();
+            let mut space = 65536;
+            match (api.BrotliDecoderDecompressStream)(
+                raw,
+                &mut left,
+                &mut next,
+                &mut space,
+                &mut dest,
+                n.cast(),
+            ) {
+                1 => {
+                    output.truncate(output.len() - space);
+                    return Some(output);
+                }
+                3 if space == 0 => continue,
+                _ => return None,
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn payload(mut bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
+    for _ in 0..4096 {
+        let len = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
+        let (start, end) = match len {
+            0 => (8, bytes.len()),
+            1 => (
+                16,
+                usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?,
+            ),
+            n => (8, n as usize),
+        };
+        let data = bytes.get(start..end)?;
+        match bytes.get(4..8)? {
+            b"jhgm" if data.len() <= LIMIT => return Some(Cow::Borrowed(data)),
+            b"brob" if data.starts_with(b"jhgm") => return expand(&data[4..]).map(Cow::Owned),
+            _ => bytes = &bytes[end..],
+        }
+    }
+    None
+}
+
+pub(super) fn parse(mut bytes: &[u8]) -> Option<(Metadata, &[u8])> {
+    if *bytes.split_off_first()? != 0 {
+        return None;
+    }
+    let size = u16::from_be_bytes(bytes.split_off(..2)?.try_into().ok()?) as usize;
+    let mut metadata = Metadata::iso(bytes.split_off(..size)?)?;
+    let n = *bytes.split_off_first()? as usize;
+    let encoding = bytes.split_off(..n)?;
+    let size = u32::from_be_bytes(bytes.split_off(..4)?.try_into().ok()?) as usize;
+    let profile = bytes.split_off(..size)?;
+    if !metadata.use_base {
+        metadata.alternate_gamut =
+            compact(encoding).or_else(|| color::icc(profile).map(|c| c.gamut))?;
+    }
+    if !bytes.starts_with(b"\xff\x0a") && !bytes.starts_with(b"\0\0\0\x0cJXL ") {
+        let len = u32::from_be_bytes(bytes.split_off(..4)?.try_into().ok()?) as usize;
+        bytes = bytes.get(..len)?;
+    }
+    (!bytes.is_empty()).then_some((metadata, bytes))
+}
+
+struct Bits<'a>(&'a [u8], usize);
+impl Bits<'_> {
+    fn read(&mut self, n: usize) -> Option<i32> {
+        let mut value = 0;
+        for i in 0..n {
+            let b = self.0.get(self.1 / 8)?;
+            value |= i32::from((b >> (self.1 % 8)) & 1) << i;
+            self.1 += 1;
+        }
+        Some(value)
+    }
+
+    fn code(&mut self) -> Option<i32> {
+        match self.read(2)? {
+            2 => Some(2 + self.read(4)?),
+            3 => Some(18 + self.read(6)?),
+            v => Some(v),
+        }
+    }
+
+    fn coordinate(&mut self) -> Option<f64> {
+        let n = match self.read(2)? {
+            0 => self.read(19)?,
+            1 => 524288 + self.read(19)?,
+            2 => 1048576 + self.read(20)?,
+            _ => 2097152 + self.read(21)?,
+        };
+        Some(f64::from((n >> 1) ^ -(n & 1)) * 1e-6)
+    }
+}
+
+fn compact(encoding: &[u8]) -> Option<f32> {
+    let mut bits = Bits(encoding, 0);
+    if bits.read(1)? != 0 {
+        return Some(0.0);
+    }
+    if bits.read(1)? != 0 || bits.code()? != 0 {
+        return None;
+    }
+    if bits.code()? == 2 {
+        bits.coordinate()?;
+        bits.coordinate()?;
+    }
+    let id = bits.code()?;
+    let mut xy = [0.0; 6];
+    if id == 2 {
+        for v in &mut xy {
+            *v = bits.coordinate()?;
+        }
+    }
+    super::gamut(id, xy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn compact_primaries_and_malformed_boxes() {
+        assert_eq!(compact(&[1]), Some(0.0));
+        assert_eq!(compact(&[0x90, 0xc7, 0x0d]), Some(2.0));
+        assert_eq!(compact(&[0x90, 0xc9, 0x0d]), Some(1.0));
+        assert!(compact(&[0x90]).is_none());
+        assert!(payload(b"\0\0\0\x01jhgm").is_none());
+        assert!(payload(b"\0\0\0\x04jhgm").is_none());
+        assert!(parse(&[0, 0, 255]).is_none());
+    }
+}

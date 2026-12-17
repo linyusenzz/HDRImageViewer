@@ -1,8 +1,9 @@
 //! Gain metadata in the same log2 units as Rendering/Shaders/GainMap.hlsl.
+use crate::apple;
 use crate::decode::{Image, Pixels};
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -28,6 +29,7 @@ pub struct Metadata {
     pub params: [[f32; 4]; 5],
     pub headroom: [f32; 2],
     pub use_base: bool,
+    pub apple: bool,
     pub base_gamut: f32,
     pub alternate_gamut: f32,
     pub rec709: bool,
@@ -82,6 +84,7 @@ impl Metadata {
         Self {
             params,
             headroom,
+            apple: false,
             use_base: flags & 64 != 0,
             base_gamut: 0.0,
             alternate_gamut: 1.0,
@@ -148,6 +151,7 @@ impl Metadata {
         let mut result = Self {
             params,
             headroom,
+            apple: false,
             use_base: flag("UseBaseColorSpace", true),
             base_gamut: 0.0,
             alternate_gamut: 1.0,
@@ -170,10 +174,13 @@ impl Metadata {
 
 #[derive(Default)]
 struct Header {
-    candidate: bool,
+    apple: bool,
+    ratio: Option<f32>,
+    marked: bool,
     iso: Option<Metadata>,
     xmp: Option<Metadata>,
     gamut: Option<f32>,
+    rec709: bool,
 }
 
 fn read_byte(input: &mut impl Read) -> Option<u8> {
@@ -202,28 +209,36 @@ fn header(input: &mut impl Read) -> Option<Header> {
         input.read_exact(&mut data).ok()?;
         match id {
             0xda => return Some(h),
-            0xe1 if data.windows(12).any(|s| s == b"hdr-gain-map") => {
-                h.candidate = true;
-                h.xmp = h.xmp.or_else(|| Metadata::adobe(&data));
+            0xe1 if data.starts_with(b"Exif\0\0") => {
+                h.ratio = h.ratio.or_else(|| apple::maker(&data));
             }
-            0xe2 if data.starts_with(b"MPF\0") => h.candidate = true,
+            0xe1 => {
+                if data.windows(12).any(|s| s == b"hdr-gain-map") {
+                    h.marked = true;
+                    h.xmp = h.xmp.or_else(|| Metadata::adobe(&data));
+                }
+                if data
+                    .windows(apple::AUX.len())
+                    .any(|s| s.eq_ignore_ascii_case(apple::AUX))
+                    || data
+                        .windows(23)
+                        .any(|s| s.eq_ignore_ascii_case(b"apple.com/HDRGainMap/1."))
+                {
+                    h.apple = true;
+                    h.ratio = h.ratio.or_else(|| apple::xmp(&data));
+                }
+            }
             0xe2 if data.starts_with(b"ICC_PROFILE\0") => {
-                let tag = String::from_utf8_lossy(&data)
-                    .replace('\0', "")
-                    .to_ascii_lowercase();
-                h.gamut = if tag.contains("display p3") || tag.contains("dci-p3") {
-                    Some(1.0)
-                } else if tag.contains("2020") {
-                    Some(2.0)
-                } else if tag.contains("srgb") {
-                    Some(0.0)
-                } else {
-                    h.gamut
-                };
+                if data.get(12) == Some(&1)
+                    && let Some(color) = crate::color::icc(data.get(14..)?)
+                {
+                    h.gamut = Some(color.gamut);
+                    h.rec709 = color.transfer == 1.0;
+                }
             }
             0xe2 => {
                 if let Some(raw) = data.strip_prefix(b"urn:iso:std:iso:ts:21496:-1\0") {
-                    h.candidate = true;
+                    h.marked = true;
                     h.iso = h.iso.or_else(|| Metadata::iso(raw));
                 }
             }
@@ -244,6 +259,7 @@ fn scan_end(input: &mut impl BufRead) -> Option<()> {
         }
         match id {
             0xd9 => return Some(()),
+            0xd8 => return None, // truncated scan must not consume the next JPEG
             0 | 0xd0..=0xd7 => {}
             _ => {
                 let len =
@@ -259,38 +275,65 @@ fn scan_end(input: &mut impl BufRead) -> Option<()> {
 }
 
 pub fn jpeg(path: &Path) -> Option<(Metadata, Vec<u8>)> {
+    jpeg_pair(BufReader::new(File::open(path).ok()?))
+}
+
+fn jpeg_pair(mut file: impl BufRead + Seek) -> Option<(Metadata, Vec<u8>)> {
     const MAX: u64 = 128 * 1024 * 1024;
-    let mut file = BufReader::new(File::open(path).ok()?);
     let base = header(&mut file)?;
-    if !base.candidate {
-        return None;
-    }
-    let mut limited = (&mut file).take(MAX);
-    scan_end(&mut limited)?;
-    for _ in 0..4 {
-        // JPEG multi-picture files can include a preview before the gain map.
-        let mut marker = read_byte(&mut limited)?;
+    let origin = file.stream_position().ok()?;
+    let mut input = (&mut file).take(MAX);
+    scan_end(&mut input)?;
+    let mut fallback = None;
+    let mut selected = None;
+    // An appended preview may itself carry a version-only XMP. Prefer
+    // explicit reconstruction metadata and accept only a unique unmarked
+    // image when the metadata lives on the primary.
+    for index in 0..32 {
+        let Some(mut marker) = read_byte(&mut input) else {
+            break;
+        };
         while marker == 0 {
-            marker = read_byte(&mut limited)?;
+            marker = read_byte(&mut input)?;
         }
-        if marker != 0xff || read_byte(&mut limited)? != 0xd8 {
-            return None;
+        if marker != 0xff || read_byte(&mut input)? != 0xd8 {
+            break;
         }
-        let start = limited.limit() + 2;
-        let mut stream = std::io::Cursor::new([0xff, 0xd8]).chain(&mut limited);
+        let start = MAX - input.limit() - 2;
+        let mut stream = std::io::Cursor::new([0xff, 0xd8]).chain(&mut input);
         let gain = header(&mut stream)?;
         scan_end(&mut stream)?;
-        if let Some(mut metadata) = gain.iso.or(gain.xmp).or(base.iso).or(base.xmp) {
-            metadata.base_gamut = base.gamut.unwrap_or(0.0);
-            metadata.alternate_gamut = gain.gamut.unwrap_or(1.0);
-            let size = start - limited.limit();
-            file.seek_relative(-(size as i64)).ok()?;
-            let mut data = vec![0; size as usize];
-            file.read_exact(&mut data).ok()?;
-            return Some((metadata, data));
+        let span = (start, MAX - input.limit() - start, gain.gamut);
+        if let Some(meta) = gain.iso.or(gain.xmp).or_else(|| {
+            gain.apple
+                .then(|| apple::metadata(base.ratio.or(gain.ratio).unwrap_or(2.0)))
+        }) {
+            selected = Some((span, meta));
+            break;
+        }
+        if index == 0 || gain.marked {
+            fallback = Some((span, gain.marked));
+        } else if !fallback.is_some_and(|(_, marked)| marked) {
+            fallback = None;
         }
     }
-    None
+    let ((start, size, gamut), mut meta) = selected.or_else(|| {
+        let (span, _) = fallback?;
+        Some((
+            span,
+            base.iso.or(base.xmp).or_else(|| {
+                base.apple
+                    .then(|| apple::metadata(base.ratio.unwrap_or(2.0)))
+            })?,
+        ))
+    })?;
+    meta.base_gamut = base.gamut.unwrap_or(0.0);
+    meta.rec709 = base.rec709;
+    meta.alternate_gamut = gamut.unwrap_or(1.0);
+    file.seek(SeekFrom::Start(origin + start)).ok()?;
+    let mut data = vec![0; size as usize];
+    file.read_exact(&mut data).ok()?;
+    Some((meta, data))
 }
 
 #[cfg(test)]
@@ -340,6 +383,33 @@ mod tests {
                 .replace("Gamma=\"2\"", &format!("Gamma=\"{value}\""));
             assert!(Metadata::adobe(invalid.as_bytes()).is_none());
         }
+    }
+
+    #[test]
+    fn select_marked_apple_map_after_preview_and_reject_ambiguous_fallback() {
+        fn jpeg(packet: &[u8]) -> Vec<u8> {
+            let mut data = vec![0xff, 0xd8, 0xff, 0xe1];
+            data.extend(((packet.len() + 2) as u16).to_be_bytes());
+            data.extend(packet);
+            data.extend([0xff, 0xda, 0, 2, 1, 0xff, 0xd9]);
+            data
+        }
+        let empty = jpeg(b"");
+        let apple =
+            jpeg(br#"<x xmlns:a="http://ns.apple.com/HDRGainMap/1.0/" a:HDRGainMapHeadroom="4"/>"#);
+        let join = |images: &[&[u8]]| jpeg_pair(std::io::Cursor::new(images.concat()));
+        let (meta, bytes) = join(&[&empty, &empty, &apple]).unwrap();
+        assert!(meta.apple);
+        assert_eq!(meta.headroom, [0.0, 2.0]);
+        assert_eq!(bytes, apple);
+        assert!(join(&[&apple, &empty]).is_some());
+        assert!(join(&[&apple, &empty, &empty]).is_none());
+        assert!(join(&[&empty[..empty.len() - 2], &apple]).is_none());
+        let marked =
+            jpeg(br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:Version="1.0"/>"#);
+        let real =
+            jpeg(br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:GainMapMax="3"/>"#);
+        assert_eq!(join(&[&real, &marked, &real]).unwrap().1, real);
     }
 
     #[test]

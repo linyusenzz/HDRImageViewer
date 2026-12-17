@@ -1,6 +1,6 @@
 # HDR Image Viewer · Rust 预览版
 
-这一分支保留仓库根目录的 C# 1.0.50，独立运行的 Rust 查看器在 `rust/` 下。它使用 Windows Reactor 0.101.0、WinUI 3、D3D11 和 FP16 scRGB 交换链。当前目标是验证原生解码到 HDR 显示的路径。
+这一分支保留仓库根目录的 C# 1.0.50，独立运行的 Rust 查看器在 `rust/` 下。它使用 Windows Reactor 0.101.0、WinUI 3、D3D11 和 FP16 scRGB 交换链。[正式版功能对照](PARITY.md)列出当前已验证的能力、限制和待迁移项。
 
 ## 在 Windows x64 上运行
 
@@ -13,7 +13,8 @@
 
 指定 Cargo 目标目录时以脚本输出的路径为准。可将图片路径作为第一个参数传入，也可以拖入文件或按 Ctrl+O。左右方向键或 Page Up / Page Down 翻图，+ 和 - 缩放，放大后按住左键平移。双击图片或按 0 适应窗口，倍数相对于适应窗口的尺寸。打开带增益图的图片时，按 **G** 或点击底部的模式按钮，依次切换 HDR、SDR 和增益图。
 
-- HEIF、HEIC 和 AVIF 使用现有的 `external/encoders/x64` 解码组件。缺少时按照[编解码器说明](../docs/CODEC_UPGRADE_2026-10.md)恢复。仅测试 WIC 或 Radiance 可使用 `-SkipCodecs` 跳过复制。运行时保留 EXE 旁的 `encoders/x64` 目录。
+- HEIF、HEIC、AVIF 和 JPEG XL 使用现有的 `external/encoders/x64` 解码组件。缺少时按照[编解码器说明](../docs/CODEC_UPGRADE_2026-10.md)恢复。仅测试 WIC 或 Radiance 可使用 `-SkipCodecs` 跳过复制。运行时保留 EXE 旁的 `encoders/x64` 目录。
+- OpenEXR 复用[项目的原生库](../native/HdrImageViewer.Native/README.md)。先生成 x64 Release 版本，再运行 Rust 构建脚本。找不到该库时脚本会提示，其他格式仍可使用。
 - 仓库包含预编译的着色器。修改 `shaders/Heif.hlsl` 或共享 `Rendering/Shaders/GainMap.hlsl` 后，使用 `.\rust\build.ps1 -CompileShader` 重新生成 HEIF 和增益图着色器。共享顶点和基础图像着色器沿用 `eng/CompileShaders.ps1`。
 - 这是一份本地开发构建。编解码器的来源及许可见[项目声明](../THIRD_PARTY_NOTICES.md)。
 
@@ -22,11 +23,13 @@
 1. 后台线程用 libheif 解码主图，由 `Plane` 独占解码结果，同时保留真实行跨度、位深和 NCLX 色彩信息。单边上限 16384 像素，单个解码像素缓冲上限 1 GiB。
 2. D3D11 从原生缓冲直接初始化不可变纹理。上传仍需 CPU 到 GPU 的传输。应用无需额外分配一份 CPU 全图和一份 CPU 预览图。纹理创建完成后即可释放原生图像。
 3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩小时按线性光和透明度做面积平均，极端缩小时每个目标像素最多采样 8 × 8 个点。放大和平移复用同一张全尺寸纹理。
-4. 普通 JPEG、PNG、BMP、TIFF 和 GIF 走 WIC SDR 路径，动图只读首帧。JPEG XR 通过 WIC 转到浮点，Radiance RGBE / XYZE 由 Rust 解码。
-5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
-6. 后台按翻图方向优先预加载相邻图片，最多保留前后各一张。缓存按路径、文件大小和修改时间校验，跳过隐藏、脱机和标有按需下载属性的条目。相邻纹理的预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
+4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息，保留 16 位样本，浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
+5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
+6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。Radiance RGBE / XYZE 由 Rust 解码。
+7. 后台按翻图方向优先预加载相邻图片，最多保留前后各一张。缓存按路径、文件大小和修改时间校验，跳过隐藏、脱机和标有按需下载属性的条目。相邻纹理的预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
+8. WIC 高位深和 JPEG XL 路径可在同一窗口内复用一块 16 位 CPU 缓冲，最大 128 MiB。只有纹理上传成功后才归还缓冲，空闲约 2 秒后释放。
 
-目前优先显示 PQ / HLG 主图。暂不处理 Apple 私有增益图，无法解析增益图时保留主图。HEIF 增益图的备用色域暂按 Display P3 处理，JPEG 的 ICC 识别仅覆盖部分常见配置。尚未迁移显示器自适应映射、完整 ICC 支持、动态照片、JXL、EXR、缩略图带和导出。当前以 scRGB 1.0 对应 80 nit、HLG 参考峰值 1000 nit 处理，未校准物理显示器。
+目前优先显示 PQ / HLG 主图，无法解析增益图时保留主图。HEIF 增益图的备用色域暂按 Display P3 处理。当前以 scRGB 1.0 对应 80 nit、HLG 参考峰值 1000 nit 处理，未校准物理显示器。
 
 ## 验证
 
@@ -47,16 +50,19 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml native_pl
 增益图测试使用 C# 集成测试生成的 `codecs` 目录，其中四张 HEIF 系列样图已有对应的 libultrahdr 浮点参考文件。以下命令为另外三张 JPEG 生成同样格式的参考文件。测试按集成测试的采样网格回读 scRGB 帧，分别换算至线性 Display P3 和 BT.2020，对照阈值为相对均方根误差 2.5%。本机 7 张样图结果为 0.176% 至 0.459%。
 
 ```powershell
+$env:HDR_VIEWER_INTEGRATION = (Resolve-Path '.\artifacts\integration-1.0.50').Path
 $env:HDR_VIEWER_GAIN_SAMPLES = (Resolve-Path '.\artifacts\integration-1.0.50\codecs').Path
 foreach ($name in 'ultrahdr-Rgb.jpg', 'ultrahdr-Monochrome.jpg', 'alternate.jpg') {
     $jpeg = Join-Path $env:HDR_VIEWER_GAIN_SAMPLES $name
     & .\external\encoders\x64\ultrahdr_app.exe -m 1 -j $jpeg -o 0 -O 4 -z "$jpeg.reference.raw"
     if ($LASTEXITCODE -ne 0) { throw "生成参考文件失败 $jpeg" }
 }
-cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml gpu_gain_reconstruction -- --ignored --nocapture
+cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --include-ignored --nocapture --test-threads=1
 ```
 
 ### 本机对照结果
+
+下面保留最初的 HEIF 预览对照。含 JPEG XL、PNG、EXR 以及复用缓冲后的两轮全尺寸对照见[最新测试结果](PARITY.md#解码和上传性能)。
 
 Ryzen 7 9850X3D、RTX 5080，两张 4000 × 3000 合成测试图，每种预热 3 次后交替测量 15 次。下表是从开始解码到 D3D11 纹理及视图创建完成的 CPU 端耗时中位数。C# 基准调用 1.0.50 发布程序集的 `DecodeDocumentAsync`，使用预先探测的文档，再通过 Vortice 创建同格式不可变纹理。两端使用相同的 libheif。未计入启动、UI 排队、实际绘制、GPU 完成或屏幕刷新。
 

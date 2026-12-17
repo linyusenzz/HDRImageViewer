@@ -1,6 +1,14 @@
 // Reuse the viewer's transfer functions, gamut transforms and filtering.
 #include "../../Rendering/Shaders/GainMap.hlsl"
 
+// Keep scene-linear half-float highlights and negative gamut components.
+float4 DecodeStorage(float4 rgba)
+{
+    if (SourceEncoding.x > 3.5f)
+        return float4(SanitizeFinite3(rgba.rgb), saturate(rgba.a));
+    return saturate(rgba * ViewerTools.w);
+}
+
 // Average radiance, not PQ/HLG code values. For example a one-pixel white
 // highlight on black should preserve its share of the total light. Cover
 // partial edge texels exactly and bound work for extreme zoom-out.
@@ -23,7 +31,7 @@ float4 AreaSample(float2 uv, float2 dimensions, float2 footprint)
             float2 a = max(start, lower);
             float2 b = min(end, lower + stepSize);
             int2 texel = int2((a + b) * 0.5f);
-            float4 sample = saturate(PrimaryTexture.Load(int3(texel, 0)) * ViewerTools.w);
+            float4 sample = DecodeStorage(PrimaryTexture.Load(int3(texel, 0)));
             float2 size = max(b - a, 0.0f);
             accum += float4(DecodeBaseImageSample(sample.rgb), 1.0f) * (sample.a * size.x * size.y);
         }
@@ -53,6 +61,6 @@ float4 HeifPSMain(VertexOutput input) : SV_TARGET
 
     // libheif stores 10/12-bit samples in the low bits of 16-bit words.
     // UNORM divides by 65535. Normalize to the actual code range on the GPU.
-    rgba = saturate(rgba * ViewerTools.w);
+    rgba = DecodeStorage(rgba);
     return ApplyViewerTools(DecodeBaseImageSample(rgba.rgb), rgba.a, input.TexCoord, input.Position.xy);
 }

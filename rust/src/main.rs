@@ -1,12 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apple;
 #[cfg(test)]
 mod bench;
 mod cache;
+mod color;
 mod decode;
+mod exr;
 mod files;
 mod gain;
 mod heif;
+mod jxl;
+mod native;
 mod renderer;
 mod viewer;
 
