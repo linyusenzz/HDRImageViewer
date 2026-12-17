@@ -28,6 +28,10 @@ if (!$version) { throw 'Missing package version.' }
 foreach ($doc in 'LICENSE','THIRD_PARTY_NOTICES.md') {
     Copy-Item -LiteralPath (Join-Path $repo $doc) -Destination $stage
 }
+$observer = Join-Path $repo 'Rendering\Data'
+$notice = Get-Content -LiteralPath (Join-Path $observer 'NOTICE.md') -Raw
+$notice.Replace('at 5 nm intervals', 'at 1 nm intervals') |
+    Set-Content -LiteralPath (Join-Path $stage 'CIE-NOTICE.md') -Encoding utf8
 Copy-Item -LiteralPath (Join-Path $repo 'external\encoders\x64\licenses') -Destination $codecDir -Recurse
 $notices = foreach ($package in $metadata.packages | Where-Object source | Sort-Object name,version) {
     $name = "$($package.name)-$($package.version)"

@@ -1122,7 +1122,7 @@ impl Component for Viewer {
         let move_sender = ctx.sender();
         let sampler = self
             .tools
-            .sampler(self.inspector_visible() && self.tab == 1, ctx);
+            .sampler(self.inspector_visible() && self.tab != 0, ctx);
         let nav = ctx.sender();
         let canvas = Border::new()
             .on_preview_key_down(RoutedCallback::new(move |key| {

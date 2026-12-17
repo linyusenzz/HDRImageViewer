@@ -1,5 +1,6 @@
 //! Use the same clean, display-mapped scRGB pass for the heatmap and
 //! measurements. Ordinary viewing never allocates analysis render targets.
+pub mod gamut;
 use super::*;
 use std::sync::Arc;
 use windows::Win32::Foundation::E_OUTOFMEMORY;
@@ -112,7 +113,11 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn capture(&self, zoom: f32) -> WinResult<Pending> {
+    pub fn capture(
+        &self,
+        zoom: f32,
+        comparison: Option<crate::settings::Mode>,
+    ) -> WinResult<Pending> {
         let texture = self.texture.as_ref().ok_or(E_POINTER)?;
         // Bound each allocation at 128 MiB. Larger desktops can still render.
         if self.size.0 as u64 * self.size.1 as u64 > 16 * 1024 * 1024 {
@@ -124,7 +129,26 @@ impl Renderer {
             let target =
                 created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
             self.context.ClearRenderTargetView(&target, &[0.; 4]);
-            self.draw_scene(zoom, &target, true);
+            if let Some(mode) = comparison {
+                // Isolate the pair from split, heatmap and preview gamut clipping.
+                let mut controls = self.controls;
+                controls.prefs.mode = mode;
+                controls.prefs.clip = false;
+                self.render_to(
+                    &target,
+                    texture,
+                    Scene {
+                        size: self.size,
+                        layout: self.layout(texture, zoom),
+                        controls,
+                        split: None,
+                        clean: true,
+                        export: None,
+                    },
+                );
+            } else {
+                self.draw_scene(zoom, &target, true);
+            }
             self.context.CopyResource(&staging, &buffer);
             self.context.Flush();
         }
@@ -177,7 +201,8 @@ pub struct Snapshot {
     pub count: u32,
     pub histogram: Arc<[u8]>,
     pub gamut: Arc<[u8]>,
-    pub physical: u32,
+    pub distribution: gamut::Distribution,
+    layers: gamut::Layers,
     frame: Frame,
 }
 
@@ -198,13 +223,29 @@ impl Frame {
         ]
     }
 
-    pub fn measure(self, cancelled: impl Fn() -> bool) -> Option<Snapshot> {
+    pub fn distribution(self, cancelled: impl Fn() -> bool) -> Option<gamut::Distribution> {
+        let mut d = gamut::Distribution::new();
+        let [left, top, right, bottom] = self.bounds();
+        let lut = samples::half_table();
+        for y in top..bottom {
+            if cancelled() {
+                return None;
+            }
+            let start = y * self.size.0 as usize;
+            for &[r, g, b, _] in &self.pixels[start + left..start + right] {
+                let rgb = [r, g, b].map(|v| lut[v as usize]);
+                d.add(rgb, nits(rgb));
+            }
+        }
+        Some(d)
+    }
+
+    pub fn measure(self, layers: gamut::Layers, cancelled: impl Fn() -> bool) -> Option<Snapshot> {
         let mut mean = 0.;
         let mut peak = 0f32;
         let mut histogram = [0u32; 64];
         let mut channels = [[0u32; 256]; 3];
-        let mut density = vec![0u32; SIDE * SIDE];
-        let mut physical = 0;
+        let mut distribution = gamut::Distribution::new();
         let [left, top, right, bottom] = self.bounds();
         let count = ((right - left) * (bottom - top)) as u32;
         let lut = samples::half_table();
@@ -236,30 +277,30 @@ impl Frame {
                 for (channel, v) in channels.iter_mut().zip([r, g, b]) {
                     channel[bins[v as usize] as usize] += 1;
                 }
-                let [r, g, b] = rgb;
-                let x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b;
-                let z = 0.0193339 * r + 0.119192 * g + 0.9503041 * b;
-                let total = x + value / 80. + z;
-                if x >= 0. && z >= 0. && value > 0. && total > 0. {
-                    let (ix, iy) = xy(x / total, value / 80. / total);
-                    density[iy * SIDE + ix] += 1;
-                    physical += 1;
-                }
+                distribution.add(rgb, value);
             }
         }
         Some(Snapshot {
             mean: mean / count.max(1) as f64,
             peak,
             count,
-            physical,
             histogram: histogram_plot(histogram, channels),
-            gamut: gamut_plot(&density),
+            gamut: distribution.draw(layers),
+            layers,
+            distribution,
             frame: self,
         })
     }
 }
 
 impl Snapshot {
+    pub fn set_layers(&mut self, layers: gamut::Layers) {
+        if layers != self.layers {
+            self.gamut = self.distribution.draw(layers);
+            self.layers = layers;
+        }
+    }
+
     pub fn sample(&self, u: f64, v: f64) -> Option<([usize; 2], [f32; 3], f32)> {
         let [l, t, r, b] = self.frame.bounds();
         let (w, h) = self.frame.size;
@@ -312,51 +353,6 @@ fn histogram_plot(luma: [u32; 64], channels: [[u32; 256]; 3]) -> Arc<[u8]> {
     )
 }
 
-const SIDE: usize = 384;
-fn xy(x: f32, y: f32) -> (usize, usize) {
-    let coord = |v: f32| (v.clamp(0., 1.) * (SIDE - 1) as f32).round() as usize;
-    (coord(x / 0.9), coord(1. - y / 0.9))
-}
-fn gamut_plot(density: &[u32]) -> Arc<[u8]> {
-    let peak = (1. + *density.iter().max().unwrap() as f32).ln().max(1.);
-    let mut pixels: Vec<_> = density
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| {
-            let grid = if (i % SIDE).is_multiple_of(43) || (i / SIDE).is_multiple_of(43) {
-                56
-            } else {
-                29
-            };
-            if n == 0 {
-                [grid; 3]
-            } else {
-                let t = (1. + n as f32).ln() / peak;
-                [255, (151. + 104. * t) as u8, (60. + 195. * t) as u8]
-            }
-        })
-        .collect();
-    for (r, g, b, color) in [
-        ((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), [218, 221, 227]),
-        ((0.68, 0.32), (0.265, 0.69), (0.15, 0.06), [55, 207, 240]),
-        (
-            (0.708, 0.292),
-            (0.17, 0.797),
-            (0.131, 0.046),
-            [90, 225, 130],
-        ),
-    ] {
-        for (a, b) in [(r, g), (g, b), (b, r)] {
-            for step in 0..=SIDE * 2 {
-                let t = step as f32 / (SIDE * 2) as f32;
-                let (x, y) = xy(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-                pixels[y * SIDE + x] = color;
-            }
-        }
-    }
-    plot(SIDE, SIDE, pixels)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,9 +365,9 @@ mod tests {
             layout: [0.5, 1., 0.25, 0.],
             white: 2.,
         };
-        let result = frame.measure(|| false).unwrap();
+        let result = frame.measure(Default::default(), || false).unwrap();
         assert_eq!(result.count, 2);
-        assert_eq!(result.physical, 1);
+        assert_eq!(result.distribution.counts(0).physical, 1);
         assert_eq!(result.mean, 80.);
         assert_eq!(result.peak, 160.);
         assert!(result.sample(0.0, 0.5).is_none());

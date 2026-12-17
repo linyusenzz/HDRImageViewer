@@ -58,6 +58,21 @@ try {
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
     Invoke-ViewerInput invoke FilmstripItem1
     Assert-ViewerText 'FolderPositionText Text "1 / 2"'
+    Invoke-ViewerInput invoke InspectorGamutTab
+    Assert-ViewerText 'GamutComparisonToggle'
+    Invoke-ViewerInput invoke GamutComparisonToggle
+    Assert-ViewerText '有效色度样本：SDR'
+    Assert-ViewerText 'GamutOverlayImage'
+    Invoke-ViewerInput invoke GamutSdrLayerToggle
+    Assert-ViewerText 'GamutSdrLayerToggle Button "SDR" [off]'
+    Invoke-ViewerInput invoke GamutSdrLayerToggle
+    Invoke-ViewerInput invoke GamutAlternateLayerToggle
+    Assert-ViewerText 'GamutAlternateLayerToggle Button "HDR" [off]'
+    Invoke-ViewerInput invoke GamutAlternateLayerToggle
+    Invoke-ViewerInput invoke GamutComparisonToggle
+    Assert-ViewerText 'ChromaticitySampleText'
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Assert-ViewerText 'GamutOverlayImage' -Absent
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x42'
     Assert-ViewerText 'ImageFilmstrip' -Absent
     Invoke-ViewerInput invoke FilmstripToggleButton
@@ -114,6 +129,19 @@ try {
     Assert-ViewerText 'ComparisonDivider' -Absent
     Invoke-ViewerInput invoke InspectorGamutTab
     Assert-ViewerText 'CIE 1931 xy 色度图'
+    Assert-ViewerText '可实现色度'
+    Invoke-ViewerInput hover '图片查看区'
+    Assert-ViewerText 'BT.2020 内'
+    Invoke-ViewerInput invoke GamutDarkFilter
+    Start-Sleep -Milliseconds 600
+    Invoke-ViewerInput invoke '1 nit' --type ListItem
+    Assert-ViewerText '忽略低于此亮度的像素 · 1 nit'
+    Invoke-ViewerInput invoke GamutNonPhysicalToggle
+    Assert-ViewerText '显示非物理色度" [off]'
+    Invoke-ViewerInput invoke P3BoundaryToggle
+    Assert-ViewerText '显示 Display P3 色域边界" [off]'
+    Invoke-ViewerInput invoke P3BoundaryToggle
+    Invoke-ViewerInput invoke GamutNonPhysicalToggle
     Invoke-ViewerInput invoke InspectorAnalysisTab
     Assert-ViewerText 'AnalysisSummary'
     Invoke-ViewerInput hover '图片查看区'

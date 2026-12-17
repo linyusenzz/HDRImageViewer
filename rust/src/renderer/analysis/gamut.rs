@@ -1,0 +1,440 @@
+//! CIE 1931 xy, matching Rendering/ChromaticityDiagram.cs. The observer
+//! data and derived diagram are CC BY-SA 4.0. See Rendering/Data/NOTICE.md.
+use super::plot;
+use std::sync::{Arc, OnceLock};
+
+pub const SDR: [u8; 3] = [80, 210, 235];
+pub const HDR: [u8; 3] = [255, 165, 75];
+pub const OVERLAP: [u8; 3] = [190, 198, 205];
+
+const W: usize = 320;
+const H: usize = 360;
+const MAX: [f32; 2] = [0.8, 0.9];
+const STEP: f32 = MAX[0] / W as f32;
+const TOLERANCE: f32 = STEP / 2.;
+pub const THRESHOLDS: [f32; 4] = [0., 0.01, 0.1, 1.];
+pub const PRIMARIES: [[Point; 3]; 3] = [
+    [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]],
+    [[0.68, 0.32], [0.265, 0.69], [0.15, 0.06]],
+    [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],
+];
+type Point = [f32; 2];
+type Edge = [Point; 2];
+
+pub fn chromaticity(rgb: [f32; 3]) -> Option<Point> {
+    let [r, g, b] = rgb.map(f64::from);
+    // Retain extended scRGB values, including negative channels.
+    let x = 0.4123907992659595 * r + 0.357584339383878 * g + 0.1804807884018343 * b;
+    let y = 0.2126390058715104 * r + 0.7151686787677559 * g + 0.0721923153607337 * b;
+    let z = 0.0193308187155919 * r + 0.1191947797946259 * g + 0.9505321522496606 * b;
+    let sum = x + y + z;
+    (sum > 1e-10 && sum.is_finite() && y > 1e-10).then(|| [(x / sum) as f32, (y / sum) as f32])
+}
+
+fn bin([x, y]: Point) -> Option<usize> {
+    if !(0.0..=MAX[0]).contains(&x) || !(0.0..=MAX[1]).contains(&y) {
+        return None;
+    }
+    let bx = ((x / MAX[0] * W as f32) as usize).min(W - 1);
+    let by = ((y / MAX[1] * H as f32) as usize).min(H - 1);
+    Some(by * W + bx)
+}
+
+fn edges(points: &[Point]) -> impl Iterator<Item = Edge> + '_ {
+    points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(&a, &b)| [a, b])
+}
+
+// A horizontal ray tests only segments crossing this scanline. The row
+// index also includes segments within a half-bin of either row boundary.
+fn locate([x, y]: Point, candidates: &[Edge]) -> (bool, f32) {
+    let mut inside = false;
+    let mut distance = f32::INFINITY;
+    for &[[ax, ay], [bx, by]] in candidates {
+        if (ay > y) != (by > y) && x < (ax - bx) * (y - by) / (ay - by) + bx {
+            inside = !inside;
+        }
+        let dx = bx - ax;
+        let dy = by - ay;
+        let length = dx * dx + dy * dy;
+        let t = if length > 0. {
+            (((x - ax) * dx + (y - ay) * dy) / length).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let ex = x - (ax + t * dx);
+        let ey = y - (ay + t * dy);
+        distance = distance.min(ex * ex + ey * ey);
+    }
+    (inside, distance)
+}
+
+struct Diagram {
+    rows: Vec<Vec<Edge>>,
+    cells: Vec<i8>,
+    background: Vec<[u8; 3]>,
+    locus: Vec<Point>,
+}
+fn diagram() -> &'static Diagram {
+    static DIAGRAM: OnceLock<Diagram> = OnceLock::new();
+    DIAGRAM.get_or_init(Diagram::new)
+}
+impl Diagram {
+    fn new() -> Self {
+        let locus: Vec<_> = include_str!("../../../../Rendering/Data/CIE_xyz_1931_2deg.csv")
+            .lines()
+            .filter_map(|line| {
+                let mut values = line.split(',');
+                let nm = values.next()?.parse::<usize>().unwrap();
+                if !(380..=700).contains(&nm) {
+                    return None;
+                }
+                let [x, y, z] =
+                    std::array::from_fn(|_| values.next().unwrap().parse::<f64>().unwrap());
+                let sum = x + y + z;
+                Some([(x / sum) as f32, (y / sum) as f32])
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(H);
+        let mut cells = Vec::with_capacity(W * H);
+        let mut background = Vec::with_capacity(W * H);
+        let margin = TOLERANCE + STEP * std::f32::consts::FRAC_1_SQRT_2 + 1e-6;
+        for j in 0..H {
+            let y = (j as f32 + 0.5) * STEP;
+            let candidates: Vec<_> = edges(&locus)
+                .filter(|&[[_, ay], [_, by]]| ay.min(by) <= y + margin && ay.max(by) >= y - margin)
+                .collect();
+            for i in 0..W {
+                let x = (i as f32 + 0.5) * STEP;
+                let (inside, distance) = locate([x, y], &candidates);
+                cells.push(if distance <= margin * margin {
+                    0
+                } else if inside {
+                    1
+                } else {
+                    -1
+                });
+                let grid = if i % 40 == 0 || j % 40 == 0 { 48 } else { 25 };
+                background.push(if inside {
+                    illustration(x, y, grid)
+                } else {
+                    [grid; 3]
+                });
+            }
+            rows.push(candidates);
+        }
+        Self {
+            rows,
+            cells,
+            background,
+            locus,
+        }
+    }
+    fn physical(&self, p: Point, index: usize) -> bool {
+        match self.cells[index] {
+            0 => {
+                let (inside, distance) = locate(p, &self.rows[index / W]);
+                inside || distance <= TOLERANCE * TOLERANCE
+            }
+            class => class > 0,
+        }
+    }
+}
+
+fn illustration(x: f32, y: f32, grid: u8) -> [u8; 3] {
+    let z = 1. - x - y;
+    let rgb = [
+        3.24097 * x - 1.5373832 * y - 0.49861076 * z,
+        -0.96924365 * x + 1.8759675 * y + 0.04155506 * z,
+        0.05563008 * x - 0.20397696 * y + 1.0569715 * z,
+    ];
+    let scale = rgb.into_iter().fold(0.00001, f32::max);
+    rgb.map(|v| {
+        let c = v.max(0.) / scale;
+        let encoded = if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1. / 2.4) - 0.055
+        };
+        grid + (encoded * 48.) as u8
+    })
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Counts {
+    pub physical: u32,
+    pub non_physical: u32,
+    pub outside: u32,
+    pub invalid: u32,
+    pub dark: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layers {
+    pub filter: usize,
+    pub non_physical: bool,
+    pub outlines: [bool; 3],
+    pub sources: [bool; 2],
+}
+impl Default for Layers {
+    fn default() -> Self {
+        Self {
+            filter: 0,
+            non_physical: true,
+            outlines: [true; 3],
+            sources: [true; 2],
+        }
+    }
+}
+
+pub struct Distribution {
+    bins: Vec<[u32; 4]>,
+    crosses: Vec<u8>,
+    counts: [Counts; 4],
+    non_finite: u32,
+    diagram: &'static Diagram,
+}
+
+impl Distribution {
+    pub(super) fn new() -> Self {
+        Self {
+            bins: vec![[0; 4]; W * H],
+            crosses: vec![0; W * H],
+            counts: Default::default(),
+            non_finite: 0,
+            diagram: diagram(),
+        }
+    }
+    // Store disjoint luminance bands. Filtering only needs a new plot,
+    // never another GPU readback, frame scan, or histogram calculation.
+    pub(super) fn add(&mut self, rgb: [f32; 3], nits: f32) {
+        if !rgb.iter().all(|v| v.is_finite()) {
+            self.non_finite += 1;
+            return;
+        }
+        let band = usize::from(nits >= THRESHOLDS[1])
+            + usize::from(nits >= THRESHOLDS[2])
+            + usize::from(nits >= THRESHOLDS[3]);
+        let counts = &mut self.counts[band];
+        let Some(p) = chromaticity(rgb) else {
+            counts.invalid += 1;
+            return;
+        };
+        if let Some(i) = bin(p) {
+            if self.diagram.physical(p, i) {
+                self.bins[i][band] += 1;
+                counts.physical += 1;
+                return;
+            }
+            self.crosses[i] |= 1 << band;
+        } else {
+            counts.outside += 1;
+        }
+        counts.non_physical += 1;
+    }
+    pub fn counts(&self, filter: usize) -> Counts {
+        let mut c = Counts {
+            invalid: self.non_finite,
+            ..Default::default()
+        };
+        for (i, b) in self.counts.iter().enumerate() {
+            if i < filter {
+                c.dark += b.invalid + b.non_physical + b.physical;
+                continue;
+            }
+            c.invalid += b.invalid;
+            c.physical += b.physical;
+            c.non_physical += b.non_physical;
+            c.outside += b.outside;
+        }
+        c
+    }
+    pub fn draw(&self, layers: Layers) -> Arc<[u8]> {
+        self.plot(layers, None)
+    }
+
+    pub fn plot(&self, layers: Layers, alternate: Option<&Self>) -> Arc<[u8]> {
+        let mut pixels = self.diagram.background.clone();
+        let density = |b: &[u32; 4]| b[layers.filter..].iter().sum::<u32>();
+        let peak = (1.0
+            + self
+                .bins
+                .iter()
+                .chain(alternate.into_iter().flat_map(|d| &d.bins))
+                .map(density)
+                .max()
+                .unwrap_or_default() as f32)
+            .ln()
+            .max(1.);
+        for (i, (pixel, b)) in pixels.iter_mut().zip(&self.bins).enumerate() {
+            let n = density(b);
+            if let Some(other) = alternate {
+                let a = if layers.sources[0] { n } else { 0 };
+                let b = if layers.sources[1] {
+                    density(&other.bins[i])
+                } else {
+                    0
+                };
+                let color = match (a, b) {
+                    (0, 0) => continue,
+                    (_, 0) => SDR,
+                    (0, _) => HDR,
+                    _ => OVERLAP,
+                };
+                let alpha = (48. + 192. * ((1. + a.max(b) as f32).ln() / peak).powf(0.65)) / 255.;
+                for (out, c) in pixel.iter_mut().zip(color) {
+                    *out = (*out as f32 * (1. - alpha) + c as f32 * alpha) as u8;
+                }
+            } else if n > 0 {
+                let t = (1. + n as f32).ln() / peak;
+                *pixel = [255, (151. + 104. * t) as u8, (60. + 195. * t) as u8];
+            }
+        }
+        let mut outline = |points: &[Point], color| {
+            for [[x, y], [u, v]] in edges(points) {
+                let steps = (((x - u).abs().max((y - v).abs()) / STEP) * 2.)
+                    .ceil()
+                    .max(1.) as usize;
+                for k in 0..=steps {
+                    let t = k as f32 / steps as f32;
+                    if let Some(i) = bin([x + t * (u - x), y + t * (v - y)]) {
+                        pixels[i] = color;
+                    }
+                }
+            }
+        };
+        outline(&self.diagram.locus, [163, 170, 181]);
+        for ((show, points), color) in layers.outlines.into_iter().zip(&PRIMARIES).zip([
+            [218, 221, 227],
+            [55, 207, 240],
+            [90, 225, 130],
+        ]) {
+            if show {
+                outline(points, color);
+            }
+        }
+        if layers.non_physical {
+            for (i, &bits) in self.crosses.iter().enumerate() {
+                let mut bits = if alternate.is_none() || layers.sources[0] {
+                    bits
+                } else {
+                    0
+                };
+                if let Some(other) = alternate
+                    && layers.sources[1]
+                {
+                    bits |= other.crosses[i];
+                }
+                if bits >> layers.filter == 0 {
+                    continue;
+                }
+                for offset in -2isize..=2 {
+                    for dx in [offset, -offset] {
+                        if let (Some(x), Some(y)) = (
+                            (i % W).checked_add_signed(dx),
+                            (i / W).checked_add_signed(offset),
+                        ) && x < W
+                            && y < H
+                        {
+                            pixels[y * W + x] = [255, 83, 102];
+                        }
+                    }
+                }
+            }
+        }
+        let white = bin([0.3127, 0.3290]).unwrap();
+        for d in -3isize..=3 {
+            for stride in [1, W as isize] {
+                pixels[white.checked_add_signed(d * stride).unwrap()] = [255; 3];
+            }
+        }
+        plot(
+            W,
+            H,
+            pixels.as_chunks::<W>().0.iter().rev().flatten().copied(),
+        )
+    }
+}
+
+pub fn in_plot(point: Point) -> bool {
+    bin(point).is_some()
+}
+pub fn physical(point: Point) -> bool {
+    bin(point).is_some_and(|i| diagram().physical(point, i))
+}
+pub fn contains([x, y]: Point, triangle: &[Point; 3]) -> bool {
+    let cross = |[[ax, ay], [bx, by]]: Edge| (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+    edges(triangle).all(|e| cross(e) >= -0.00001) || edges(triangle).all(|e| cross(e) <= 0.00001)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locus_matches_exact_polygon_with_half_bin_tolerance() {
+        let d = diagram();
+        assert_eq!(d.locus.len(), 321);
+        let all: Vec<_> = edges(&d.locus).collect();
+        for &p in d.locus.iter().chain(PRIMARIES.iter().flatten()) {
+            assert!(physical(p), "{p:?}");
+        }
+        for i in 0..10000u32 {
+            let p = [
+                (i * 1777 % 10001) as f32 / 12500.,
+                (i * 757 % 10001) as f32 / 11112.,
+            ];
+            let (inside, d2) = locate(p, &all);
+            assert_eq!(physical(p), inside || d2 <= TOLERANCE * TOLERANCE, "{p:?}");
+        }
+        assert!(!physical([0.75, 0.7]));
+        assert!(!physical([0.92, 0.1]));
+        assert!(contains([0.3127, 0.329], &PRIMARIES[0]));
+        assert!(!contains(PRIMARIES[2][1], &PRIMARIES[0]));
+    }
+
+    #[test]
+    fn filtering_keeps_off_plot_and_invalid_counts_separate() {
+        let mut d = Distribution::new();
+        for value in THRESHOLDS {
+            d.add([value / 80.; 3], value);
+        }
+        d.add([f32::NAN, 0., 1.], 0.);
+        d.add([1., 0., -0.08], 16.);
+        d.add([-1., 1., 0.], 40.);
+        assert_eq!(
+            d.counts(0),
+            Counts {
+                physical: 3,
+                non_physical: 2,
+                outside: 1,
+                dark: 0,
+                invalid: 2
+            }
+        );
+        for level in 1..4 {
+            let c = d.counts(level);
+            assert_eq!(c.physical, 4 - level as u32);
+            assert_eq!(c.dark, level as u32);
+            assert_eq!(c.invalid, 1);
+            assert_eq!(c.non_physical, 2);
+            assert_eq!(c.outside, 1);
+        }
+        let layers = Layers::default();
+        assert_ne!(
+            d.draw(layers),
+            d.draw(Layers {
+                non_physical: false,
+                ..layers
+            })
+        );
+        assert_ne!(
+            d.draw(layers),
+            d.draw(Layers {
+                outlines: [false; 3],
+                ..layers
+            })
+        );
+    }
+}

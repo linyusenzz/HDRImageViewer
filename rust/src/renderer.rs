@@ -1070,7 +1070,7 @@ mod tests {
                 );
             }
         }
-        let pending = r.capture(1.).unwrap();
+        let pending = r.capture(1., None).unwrap();
         let start = std::time::Instant::now();
         let frame = loop {
             if let Some(f) = r.poll_analysis(&pending).unwrap() {
@@ -1079,7 +1079,7 @@ mod tests {
             assert!(start.elapsed().as_secs() < 5);
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
-        let snap = frame.measure(|| false).unwrap();
+        let snap = frame.measure(Default::default(), || false).unwrap();
         assert_eq!(snap.count, 32);
         assert!((snap.peak - 640.).abs() < 1.);
         assert!((snap.mean - 400.).abs() < 1.);
@@ -1185,6 +1185,32 @@ mod tests {
         r.controls.prefs.mode = Mode::Adaptive;
         r.controls.display.peak = 4.;
         assert!((red(&r) - base * 2.).abs() < 0.005);
+
+        // The offscreen comparison must ignore the preview split and clip
+        // setting without disturbing either one on the main render target.
+        r.controls.prefs.clip = true;
+        r.split = Some(0.9);
+        let preview = red(&r);
+        for (mode, expected) in [(Mode::Sdr, 0.215861 * 2.), (Mode::Alternate, base * 16.)] {
+            let pending = r.capture(1., Some(mode)).unwrap();
+            let start = std::time::Instant::now();
+            let layer = loop {
+                if let Some(frame) = r.poll_analysis(&pending).unwrap() {
+                    break frame.measure(Default::default(), || false).unwrap();
+                }
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            let value = layer.sample(0.5, 0.5).unwrap().1[0];
+            assert!(
+                (value - expected).abs() < 0.012,
+                "{mode:?} {value} vs {expected}"
+            );
+        }
+        assert_eq!(r.controls.prefs.mode, Mode::Adaptive);
+        assert!(r.controls.prefs.clip);
+        assert_eq!(r.split, Some(0.9));
+        assert_eq!(red(&r), preview);
     }
 
     fn assert_hdr_roundtrip(r: &Renderer, area: Option<[u32; 4]>, expected: &[[f32; 3]]) {
