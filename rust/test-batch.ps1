@@ -104,6 +104,34 @@ try {
     }
     Invoke-ViewerInput invoke ClearButton -w $batch
     Assert-BatchText '准备就绪'
+    $ultra = Join-Path $PSScriptRoot '..\external\encoders\x64\ultrahdr_app.exe'
+    foreach ($type in @(@('JPEG · Ultra HDR 增益图','jpg'),@('HEIC · Gain Map','heic'),@('AVIF · Gain Map','avif'))) {
+        Select-BatchFormat $type[0]
+        Add-BatchFiles @('原图.png','a.jpg')
+        Assert-BatchText '完成 0 / 2'
+        Invoke-ViewerInput invoke StartButton -w $batch
+        Assert-BatchText '完成 2 / 2'
+        foreach ($name in '原图','a') {
+            $ext = $type[1]
+            $suffix = if ($ext -eq 'jpg' -and $name -eq '原图') { '' } else { '-2' }
+            $image = Join-Path $out "$name-export$suffix.$ext"
+            $raw = Join-Path $out "$name-$ext.raw"
+            $null = & $ultra -m 1 -j $image -o 0 -O 4 -z $raw 2>&1
+            if ($LASTEXITCODE -or (Get-Item -LiteralPath $raw).Length -ne (640*320*8)) {
+                throw "Ultra HDR reconstruction failed for $image"
+            }
+        }
+        Write-Output "Verified HDR reconstruction of both $($type[0]) exports"
+        Invoke-ViewerInput invoke ClearButton -w $batch
+        Assert-BatchText '准备就绪'
+    }
+    $process.Refresh()
+    foreach ($dll in 'libuhdr.dll','libheif-uhdr.dll','libavif-16.dll','libyuv.dll') {
+        $module = $process.Modules | Where-Object ModuleName -eq $dll
+        $expected = Join-Path (Split-Path -Parent $exe) "encoders\x64\$dll"
+        if ($module.FileName -ne $expected) { throw "Incorrect encoder: $($module.FileName)" }
+        Write-Output "Verified $dll in the selected viewer bundle"
+    }
     Select-BatchFormat 'PNG · SDR 预览'
     $large = Join-Path $root 'large.png'
     & ffmpeg -nostdin -v error -n -f lavfi -i 'smptebars=s=4000x3000' -frames:v 1 $large

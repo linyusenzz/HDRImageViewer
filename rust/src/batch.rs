@@ -5,7 +5,7 @@ mod view;
 
 use crate::{
     files,
-    renderer::output::{Codec, ExportFormat},
+    renderer::output::{Codec, ExportFormat, GainCodec},
     settings::Preferences,
     viewer::Viewer,
 };
@@ -159,11 +159,23 @@ enum Message {
 const FORMATS: &[(&str, Option<ExportFormat>)] = &[
     ("PNG · SDR 预览", Some(ExportFormat::Png)),
     ("JPEG · SDR 预览", Some(ExportFormat::Jpeg)),
+    (
+        "JPEG · Ultra HDR 增益图",
+        Some(ExportFormat::Gain(GainCodec::Jpeg, false)),
+    ),
     ("PNG · HDR PQ", Some(ExportFormat::Pq(Codec::Png))),
     ("PNG · HDR HLG", Some(ExportFormat::Hlg(Codec::Png, 1000))),
     ("TIFF · 浮点 HDR", Some(ExportFormat::FloatTiff)),
     ("OpenEXR", Some(ExportFormat::Exr)),
     ("保留原格式", None),
+    (
+        "HEIC · Gain Map",
+        Some(ExportFormat::Gain(GainCodec::Heic, false)),
+    ),
+    (
+        "AVIF · Gain Map",
+        Some(ExportFormat::Gain(GainCodec::Avif, false)),
+    ),
     ("JPEG XL HDR PQ (.jxl)", Some(ExportFormat::Pq(Codec::Jxl))),
     ("AVIF HDR PQ (.avif)", Some(ExportFormat::Pq(Codec::Avif))),
     ("HEIC HDR PQ (.heic)", Some(ExportFormat::Pq(Codec::Heic))),

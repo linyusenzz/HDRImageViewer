@@ -218,6 +218,16 @@ try {
     Assert-ViewerText 'ExportHlgPeakBox Spinner'
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'JPEG · Ultra HDR 增益图' --type ListItem
+    Assert-ViewerText 'ExportGainMapMode ComboBox'
+    Assert-ViewerText 'SecondaryButton Button "导出 JPEG"'
+    Invoke-ViewerInput invoke ExportGainMapMode
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'RGB Gain-map' --type ListItem
+    Assert-ViewerText '增益图模式 · RGB'
+    Assert-ViewerText 'Display P3（自动色调映射）'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
     Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
     Invoke-ViewerInput set-value ExportHlgPeakBox 725

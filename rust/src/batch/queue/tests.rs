@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     color, decode,
-    renderer::output::{Bitmap, Codec},
+    renderer::output::{Bitmap, Codec, GainCodec},
 };
 use std::{
     cell::Cell,
@@ -324,6 +324,9 @@ fn reject_short_buffers_and_cancel_native_commit() -> Result<(), String> {
         ExportFormat::Pq(Codec::Avif),
         ExportFormat::Pq(Codec::Heic),
         ExportFormat::Pq(Codec::Jxl),
+        ExportFormat::Gain(GainCodec::Jpeg, false),
+        ExportFormat::Gain(GainCodec::Heic, true),
+        ExportFormat::Gain(GainCodec::Avif, false),
     ] {
         let dest = || Destination {
             path: temp.out().join(format!("dest.{}", format.extension())),
@@ -331,8 +334,8 @@ fn reject_short_buffers_and_cancel_native_commit() -> Result<(), String> {
         };
         let image = |bytes| {
             Some(Bitmap {
-                width: 2,
-                height: 2,
+                width: 32,
+                height: 8,
                 format,
                 pixels: vec![0; bytes],
             })
@@ -340,11 +343,13 @@ fn reject_short_buffers_and_cancel_native_commit() -> Result<(), String> {
         assert!(save_new(&key, dest(), image(1), &|| false).is_err());
         assert_eq!(temp.files(), 0);
         let wrote_data = Cell::new(false);
-        let length = if format == ExportFormat::FloatTiff {
-            64
-        } else {
-            32
-        };
+        let length = 32
+            * 8
+            * if format == ExportFormat::FloatTiff {
+                16
+            } else {
+                8
+            };
         let result = save_new(&key, dest(), image(length), &|| {
             let wrote = fs::read_dir(temp.out())
                 .unwrap()
@@ -352,7 +357,10 @@ fn reject_short_buffers_and_cancel_native_commit() -> Result<(), String> {
             wrote_data.set(wrote);
             wrote
         });
-        assert!(result.is_err() && wrote_data.get());
+        assert!(
+            result.is_err() && wrote_data.get(),
+            "{format:?}: {result:?}"
+        );
         assert_eq!(temp.files(), 0);
     }
     Ok(())
@@ -391,32 +399,36 @@ fn hdr_exports_match_release() -> Result<(), String> {
         let got = linear(&path)?;
         let reference = linear(&dir.join(&name))?;
         assert_eq!((got.width, got.height), (reference.width, reference.height));
-        let mut error = 0.;
-        let mut energy = 0.;
-        for (actual, expected) in got
-            .pixels
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .zip(reference.pixels.as_chunks::<16>().0)
-        {
-            for (a, b) in actual[..12]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(expected[..12].as_chunks::<4>().0)
-            {
-                let x = f64::from(f32::from_le_bytes(*a));
-                let y = f64::from(f32::from_le_bytes(*b));
-                error += (x - y).powi(2);
-                energy += y * y;
-            }
-        }
-        let rms = (error / energy).sqrt();
-        println!("{name}: relative RGB RMS {:.4}%", rms * 100.);
-        assert!(rms < 0.015, "{name}: {rms}");
+        check_relative_rgb(&name, got, reference);
     }
     Ok(())
+}
+
+fn check_relative_rgb(name: &str, got: Bitmap, reference: Bitmap) {
+    let mut error = 0.;
+    let mut energy = 0.;
+    for (actual, expected) in got
+        .pixels
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(reference.pixels.as_chunks::<16>().0)
+    {
+        for (a, b) in actual[..12]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected[..12].as_chunks::<4>().0)
+        {
+            let x = f64::from(f32::from_le_bytes(*a));
+            let y = f64::from(f32::from_le_bytes(*b));
+            error += (x - y).powi(2);
+            energy += y * y;
+        }
+    }
+    let rms = (error / energy).sqrt();
+    println!("{name}: relative RGB RMS {:.4}%", rms * 100.);
+    assert!(rms < 0.015, "{name}: {rms}");
 }
 
 #[test]
@@ -470,6 +482,79 @@ fn cropped_hdr_light_levels_use_selected_area_and_peak() -> Result<(), String> {
                 max.abs_diff(peak) <= 1 && avg.abs_diff(expected) <= 1,
                 "{format:?}: {max}/{avg}, expected {peak}/{expected}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs HDR_VIEWER_INTEGRATION with 1.0.50 gain maps"]
+fn gain_map_encoders_match_release() -> Result<(), String> {
+    let root = PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
+    let dir = root.join("codecs");
+    let temp = Sandbox::new();
+    let mut source = Renderer::new(1, 1).unwrap();
+    let mut r = Renderer::new(1, 1).unwrap();
+    let key = Key::read(root.join("synthetic-hdr-pq-640x320.png"))?;
+    source.load(&decode::load(&key.path)?)?;
+    for codec in [GainCodec::Jpeg, GainCodec::Heic, GainCodec::Avif] {
+        for mode in ["Monochrome", "Rgb", "crop"] {
+            let crop = mode == "crop";
+            let format = ExportFormat::Gain(codec, mode == "Rgb");
+            let prefix = if codec == GainCodec::Jpeg {
+                "ultrahdr"
+            } else {
+                "gainmap"
+            };
+            let name = format!("{prefix}-{mode}.{}", format.extension());
+            let path = temp.out().join(&name);
+            let area = crop.then_some([32, 24, 257, 129]);
+            let bitmap = source
+                .output_region(area, format)
+                .map_err(|e| e.to_string())?;
+            save_new(
+                &key,
+                Destination {
+                    path: path.clone(),
+                    format: Some(format),
+                },
+                Some(bitmap),
+                &|| false,
+            )?;
+            let file = fs::read(&path).unwrap();
+            let has = |tag: &[u8]| file.windows(tag.len()).any(|w| w == tag);
+            if codec == GainCodec::Jpeg {
+                assert!(
+                    has(b"urn:iso:std:iso:ts:21496:-1") && has(b"hdr-gain-map"),
+                    "{name}"
+                );
+            } else {
+                assert!(
+                    has(b"tmap") && has(b"dimg") && has(b"nclx\0\x0c\0\x0d"),
+                    "{name}"
+                );
+            }
+            let image = decode::load(&path)?;
+            let decode::Pixels::Gain(pair) = &image.pixels else {
+                panic!("missing gain map in {name}")
+            };
+            let size = if crop { (257, 129) } else { (640, 320) };
+            assert_eq!((image.width, image.height), size);
+            assert_eq!((pair.map.width, pair.map.height), size);
+            assert!(pair.meta.headroom[1] > 0. && !pair.meta.apple);
+            assert_eq!(pair.meta.base_gamut, 1., "{name}");
+            if crop && codec == GainCodec::Jpeg {
+                continue;
+            }
+            let mut linear = |input: &decode::Image| -> Result<Bitmap, String> {
+                r.load(input)?;
+                r.output_region(None, ExportFormat::FloatTiff)
+                    .map_err(|e| e.to_string())
+            };
+            let got = linear(&image)?;
+            let reference = linear(&decode::load(&dir.join(&name))?)?;
+            assert_eq!((reference.width, reference.height), size);
+            check_relative_rgb(&name, got, reference);
         }
     }
     Ok(())

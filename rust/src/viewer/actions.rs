@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     files::actions as file,
-    renderer::output::{Codec, ExportFormat},
+    renderer::output::{Codec, ExportFormat, GainCodec},
 };
 use std::time::Duration;
 use windows::Storage::Streams::InMemoryRandomAccessStream;
@@ -19,6 +19,7 @@ pub enum Command {
 pub enum Update {
     ExportFormat(Option<usize>),
     HlgPeak(Option<f64>),
+    GainMode(Option<usize>),
     Closed(ContentDialogResult),
     Picked(
         Key,
@@ -114,6 +115,23 @@ impl Viewer {
             )
             .selected_index(t.index())
             .on_selection_changed(ctx.callback(|i| Message::File(Update::ExportFormat(i))));
+        if let ExportFormat::Gain(_, rgb) = t {
+            let mode = ComboBox::new()
+                .automation_id("ExportGainMapMode")
+                .automation_name(if rgb {
+                    "增益图模式 · RGB"
+                } else {
+                    "增益图模式 · 单色"
+                })
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .items_source(["单色 Gain-map", "RGB Gain-map"])
+                .selected_index(usize::from(rgb))
+                .on_selection_changed(ctx.callback(|i| Message::File(Update::GainMode(i))));
+            return StackPanel::new()
+                .spacing(6.)
+                .children((selector, mode))
+                .into();
+        }
         let ExportFormat::Hlg(_, peak) = t else {
             return selector.into();
         };
@@ -170,10 +188,15 @@ impl Viewer {
                 ExportFormat::Pq(Codec::Jxl) | ExportFormat::Hlg(Codec::Jxl, _) => "导出 JXL",
                 ExportFormat::Pq(Codec::Avif) | ExportFormat::Hlg(Codec::Avif, _) => "导出 AVIF",
                 ExportFormat::Pq(Codec::Heic) | ExportFormat::Hlg(Codec::Heic, _) => "导出 HEIC",
-                ExportFormat::Jpeg => "导出 JPEG",
+                ExportFormat::Gain(GainCodec::Avif, _) => "导出 AVIF",
+                ExportFormat::Gain(GainCodec::Heic, _) => "导出 HEIC",
+                ExportFormat::Jpeg | ExportFormat::Gain(GainCodec::Jpeg, _) => "导出 JPEG",
                 _ => "导出 PNG",
             };
             let note = match self.file_actions.format {
+                ExportFormat::Gain(..) => {
+                    "Display P3（自动色调映射）。将根据当前 HDR 图像重新生成增益图。"
+                }
                 ExportFormat::Png => "8 位 sRGB，保留透明度。",
                 ExportFormat::Tiff => "16 位 sRGB，保留透明度。",
                 ExportFormat::Jpeg => "8 位 sRGB，透明区域合成到黑底。",
@@ -298,6 +321,13 @@ impl Viewer {
                     && t.index() != self.file_actions.format.index()
                 {
                     self.file_actions.format = t;
+                }
+            }
+            Update::GainMode(index) => {
+                if let (ExportFormat::Gain(c, _), Some(i @ 0..=1)) =
+                    (self.file_actions.format, index)
+                {
+                    self.file_actions.format = ExportFormat::Gain(c, i == 1);
                 }
             }
             Update::HlgPeak(value) => {

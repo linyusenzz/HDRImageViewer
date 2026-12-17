@@ -10,7 +10,7 @@ $stage = Join-Path $PSScriptRoot "target\packages\$id"
 $exe = & (Join-Path $PSScriptRoot 'build.ps1') -Toolchain $Toolchain -StageTo $stage
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'No staged executable.' }
 $codecDir = Join-Path $stage 'encoders\x64'
-foreach ($name in 'HdrImageViewer.Native.dll','libheif.dll','libavif-16.dll','libyuv.dll','libjxl.dll','libjxl_threads.dll') {
+foreach ($name in 'HdrImageViewer.Native.dll','libheif.dll','libuhdr.dll','libheif-uhdr.dll','libavif-16.dll','libyuv.dll','libjxl.dll','libjxl_threads.dll') {
     if (!(Test-Path -LiteralPath (Join-Path $codecDir $name) -PathType Leaf)) {
         throw "Missing required native component $name"
     }

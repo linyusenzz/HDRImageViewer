@@ -1,6 +1,8 @@
 //! Gain metadata in the same log2 units as Rendering/Shaders/GainMap.hlsl.
+mod encode;
 use crate::apple;
 use crate::decode::{Image, Pixels};
+pub use encode::encode;
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},

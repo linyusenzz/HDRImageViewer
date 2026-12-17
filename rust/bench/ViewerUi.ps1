@@ -24,7 +24,9 @@ function Assert-ViewerText([string]$Expected, [switch]$Absent) {
         Start-Sleep -Milliseconds 200
         if ($process.HasExited) { throw "Viewer exited with $($process.ExitCode)." }
         $tree = winapp ui inspect -a $process.Id --depth 15 2>&1 | Out-String -Width 500
-        if ($LASTEXITCODE -eq 0 -and $tree.Contains('图片查看区') -and $tree.Contains($Expected) -ne $Absent.IsPresent) {
+        # winapp sometimes inserts extra spaces when wrapping long text.
+        $found = $tree.Contains($Expected) -or ($tree -replace '\s+', ' ').Contains(($Expected -replace '\s+', ' '))
+        if ($LASTEXITCODE -eq 0 -and $tree.Contains('图片查看区') -and $found -ne $Absent.IsPresent) {
             Write-Output "Verified $Expected (absent = $($Absent.IsPresent))"
             return
         }

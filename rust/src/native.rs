@@ -25,6 +25,13 @@ fn library_path(name: &str) -> Result<PathBuf, String> {
         let dev = if name == "HdrImageViewer.Native.dll" {
             repo.join(r"native\HdrImageViewer.Native\build\x64\Release")
                 .join(name)
+        } else if name == "libuhdr.dll" {
+            // The CLI links statically. The same pinned build produces the
+            // shared library outside the normal release bundle.
+            load("libheif-uhdr.dll")?;
+            load("libjpeg-8.dll")?;
+            repo.join(r"external\_deps\codec-upgrade\build-ultrahdr-66821e0a261a")
+                .join(name)
         } else {
             repo.join("external").join(relative)
         };
@@ -32,7 +39,7 @@ fn library_path(name: &str) -> Result<PathBuf, String> {
             return Ok(dev);
         }
     }
-    Err(format!("找不到解码器 {}", path.display()))
+    Err(format!("找不到编解码库 {}", path.display()))
 }
 
 pub fn load(name: &str) -> Result<HMODULE, String> {

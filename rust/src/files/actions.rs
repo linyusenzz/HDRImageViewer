@@ -234,6 +234,9 @@ fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
     {
         return Err("无效的输出尺寸".into());
     }
+    if let ExportFormat::Gain(codec, rgb) = image.format {
+        return crate::gain::encode(output, image, codec, rgb);
+    }
     if image.format == ExportFormat::Jxr {
         return jxr::write(output, image);
     }

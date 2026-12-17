@@ -16,7 +16,7 @@ $codecs = Join-Path $repo 'external\encoders\x64'
 # Recheck recursively with objdump -p when updating eng/codecs.lock.json.
 # This build links its encoders too, so their DLLs are required even for reads.
 $runtime = @(
-    'libheif.dll', 'libavif-16.dll', 'libyuv.dll', 'libaom.dll', 'libbrotlicommon.dll', 'libbrotlidec.dll',
+    'libheif.dll', 'libheif-uhdr.dll', 'libavif-16.dll', 'libyuv.dll', 'libaom.dll', 'libbrotlicommon.dll', 'libbrotlidec.dll',
     'libbrotlienc.dll', 'libcryptopp.dll', 'libdav1d-7.dll', 'libde265-0.dll',
     'libgcc_s_seh-1.dll', 'libjpeg-8.dll', 'libkvazaar-7.dll', 'libopenh264-7.dll',
     'libopenjp2-7.dll', 'libopenjph-0.32.dll', 'librav1e.dll', 'libsharpyuv-0.dll',
@@ -28,6 +28,14 @@ $runtime = @(
 if (-not $SkipCodecs) {
     $native = Join-Path $repo 'native\HdrImageViewer.Native\build\x64\Release'
     $bridge = Join-Path $native 'HdrImageViewer.Native.dll'
+    # The release CLI links libultrahdr statically. Stage the corresponding
+    # shared build to keep high-resolution float data in memory.
+    $lock = Get-Content -Raw -LiteralPath (Join-Path $repo 'eng\codecs.lock.json') | ConvertFrom-Json
+    $revision = ($lock.sources | Where-Object name -eq 'libultrahdr').revision.Substring(0,12)
+    $uhdr = Join-Path $repo "external\_deps\codec-upgrade\build-ultrahdr-$revision\libuhdr.dll"
+    if (!(Test-Path -LiteralPath $uhdr -PathType Leaf)) {
+        throw "Missing $uhdr. Build the pinned shared library with python eng/build-codecs.py."
+    }
     $hashes = $null
     $bundle = Join-Path $codecs 'codec-manifest.json'
     if (Test-Path -LiteralPath $bundle -PathType Leaf) {
@@ -105,6 +113,7 @@ if (-not $SkipCodecs) {
     foreach ($name in $runtime) {
         Copy-Item -LiteralPath (Join-Path $codecs $name) -Destination $destination -Force
     }
+    Copy-Item -LiteralPath $uhdr -Destination $destination -Force
     if (Test-Path -LiteralPath $bridge -PathType Leaf) {
         Copy-Item -LiteralPath $bridge -Destination $destination -Force
         Get-ChildItem -LiteralPath $native -File -Filter '*.dll' |

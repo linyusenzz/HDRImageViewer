@@ -247,6 +247,7 @@ impl Batch {
             .and_then(|p| p.file_name())
             .map(|leaf| leaf.to_string_lossy());
         let note = match FORMATS[self.format].1 {
+            Some(ExportFormat::Gain(..)) => "Display P3 基础图和单色增益图。",
             Some(ExportFormat::Pq(Codec::Avif | Codec::Heic)) => "10 位 PQ，BT.2020 色彩。",
             Some(ExportFormat::Pq(_)) => "16 位 PQ，BT.2020 色彩。",
             Some(ExportFormat::Hlg(..)) => "16 位 HLG，BT.2020 色彩，1000 尼特参考峰值。",

@@ -12,6 +12,13 @@ pub enum Codec {
     Heic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GainCodec {
+    Jpeg,
+    Heic,
+    Avif,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     #[default]
@@ -23,6 +30,7 @@ pub enum ExportFormat {
     FloatTiff,
     Exr,
     Jxr,
+    Gain(GainCodec, bool),
 }
 impl ExportFormat {
     pub fn choices(hdr: bool) -> &'static [Self] {
@@ -42,12 +50,16 @@ impl ExportFormat {
             Hlg(Codec::Avif, 1000),
             Pq(Codec::Heic),
             Hlg(Codec::Heic, 1000),
+            Gain(GainCodec::Jpeg, false),
+            Gain(GainCodec::Heic, false),
+            Gain(GainCodec::Avif, false),
         ];
         if hdr { ALL } else { &ALL[..3] }
     }
     pub fn index(self) -> usize {
         let key = match self {
             Self::Hlg(codec, _) => Self::Hlg(codec, 1000),
+            Self::Gain(codec, _) => Self::Gain(codec, false),
             other => other,
         };
         Self::choices(true)
@@ -81,11 +93,15 @@ impl ExportFormat {
             Self::FloatTiff => "HDR TIFF (32 位浮点)",
             Self::Exr => "OpenEXR (16 位浮点)",
             Self::Jxr => "JPEG XR (16 位浮点)",
+            Self::Gain(GainCodec::Jpeg, _) => "JPEG · Ultra HDR 增益图",
+            Self::Gain(GainCodec::Heic, _) => "HEIC · Gain Map",
+            Self::Gain(GainCodec::Avif, _) => "AVIF · Gain Map",
         }
     }
     pub fn suffix(self) -> &'static str {
         match self {
             Self::Png | Self::Jpeg | Self::Tiff => "SDR",
+            Self::Gain(..) => "GainMap",
             Self::Pq(_) => "PQ",
             Self::Hlg(..) => "HLG",
             Self::FloatTiff | Self::Exr | Self::Jxr => "HDR",
@@ -93,7 +109,9 @@ impl ExportFormat {
     }
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Jpeg => "jpg",
+            Self::Jpeg | Self::Gain(GainCodec::Jpeg, _) => "jpg",
+            Self::Gain(GainCodec::Heic, _) => "heic",
+            Self::Gain(GainCodec::Avif, _) => "avif",
             Self::Tiff | Self::FloatTiff => "tif",
             Self::Exr => "exr",
             Self::Jxr => "jxr",
@@ -109,6 +127,7 @@ impl ExportFormat {
     // Matches ViewerTools.z in Export.hlsl. The fraction requests YUV packing.
     pub(super) fn flag(self) -> f32 {
         match self {
+            Self::Gain(..) => 7.,
             Self::Png => 1.,
             Self::Pq(Codec::Avif | Codec::Heic) => 2.25,
             Self::Hlg(Codec::Avif | Codec::Heic, _) => 3.25,
@@ -149,7 +168,9 @@ impl Renderer {
             ExportFormat::Pq(_) | ExportFormat::Hlg(..) | ExportFormat::Tiff => {
                 (DXGI_FORMAT_R16G16B16A16_UNORM, 8)
             }
-            ExportFormat::Exr | ExportFormat::Jxr => (DXGI_FORMAT_R16G16B16A16_FLOAT, 8),
+            ExportFormat::Exr | ExportFormat::Jxr | ExportFormat::Gain(..) => {
+                (DXGI_FORMAT_R16G16B16A16_FLOAT, 8)
+            }
             ExportFormat::FloatTiff => (DXGI_FORMAT_R32G32B32A32_FLOAT, 16),
         };
         let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);

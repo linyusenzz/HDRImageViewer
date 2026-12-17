@@ -74,6 +74,12 @@ float4 ExportBt2020(float3 scene)
     return float4(packed) / 65535.0;
 }
 
+// libultrahdr accepts linear BT.2100 RGBAHalf with 203-nit diffuse white.
+float4 GainSource(float3 scene)
+{
+    return float4(clamp(scene, 0.0, 125.0) * (80.0 / 203.0), 1.0);
+}
+
 float4 ExportPSMain(VertexOutput input) : SV_TARGET
 {
     // Render one source pixel per destination pixel without resampling codes.
@@ -82,11 +88,11 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
     float2 uv = ComputeRawImageUv(input.TexCoord);
     float4 rgba = DecodeStorage(PrimaryTexture.Load(int3(uv * float2(width, height), 0)));
     float alpha = rgba.a;
-    [branch] if (ViewerTools.z > 1.5 && ViewerTools.z < 3.5 && GainMapControl.x < 0.5
+    [branch] if (((ViewerTools.z > 1.5 && ViewerTools.z < 3.5) || ViewerTools.z > 6.5) && GainMapControl.x < 0.5
         && SourceEncoding.y > 1.5 && SourceEncoding.y < 2.5 && SourceEncoding.x > 1.5)
     {
         float3 scene = DecodeBt2020Hdr(rgba.rgb) * alpha;
-        return ExportBt2020(scene);
+        return ViewerTools.z > 6.5 ? GainSource(scene) : ExportBt2020(scene);
     }
     float3 color;
     [branch] if (GainMapControl.x > 0.5)
@@ -99,6 +105,9 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
     }
     else
         color = SanitizeFinite3(DecodeBaseImageSample(rgba.rgb));
+
+    if (ViewerTools.z > 6.5)
+        return GainSource(Bt709ToBt2020(color * alpha));
 
     // Linear scRGB keeps negative wide-gamut components and highlights.
     // SanitizeFinite3 already bounds components to the viewer's FP16 range.
