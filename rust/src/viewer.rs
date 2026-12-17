@@ -1,7 +1,10 @@
+mod inspector;
 use crate::{
     cache::{self, Cache, Key},
+    display::{self, Display},
     files,
     renderer::{Prepared, Renderer, Texture},
+    settings::{Controls, Headroom, Mode, Preferences},
 };
 use std::path::PathBuf;
 use windows_reactor::*;
@@ -15,9 +18,19 @@ pub enum Action {
     Zoom(i32),
     Fit,
     GainMode,
+    Inspector,
+    Mode(Option<usize>),
+    Headroom(Option<usize>),
+    Target(Option<f32>),
+    White(Option<f32>),
+    Clip(bool),
+    Refresh,
 }
 
 pub enum Message {
+    Window(isize),
+    OutputChanged,
+    Display(Option<Display>),
     Surface(SwapChainPanelEvent),
     Attached(Result<(), String>),
     Action(Action),
@@ -46,7 +59,14 @@ pub struct Viewer {
     idle: Option<ComponentTimer>,
     worker: Option<(Key, ComponentTask)>,
     requested: Option<Key>,
+    controls: Controls,
+    window: isize,
+    display_task: Option<ComponentTask>,
+    display_timer: Option<ComponentTimer>,
+    display_known: bool,
     has_gain: bool,
+    hdr: bool,
+    apple: bool,
     info: String,
     error: Option<String>,
     loading: bool,
@@ -64,6 +84,7 @@ impl Viewer {
     fn draw(&mut self) -> Result<(), String> {
         let zoom = self.zoom();
         if let Some(renderer) = &mut self.renderer {
+            renderer.controls = self.controls;
             renderer.draw(zoom)?;
         }
         Ok(())
@@ -186,6 +207,8 @@ impl Viewer {
     ) -> Result<(), String> {
         self.loading = false;
         self.has_gain = texture.has_gain();
+        self.hdr = texture.is_hdr();
+        self.apple = texture.apple();
         self.info = texture.info();
         let renderer = self.renderer.as_mut().ok_or("显示表面尚未就绪")?;
         let last = renderer.select(texture);
@@ -211,8 +234,44 @@ impl Viewer {
             }));
     }
 
+    fn mode(&self) -> Mode {
+        self.controls.prefs.mode.effective(self.hdr, self.has_gain)
+    }
+
+    fn refresh(&mut self, ctx: &ComponentContext<Self>) {
+        if let Some(task) = self.display_task.take() {
+            task.cancel();
+        }
+        self.display_timer = None;
+        let window = self.window;
+        if window != 0 {
+            self.display_task =
+                Some(ctx.spawn_background(move |_| Message::Display(Display::query(window))));
+        }
+    }
+
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match message {
+            Message::Window(window) => {
+                self.window = window;
+                self.refresh(ctx);
+            }
+            Message::OutputChanged => {
+                self.display_timer = Some(ctx.set_timeout(
+                    std::time::Duration::from_millis(180),
+                    Message::Action(Action::Refresh),
+                ));
+            }
+            Message::Action(Action::Refresh) => self.refresh(ctx),
+            Message::Display(display) => {
+                self.display_task = None;
+                self.display_known = display.is_some();
+                let display = display.unwrap_or_default();
+                if self.controls.display != display {
+                    self.controls.display = display;
+                    self.draw()?;
+                }
+            }
             Message::Surface(event) => self.surface(event, ctx)?,
             Message::Attached(result) => {
                 if let Err(e) = result {
@@ -322,19 +381,7 @@ impl Viewer {
                     self.prefetch(ctx);
                 }
             }
-            Message::Action(Action::GainMode) => {
-                if self.has_gain
-                    && let Some(renderer) = &mut self.renderer
-                {
-                    renderer.gain_mode = match renderer.gain_mode {
-                        1 => 0,
-                        0 => 3,
-                        _ => 1,
-                    };
-                    self.draw()?;
-                }
-            }
-            Message::Action(action) => {
+            Message::Action(action @ (Action::Zoom(_) | Action::Fit)) => {
                 if self.current.is_none() {
                     return Ok(());
                 }
@@ -347,6 +394,55 @@ impl Viewer {
                     renderer.center();
                 }
                 self.draw()?;
+            }
+            Message::Action(action) => {
+                let previous = self.controls;
+                let mode = self.mode();
+                match action {
+                    Action::Inspector if self.current.is_some() => {
+                        self.controls.prefs.inspector = !previous.prefs.inspector;
+                        if !self.controls.prefs.inspector {
+                            _ = self.canvas.request_focus();
+                        }
+                    }
+                    Action::GainMode if self.hdr => {
+                        self.controls.prefs.mode = mode.next(self.has_gain)
+                    }
+                    Action::Mode(Some(index)) if self.hdr => {
+                        if let Some(&choice) = Mode::ALL.get(index)
+                            && choice != mode
+                            && (choice != Mode::Gain || self.has_gain)
+                        {
+                            self.controls.prefs.mode = choice;
+                        }
+                    }
+                    Action::Headroom(Some(index)) if mode == Mode::Adaptive => {
+                        self.controls.headroom = match index {
+                            1 => Headroom::Manual,
+                            2 => Headroom::Abl,
+                            _ => Headroom::System,
+                        };
+                    }
+                    Action::White(nits) if mode.uses_white() => self.controls.white_nits = nits,
+                    Action::Target(nits)
+                        if mode == Mode::Adaptive && previous.headroom == Headroom::Manual =>
+                    {
+                        self.controls.peak_nits = nits
+                    }
+                    Action::Clip(clip) => self.controls.prefs.clip = clip,
+                    _ => return Ok(()),
+                }
+                if previous != self.controls {
+                    if previous.prefs.inspector == self.controls.prefs.inspector {
+                        self.draw()?;
+                    }
+                    if previous.prefs != self.controls.prefs {
+                        self.controls
+                            .prefs
+                            .save()
+                            .map_err(|e| format!("保存显示偏好失败：{e}"))?;
+                    }
+                }
             }
             Message::Drag(point) => {
                 if let (Some((x, y)), Some((last_x, last_y))) = (point, self.drag)
@@ -368,6 +464,7 @@ impl Viewer {
 
 fn shortcut(info: KeyEventInfo) -> Option<Action> {
     match (info.key, info.modifiers) {
+        (VirtualKey::I, InputModifiers::NONE) if !info.status.was_down => Some(Action::Inspector),
         (VirtualKey::G, InputModifiers::NONE) if !info.status.was_down => Some(Action::GainMode),
         (VirtualKey::O, InputModifiers::CONTROL) if !info.status.was_down => Some(Action::Open),
         (VirtualKey::LEFT | VirtualKey::PAGE_UP, InputModifiers::NONE) => Some(Action::Step(-1)),
@@ -393,6 +490,14 @@ impl Component for Viewer {
                 visuals = visuals.icon(icon.to_string_lossy().as_ref());
             }
         }
+        let observer = ctx.sender();
+        _ = ctx.run_window(move |window| {
+            let handle = window.as_raw() as isize;
+            display::observe(handle, move || {
+                _ = observer.send(Message::OutputChanged);
+            });
+            Message::Window(handle)
+        });
         let panel = ElementRef::new();
         let sender = ctx.sender();
         let observation = panel.observe_surface_metrics(move |event| {
@@ -400,6 +505,10 @@ impl Component for Viewer {
         });
         Self {
             panel,
+            controls: Controls {
+                prefs: Preferences::load(),
+                ..Controls::default()
+            },
             visuals,
             _observation: Some(observation),
             pending: path.clone(),
@@ -470,7 +579,11 @@ impl Component for Viewer {
         }
 
         let move_sender = ctx.sender();
+        let nav = ctx.sender();
         let canvas = Border::new()
+            .on_preview_key_down(RoutedCallback::new(move |key| {
+                shortcut(key).is_some_and(|action| nav.send(Message::Action(action)))
+            }))
             .element_ref(&self.canvas)
             .is_tab_stop(true)
             .focus_on_pointer_release(true)
@@ -491,6 +604,9 @@ impl Component for Viewer {
 
         let mut content = vec![View::from(canvas)];
         if loaded {
+            if self.controls.prefs.inspector {
+                content.push(self.inspector(ctx));
+            }
             let button = |glyph: &'static str, label: &'static str, command| {
                 Button::new()
                     .style(ButtonStyle::Subtle)
@@ -527,6 +643,7 @@ impl Component for Viewer {
                         .automation_name("适应窗口")
                         .tooltip("适应窗口 (0)"),
                     button("\u{e8a3}", "放大 (+)", Action::Zoom(1)),
+                    button("\u{e946}", "显示与 HDR (I)", Action::Inspector),
                 ));
             let info = TextBlock::new()
                 .text(&self.info)
@@ -535,25 +652,23 @@ impl Component for Viewer {
                 .vertical_alignment(VerticalAlignment::Center)
                 .text_alignment(TextAlignment::Center)
                 .text_trimming(TextTrimming::CharacterEllipsis);
-            let middle = if self.has_gain {
-                let mode = match self.renderer.as_ref().unwrap().gain_mode {
-                    1 => "HDR",
-                    0 => "SDR",
-                    _ => "增益图",
+            let middle = if self.hdr {
+                let label = if self.has_gain {
+                    "切换增益图模式"
+                } else {
+                    "切换 HDR 模式"
                 };
+                let toggle = Button::new()
+                    .grid_column(1)
+                    .content(TextBlock::new().text(self.mode().label()))
+                    .on_click(action(Action::GainMode))
+                    .automation_name(label)
+                    .tooltip("切换显示模式 (G)");
                 View::from(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(8.0)
+                    Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto])
                         .horizontal_alignment(HorizontalAlignment::Center)
-                        .children((
-                            info,
-                            Button::new()
-                                .content(TextBlock::new().text(mode))
-                                .on_click(action(Action::GainMode))
-                                .automation_name("切换增益图模式")
-                                .tooltip("切换 HDR、SDR 和增益图 (G)"),
-                        )),
+                        .children((info.margin(Thickness::xy(8., 0.)), toggle)),
                 )
             } else {
                 View::from(info)
@@ -561,6 +676,7 @@ impl Component for Viewer {
             content.push(
                 Grid::new()
                     .grid_row(1)
+                    .grid_column_span(2)
                     .margin(Thickness::xy(12.0, 9.0))
                     .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
                     .children((left, Border::new().grid_column(1).content(middle), right))
@@ -571,7 +687,10 @@ impl Component for Viewer {
         let body =
             Border::new()
                 .on_preview_key_down(RoutedCallback::new(move |key| {
-                    shortcut(key).is_some_and(|a| key_sender.send(Message::Action(a)))
+                    shortcut(key).is_some_and(|a| {
+                        matches!(a, Action::Inspector | Action::GainMode | Action::Open)
+                            && key_sender.send(Message::Action(a))
+                    })
                 }))
                 .drop_policy(DragDropPolicy::new().storage_items(
                     DragDropAction::new(DragDropOperation::Copy).caption("打开图片"),
@@ -588,6 +707,7 @@ impl Component for Viewer {
                 }))
                 .content(
                     Grid::new()
+                        .columns([GridLength::STAR, GridLength::Auto])
                         .rows([GridLength::STAR, GridLength::Auto])
                         .children(content),
                 );

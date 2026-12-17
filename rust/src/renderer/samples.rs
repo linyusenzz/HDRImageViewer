@@ -1,0 +1,423 @@
+//! A sparse copy of decoder output, sampled before releasing native planes.
+//! Mirrors the C# tone-map sample grid without synchronizing the GPU.
+use super::{D3D11_SUBRESOURCE_DATA, Encoding};
+use crate::gain::Metadata;
+use std::{cell::RefCell, sync::OnceLock};
+
+type Rgb = [f32; 3];
+
+pub(super) struct Grid {
+    size: (usize, usize),
+    primary: Vec<Rgb>,
+    map: Vec<Rgb>,
+    measured: RefCell<Option<Measurements>>,
+}
+
+struct Measurements {
+    parameter: f32,
+    clip: bool,
+    luma: Vec<f32>,
+    stats: Stats,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Stats {
+    pub peak: f32,
+    pub percentile: f32,
+    pub average: f32,
+}
+
+pub(super) fn half(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exponent = (bits >> 10) & 31;
+    let mantissa = u32::from(bits & 1023);
+    match exponent {
+        0 => f32::from_bits(sign | (127 << 23)) * mantissa as f32 / 16777216.,
+        31 => f32::NAN,
+        _ => f32::from_bits(sign | ((u32::from(exponent) + 112) << 23) | (mantissa << 13)),
+    }
+}
+
+impl Grid {
+    /// Safety: data describes the validated plane passed to CreateTexture2D.
+    /// Read exactly three channels from each sampled pixel, respecting row padding.
+    pub(super) unsafe fn capture(
+        encoding: Encoding,
+        data: &D3D11_SUBRESOURCE_DATA,
+        (width, height): (u32, u32),
+        (w, h): (u32, u32),
+    ) -> Self {
+        let (sx, sy) = ((w / 128).max(1), (h / 128).max(1));
+        let size = (w.div_ceil(sx) as usize, h.div_ceil(sy) as usize);
+        let mut primary = Vec::with_capacity(size.0 * size.1);
+        let coord = |x: u32, from: u32, to: u32| ((2 * x + 1) * to / (2 * from)) as usize;
+        for y in (0..h).step_by(sy as usize) {
+            let row = unsafe {
+                data.pSysMem
+                    .cast::<u8>()
+                    .add(coord(y, h, height) * data.SysMemPitch as usize)
+            };
+            for x in (0..w).step_by(sx as usize) {
+                let i = coord(x, w, width) * 4;
+                let pixel = unsafe {
+                    match encoding {
+                        Encoding::ScRgb => row.cast::<f32>().add(i).cast::<Rgb>().read_unaligned(),
+                        Encoding::Half { .. } => row
+                            .cast::<u16>()
+                            .add(i)
+                            .cast::<[u16; 3]>()
+                            .read_unaligned()
+                            .map(half),
+                        Encoding::Unorm { bits, .. } if bits > 8 => {
+                            let max = ((1u32 << bits) - 1) as f32;
+                            row.cast::<u16>()
+                                .add(i)
+                                .cast::<[u16; 3]>()
+                                .read_unaligned()
+                                .map(|v| v as f32 / max)
+                        }
+                        _ => row
+                            .add(i)
+                            .cast::<[u8; 3]>()
+                            .read_unaligned()
+                            .map(|v| v as f32 / 255.),
+                    }
+                };
+                primary.push(pixel.map(|v| if v.is_finite() { v } else { 0. }));
+            }
+        }
+        Self {
+            size,
+            primary,
+            map: Vec::new(),
+            measured: RefCell::default(),
+        }
+    }
+
+    pub(super) fn decode(&mut self, encoding: Encoding, gain: Option<(Metadata, Grid)>) {
+        if let Some((meta, aux)) = gain {
+            debug_assert_eq!(self.size, aux.size);
+            self.map = aux.primary;
+            for (base, map) in self.primary.iter_mut().zip(&mut self.map) {
+                *base = base.map(|v| match encoding {
+                    Encoding::Srgb => srgb(v),
+                    Encoding::Unorm { .. } if meta.base_gamut > 3.5 => v.powf(563. / 256.),
+                    Encoding::Unorm { .. } if meta.base_gamut > 2.5 => {
+                        if v < 0.03125 {
+                            v / 16.
+                        } else {
+                            v.powf(1.8)
+                        }
+                    }
+                    Encoding::Unorm { .. } if meta.rec709 => rec709(v),
+                    Encoding::Unorm { .. } => srgb(v),
+                    _ => v,
+                });
+                if !meta.use_base && !meta.apple && meta.headroom[0] <= meta.headroom[1] {
+                    *base = convert(
+                        convert(*base, meta.base_gamut, false),
+                        meta.alternate_gamut,
+                        true,
+                    );
+                }
+                for (i, value) in map.iter_mut().enumerate() {
+                    let v = value.clamp(0., 1.);
+                    let [min, max, gamma, ..] = meta.params;
+                    *value = if meta.apple {
+                        rec709(v)
+                    } else {
+                        min[i] + (max[i] - min[i]) * v.powf(1. / gamma[i].max(0.0001))
+                    };
+                }
+            }
+        } else if let Encoding::Unorm { transfer, .. } = encoding {
+            if transfer == 3. {
+                // 12-bit interpolation keeps the sparse PQ pass off the powf hot path.
+                static PQ: OnceLock<Vec<f32>> = OnceLock::new();
+                let lut = PQ.get_or_init(|| (0..=4096).map(|i| pq(i as f32 / 4096.)).collect());
+                for rgb in &mut self.primary {
+                    *rgb = rgb.map(|v| {
+                        let x = v.clamp(0., 1.) * 4096.;
+                        let i = (x as usize).min(4095);
+                        lut[i] + (x - i as f32) * (lut[i + 1] - lut[i])
+                    });
+                }
+            } else if transfer == 2. {
+                for rgb in &mut self.primary {
+                    *rgb = rgb.map(hlg);
+                }
+            }
+        }
+    }
+
+    pub(super) fn stats(
+        &self,
+        meta: Option<Metadata>,
+        gamut: f32,
+        parameter: f32,
+        clip: bool,
+        viewport: Option<[f32; 4]>,
+    ) -> Stats {
+        // parameter is either gain weight, HLG target peak, or zero for
+        // display-independent linear/PQ. Reference white is applied afterwards.
+        let mut cached = self.measured.borrow_mut();
+        if cached
+            .as_ref()
+            .is_none_or(|m| m.parameter != parameter || m.clip != clip)
+        {
+            let mut peaks = Vec::with_capacity(self.primary.len());
+            let mut luma = Vec::with_capacity(self.primary.len());
+            let mut peak = 0f32;
+            let weights = match gamut as u8 {
+                0 => BT709,
+                1 => [0.228975, 0.691739, 0.079287],
+                _ => [0.2627, 0.678, 0.0593],
+            };
+            let gamma = hlg_gamma(parameter);
+            for (i, &base) in self.primary.iter().enumerate() {
+                let mut rgb = if let Some(m) = meta {
+                    reconstruct(base, self.map[i], m, parameter)
+                } else {
+                    let value = if parameter > 0. {
+                        let scale = dot(base, weights).max(1e-6).powf(gamma - 1.) * parameter;
+                        base.map(|v| v * scale)
+                    } else {
+                        base
+                    };
+                    convert(value, gamut, false)
+                };
+                if clip {
+                    rgb = rgb.map(|v| v.max(0.));
+                }
+                let [r, g, b] = rgb;
+                let high = r.max(g).max(b).max(0.);
+                let y = dot(rgb, BT709).max(0.);
+                if high.is_finite() && y.is_finite() {
+                    peak = peak.max(high);
+                    peaks.push(high);
+                    luma.push(y);
+                } else {
+                    luma.push(0.);
+                }
+            }
+            let average =
+                (luma.iter().map(|&v| v as f64).sum::<f64>() / peaks.len().max(1) as f64) as f32;
+            let percentile = if peaks.is_empty() {
+                0.
+            } else {
+                let index = ((peaks.len() - 1) as f32 * 0.995).round_ties_even() as usize;
+                *peaks.select_nth_unstable_by(index, f32::total_cmp).1
+            };
+            *cached = Some(Measurements {
+                parameter,
+                clip,
+                luma,
+                stats: Stats {
+                    peak,
+                    percentile,
+                    average,
+                },
+            });
+        }
+        let measured = cached.as_ref().unwrap();
+        let mut stats = measured.stats;
+        if let Some([w, h, x, y]) = viewport
+            && (w > 1. || h > 1.)
+        {
+            let (cols, rows) = self.size;
+            let range = |n: usize, extent: f32, origin: f32| {
+                let start = ((-origin / extent) * n as f32).floor() as usize;
+                let end = (((1. - origin) / extent) * n as f32).ceil() as usize;
+                start.min(n)..end.min(n)
+            };
+            let xs = range(cols, w, x);
+            let ys = range(rows, h, y);
+            let count = xs.len() * ys.len();
+            if count > 0 {
+                let sum: f64 = ys
+                    .map(|row| {
+                        measured.luma[row * cols + xs.start..row * cols + xs.end]
+                            .iter()
+                            .map(|&v| v as f64)
+                            .sum::<f64>()
+                    })
+                    .sum();
+                stats.average = (sum / count as f64) as f32;
+            }
+        }
+        stats
+    }
+}
+
+const BT709: Rgb = [0.2126, 0.7152, 0.0722];
+fn dot([r, g, b]: Rgb, w: Rgb) -> f32 {
+    r * w[0] + g * w[1] + b * w[2]
+}
+
+fn reconstruct(base: Rgb, boost: Rgb, m: Metadata, weight: f32) -> Rgb {
+    if m.headroom[0] > m.headroom[1] {
+        return convert(base, m.base_gamut, false);
+    }
+    if m.apple {
+        let headroom = m.params[1][0].max(1.).powf(weight);
+        return convert(
+            std::array::from_fn(|i| base[i] * (1. + (headroom - 1.) * boost[i])),
+            m.base_gamut,
+            false,
+        );
+    }
+    let hdr = std::array::from_fn(|i| {
+        let value = (base[i] + m.params[3][i]) * (boost[i] * weight).exp2() - m.params[4][i];
+        if m.use_base { value.max(0.) } else { value }
+    });
+    convert(
+        hdr,
+        if m.use_base {
+            m.base_gamut
+        } else {
+            m.alternate_gamut
+        },
+        false,
+    )
+}
+
+fn srgb(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+fn rec709(v: f32) -> f32 {
+    if v < 0.081 {
+        v / 4.5
+    } else {
+        ((v + 0.099) / 1.099).powf(1. / 0.45)
+    }
+}
+fn pq(v: f32) -> f32 {
+    let y = v.powf(32. / 2523.);
+    125. * ((y - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * y).max(1e-6))
+        .powf(16384. / 2610.)
+}
+fn hlg(v: f32) -> f32 {
+    if v <= 0.5 {
+        v * v / 3.
+    } else {
+        (((v - 0.5599107) / 0.17883277).exp() + 0.28466892) / 12.
+    }
+}
+pub(super) fn hlg_gamma(target: f32) -> f32 {
+    (1.2 + 0.42 * ((target * 80.).max(100.) / 1000.).log10()).clamp(1., 1.35)
+}
+
+// Match the matrices in Rendering/Shaders/GainMap.hlsl.
+#[allow(clippy::excessive_precision)]
+fn convert([r, g, b]: Rgb, gamut: f32, from_709: bool) -> Rgb {
+    match (gamut as u8, from_709) {
+        (2, false) => [
+            1.660491 * r - 0.587641 * g - 0.072850 * b,
+            -0.124550 * r + 1.132900 * g - 0.008349 * b,
+            -0.018151 * r - 0.100579 * g + 1.118730 * b,
+        ],
+        (1, false) => [
+            1.224940 * r - 0.224940 * g,
+            -0.042057 * r + 1.042057 * g,
+            -0.019638 * r - 0.078636 * g + 1.098274 * b,
+        ],
+        (3, false) => [
+            2.034368 * r - 0.727634 * g - 0.306733 * b,
+            -0.228827 * r + 1.231753 * g - 0.002927 * b,
+            -0.008558 * r - 0.153268 * g + 1.161827 * b,
+        ],
+        (4, false) => [1.398356 * r - 0.398356 * g, g, -0.042929 * g + 1.042929 * b],
+        (2, true) => [
+            0.6274040 * r + 0.3292820 * g + 0.0433136 * b,
+            0.0690970 * r + 0.9195400 * g + 0.0113612 * b,
+            0.0163916 * r + 0.0880132 * g + 0.8955951 * b,
+        ],
+        (1, true) => [
+            0.822462 * r + 0.177538 * g,
+            0.033194 * r + 0.966806 * g,
+            0.017083 * r + 0.072398 * g + 0.910519 * b,
+        ],
+        (3, true) => [
+            0.529280 * r + 0.330153 * g + 0.140567 * b,
+            0.098366 * r + 0.873464 * g + 0.028170 * b,
+            0.016875 * r + 0.117659 * g + 0.865466 * b,
+        ],
+        (4, true) => [0.715126 * r + 0.284874 * g, g, 0.041162 * g + 0.958838 * b],
+        _ => [r, g, b],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_sampling_obeys_padding_and_matches_gain_pixel_centres() {
+        let rows = [1023u16, 0, 0, 1023, 42, 42, 0, 1023, 0, 1023, 42, 42];
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: rows.as_ptr().cast(),
+            SysMemPitch: 12,
+            ..Default::default()
+        };
+        let encoding = Encoding::Unorm {
+            bits: 10,
+            transfer: 0.,
+            gamut: 0.,
+        };
+        // The source is one pixel wide with two trailing padding words per row.
+        let grid = unsafe { Grid::capture(encoding, &data, (1, 2), (2, 3)) };
+        assert_eq!(
+            grid.primary,
+            [
+                [1., 0., 0.],
+                [1., 0., 0.],
+                [0., 1., 0.],
+                [0., 1., 0.],
+                [0., 1., 0.],
+                [0., 1., 0.]
+            ]
+        );
+    }
+
+    #[test]
+    fn pq_curve_and_hlg_peak_follow_shader() {
+        let mut grid = Grid {
+            size: (3, 1),
+            primary: vec![[0.; 3], [0.5080784; 3], [0.7518271; 3]],
+            map: Vec::new(),
+            measured: RefCell::default(),
+        };
+        grid.decode(
+            Encoding::Unorm {
+                bits: 16,
+                transfer: 3.,
+                gamut: 2.,
+            },
+            None,
+        );
+        let stats = grid.stats(None, 2., 0., false, None);
+        assert!((stats.peak - 12.5).abs() < 0.002);
+        assert!((stats.average - 13.75 / 3.).abs() < 0.001);
+        assert_eq!(stats.peak, stats.percentile);
+        let mut grid = Grid {
+            size: (1, 1),
+            primary: vec![[0.75; 3]],
+            map: Vec::new(),
+            measured: RefCell::default(),
+        };
+        grid.decode(
+            Encoding::Unorm {
+                bits: 10,
+                transfer: 2.,
+                gamut: 2.,
+            },
+            None,
+        );
+        assert!((grid.stats(None, 2., 12.5, false, None).peak - 203. / 80.).abs() < 0.01);
+        assert!(grid.stats(None, 2., 5., false, None).peak < 2.);
+    }
+}

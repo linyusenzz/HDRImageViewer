@@ -11,7 +11,11 @@
 .\rust\target\release\hdr-image-viewer.exe
 ```
 
-指定 Cargo 目标目录时以脚本输出的路径为准。可将图片路径作为第一个参数传入，也可以拖入文件或按 Ctrl+O。左右方向键或 Page Up / Page Down 翻图，+ 和 - 缩放，放大后按住左键平移。双击图片或按 0 适应窗口，倍数相对于适应窗口的尺寸。打开带增益图的图片时，按 **G** 或点击底部的模式按钮，依次切换 HDR、SDR 和增益图。
+指定 Cargo 目标目录时以脚本输出的路径为准。可将图片路径作为第一个参数传入，也可以拖入文件或按 Ctrl+O。左右方向键或 Page Up / Page Down 翻图，+ 和 - 缩放，放大后按住左键平移。双击图片或按 0 适应窗口，倍数相对于适应窗口的尺寸。按 **G** 或点击底部的模式按钮，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
+
+按 **I** 打开「显示与 HDR」。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
+
+显示模式、色域裁剪和侧栏开关保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust\viewer.ini`。手动亮度和白点覆盖仅本次运行有效。设置 `HDR_VIEWER_SETTINGS_DIR` 可指定独立测试目录。
 
 - HEIF、HEIC、AVIF 和 JPEG XL 使用现有的 `external/encoders/x64` 解码组件。缺少时按照[编解码器说明](../docs/CODEC_UPGRADE_2026-10.md)恢复。仅测试 WIC 或 Radiance 可使用 `-SkipCodecs` 跳过复制。运行时保留 EXE 旁的 `encoders/x64` 目录。
 - OpenEXR 复用[项目的原生库](../native/HdrImageViewer.Native/README.md)。先生成 x64 Release 版本，再运行 Rust 构建脚本。找不到该库时脚本会提示，其他格式仍可使用。
@@ -29,7 +33,7 @@
 7. 后台按翻图方向优先预加载相邻图片，最多保留前后各一张。缓存按路径、文件大小和修改时间校验，跳过隐藏、脱机和标有按需下载属性的条目。相邻纹理的预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
 8. WIC 高位深和 JPEG XL 路径可在同一窗口内复用一块 16 位 CPU 缓冲，最大 128 MiB。只有纹理上传成功后才归还缓冲，空闲约 2 秒后释放。
 
-目前优先显示 PQ / HLG 主图，无法解析增益图时保留主图。HEIF 增益图的备用色域暂按 Display P3 处理。当前以 scRGB 1.0 对应 80 nit、HLG 参考峰值 1000 nit 处理，未校准物理显示器。
+目前优先显示 PQ / HLG 主图，无法解析增益图时保留主图。HEIF 增益图的备用色域暂按 Display P3 处理。scRGB 1.0 对应 80 尼特，HLG 按目标屏幕峰值调整，SDR 预览使用 1000 尼特参考峰值。显示器亮度取自 Windows，未经物理校准。
 
 ## 验证
 

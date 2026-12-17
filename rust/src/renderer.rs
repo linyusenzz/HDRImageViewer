@@ -1,7 +1,13 @@
 //! D3D11 presentation for the Reactor SwapChainPanel. The shaders are shared
 //! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
 
-use crate::decode::{Image, Pixels};
+mod samples;
+mod tone;
+use crate::{
+    decode::{Image, Pixels},
+    settings::Controls,
+};
+use samples::Grid;
 use windows::{
     Win32::{
         Foundation::{E_POINTER, HMODULE},
@@ -52,6 +58,13 @@ enum Encoding {
 }
 
 impl Encoding {
+    fn hdr(self) -> bool {
+        match self {
+            Self::Half { .. } | Self::ScRgb => true,
+            Self::Unorm { transfer, .. } => transfer >= 2.,
+            _ => false,
+        }
+    }
     fn multiplier(self) -> f32 {
         match self {
             Self::Unorm { bits, .. } if bits > 8 => 65535.0 / ((1u32 << bits) - 1) as f32,
@@ -72,10 +85,55 @@ pub struct Texture {
     height: f32,
     encoding: Encoding,
     gain: Option<Recovery>,
+    samples: Option<Box<Grid>>,
     pub bytes: u64,
 }
 
 impl Texture {
+    fn constants(&self, controls: Controls, image_layout: [f32; 4]) -> Constants {
+        let (transfer, gamut) = match self.encoding {
+            Encoding::Srgb | Encoding::Codes => (0., 0.),
+            Encoding::ScRgb => (4., 0.),
+            Encoding::Half { gamut, .. } => (5., gamut),
+            Encoding::Unorm {
+                transfer, gamut, ..
+            } => (transfer, gamut),
+        };
+        let multiplier = self.encoding.multiplier();
+        let linear = if matches!(self.encoding, Encoding::Unorm { .. }) {
+            0.0
+        } else {
+            1.0
+        };
+        let mut constants = Constants {
+            source_encoding: [transfer, gamut, 0.0, 0.0],
+            orientation: [1.0, linear, 0.0, 0.0],
+            display_mapping: [1.0, 0.0, 0.0, 0.0],
+            image_layout,
+            view_mode: [1.0, 0.0, 1.0, 0.0],
+            viewer_tools: [0.0, 1.0, 0.0, multiplier],
+            ..Default::default()
+        };
+        if let Encoding::Half { white, .. } = self.encoding {
+            constants.view_mode[2] = white;
+        }
+        if let Some(gain) = &self.gain {
+            let m = &gain.meta;
+            constants.gain_map[..5].copy_from_slice(&m.params);
+            constants.gain_map[5] = [1.0, u8::from(m.apple) as f32, m.base_gamut, 0.0];
+            constants.source_encoding = [
+                u8::from(m.rec709) as f32,
+                0.0,
+                u8::from(!m.use_base) as f32,
+                m.alternate_gamut,
+            ];
+            constants.orientation[3] = gain.multiplier;
+            constants.hdr_capacity[..2].copy_from_slice(&m.headroom);
+        }
+        tone::configure(&mut constants, self, controls);
+        constants
+    }
+
     pub fn info(&self) -> String {
         let format = if self.gain.is_some() {
             "增益图".into()
@@ -101,6 +159,14 @@ impl Texture {
         format!("{} × {}   ·   {format}", self.width, self.height)
     }
 
+    pub fn is_hdr(&self) -> bool {
+        self.has_gain() || self.encoding.hdr()
+    }
+
+    pub fn apple(&self) -> bool {
+        self.gain.as_ref().is_some_and(|g| g.meta.apple)
+    }
+
     pub fn has_gain(&self) -> bool {
         self.gain.is_some()
     }
@@ -110,6 +176,7 @@ impl Texture {
 // immediate context. Background mip generation uses a private command list.
 #[derive(Clone)]
 pub struct Uploader {
+    controls: Controls,
     pub scratch: crate::decode::Scratch,
     device: ID3D11Device,
 }
@@ -130,7 +197,7 @@ pub struct Renderer {
     base_shader: ID3D11PixelShader,
     heif_shader: ID3D11PixelShader,
     gain_shader: ID3D11PixelShader,
-    pub gain_mode: u8,
+    pub controls: Controls,
     size: (u32, u32),
     pan: (f32, f32),
     texture: Option<Texture>,
@@ -236,7 +303,7 @@ impl Renderer {
                 base_shader,
                 heif_shader,
                 gain_shader,
-                gain_mode: 1,
+                controls: Controls::default(),
                 size: (width, height),
                 pan: (0.0, 0.0),
                 texture: None,
@@ -275,6 +342,7 @@ impl Renderer {
 
     pub fn uploader(&self) -> Uploader {
         Uploader {
+            controls: self.controls,
             scratch: self.scratch.clone(),
             device: self.device.clone(),
         }
@@ -326,8 +394,12 @@ impl Uploader {
     pub fn prepare(&self, image: &Image) -> Result<Prepared, String> {
         let mut deferred = None;
         let texture = if let Pixels::Gain(pair) = &image.pixels {
-            let mut base = self.plane(&pair.base, false, &mut deferred)?;
-            let aux = self.plane(&pair.map, true, &mut deferred)?;
+            let size = Some((pair.base.width, pair.base.height));
+            let mut base = self.plane(&pair.base, false, &mut deferred, size)?;
+            let aux = self.plane(&pair.map, true, &mut deferred, size)?;
+            if let (Some(grid), Some(aux_grid)) = (&mut base.samples, aux.samples) {
+                grid.decode(base.encoding, Some((pair.meta, *aux_grid)));
+            }
             base.bytes += aux.bytes;
             base.gain = Some(Recovery {
                 view: aux.view,
@@ -336,8 +408,12 @@ impl Uploader {
             });
             base
         } else {
-            self.plane(image, false, &mut deferred)?
+            self.plane(image, false, &mut deferred, None)?
         };
+        // Prime the first frame on the loader, including prefetched neighbours.
+        if texture.samples.is_some() {
+            let _ = texture.constants(self.controls, [1., 1., 0., 0.]);
+        }
         let commands = deferred
             .map(|ctx: ID3D11DeviceContext| unsafe {
                 created(|out| ctx.FinishCommandList(false, Some(out)))
@@ -356,6 +432,7 @@ impl Uploader {
         image: &Image,
         raw: bool,
         deferred: &mut Option<ID3D11DeviceContext>,
+        gain_grid: Option<(u32, u32)>,
     ) -> Result<Texture, String> {
         let (width, height) = (image.width, image.height);
         let valid = 1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
@@ -448,7 +525,24 @@ impl Uploader {
         };
         // Plane owns the libheif decode buffer. All three inputs remain
         // borrowed until D3D11 has read the last row.
-        unsafe { self.upload(width, height, encoding, &data, deferred) }.map_err(describe)
+        let mut texture =
+            unsafe { self.upload(width, height, encoding, &data, deferred) }.map_err(describe)?;
+        if gain_grid.is_some() || encoding.hdr() {
+            // Each plane is validated above, and still owned by image.
+            let mut samples = unsafe {
+                Grid::capture(
+                    encoding,
+                    &data,
+                    (width, height),
+                    gain_grid.unwrap_or((width, height)),
+                )
+            };
+            if gain_grid.is_none() {
+                samples.decode(encoding, None);
+            }
+            texture.samples = Some(Box::new(samples));
+        }
+        Ok(texture)
     }
 
     /// Safety: data must reference height rows of the stated format, with
@@ -519,6 +613,7 @@ impl Uploader {
             height: height as f32,
             encoding,
             gain: None,
+            samples: None,
             bytes,
         })
     }
@@ -569,52 +664,20 @@ impl Renderer {
             return Ok(());
         };
         let (w, h) = self.extents(texture, zoom);
-        let (mut shader, transfer, gamut, multiplier) = match texture.encoding {
-            Encoding::Srgb | Encoding::Codes => (&self.base_shader, 0.0, 0.0, 1.0),
-            Encoding::ScRgb => (&self.base_shader, 4.0, 0.0, 1.0),
-            Encoding::Half { gamut, .. } => (&self.heif_shader, 5.0, gamut, 1.0),
-            Encoding::Unorm {
-                transfer, gamut, ..
-            } => (
-                &self.heif_shader,
-                transfer,
-                gamut,
-                texture.encoding.multiplier(),
-            ),
-        };
-        let linear = if matches!(texture.encoding, Encoding::Unorm { .. }) {
-            0.0
+        let shader = if texture.has_gain() {
+            &self.gain_shader
+        } else if matches!(
+            texture.encoding,
+            Encoding::Half { .. } | Encoding::Unorm { .. }
+        ) {
+            &self.heif_shader
         } else {
-            1.0
+            &self.base_shader
         };
-        let mut constants = Constants {
-            source_encoding: [transfer, gamut, 0.0, 0.0],
-            orientation: [1.0, linear, 0.0, 0.0],
-            display_mapping: [1.0, 0.0, 0.0, 0.0],
-            image_layout: [w, h, offset(w, self.pan.0), offset(h, self.pan.1)],
-            view_mode: [1.0, 0.0, 1.0, 0.0],
-            viewer_tools: [0.0, 1.0, 0.0, multiplier],
-            ..Default::default()
-        };
-        if let Encoding::Half { white, .. } = texture.encoding {
-            constants.view_mode[2] = white;
-        }
-        if let Some(gain) = &texture.gain {
-            shader = &self.gain_shader;
-            let m = &gain.meta;
-            constants.gain_map[..5].copy_from_slice(&m.params);
-            constants.gain_map[5] = [1.0, u8::from(m.apple) as f32, m.base_gamut, 0.0];
-            constants.source_encoding = [
-                u8::from(m.rec709) as f32,
-                0.0,
-                u8::from(!m.use_base) as f32,
-                m.alternate_gamut,
-            ];
-            constants.orientation[3] = gain.multiplier;
-            constants.hdr_capacity[..2].copy_from_slice(&m.headroom);
-            constants.display_mapping[2] = m.headroom[0].max(m.headroom[1]);
-            constants.view_mode[0] = self.gain_mode as f32;
-        }
+        let constants = texture.constants(
+            self.controls,
+            [w, h, offset(w, self.pan.0), offset(h, self.pan.1)],
+        );
         // The constant buffer is exactly size_of::<Constants>() bytes.
         unsafe {
             self.context.PSSetShader(shader, None);
@@ -701,14 +764,160 @@ mod tests {
         }
     }
 
-    fn half(bits: u16) -> f32 {
-        let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
-        let mantissa = f32::from(bits & 1023);
-        sign * match (bits >> 10) & 31 {
-            0 => mantissa / 16777216.0,
-            31 => f32::NAN,
-            exponent => (1.0 + mantissa / 1024.0) * 2f32.powi(i32::from(exponent) - 15),
+    use crate::settings::Mode;
+    use samples::half;
+    // Decode reference images are unbounded linear scenes, independent of
+    // the monitor attached to the test machine.
+    fn reference_renderer(w: u32, h: u32) -> Renderer {
+        let mut r = Renderer::new(w, h).unwrap();
+        r.controls.prefs.mode = Mode::Alternate;
+        r
+    }
+
+    fn test_display() -> crate::display::Display {
+        crate::display::Display {
+            hdr: true,
+            white: 2.,
+            peak: 8.,
+            sustained: 3.,
         }
+    }
+    fn red(r: &Renderer) -> f32 {
+        half(first_pixel(r).unwrap()[0])
+    }
+
+    #[test]
+    fn gpu_switches_tone_curves_on_the_same_texture() {
+        let mut r = Renderer::new(1, 1).unwrap();
+        r.controls.display = test_display();
+        r.load(&Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Half(vec![0x4c00, 0x4c00, 0x4c00, 0x3c00], 0.),
+        })
+        .unwrap();
+        // Full-field 1280 nits. 640 nit physical ceiling, 160 nit SDR white.
+        for (mode, expected) in [
+            (Mode::Adaptive, 8.),
+            (Mode::Sdr, 2.),
+            (Mode::Alternate, 16.),
+            (Mode::Gain, 8.),
+        ] {
+            r.controls.prefs.mode = mode;
+            let value = red(&r);
+            assert!((value - expected).abs() < 0.02, "{mode:?} got {value}");
+        }
+        r.controls.prefs.mode = Mode::Alternate;
+        r.controls.white_nits = Some(101.5);
+        assert!((red(&r) - 8.).abs() < 0.02);
+        r.controls.prefs.mode = Mode::Adaptive;
+        r.controls.white_nits = None;
+        r.controls.display.peak = 12.;
+        assert!((red(&r) - 12.).abs() < 0.02);
+        r.controls.headroom = crate::settings::Headroom::Manual;
+        r.controls.peak_nits = Some(400.);
+        let value = red(&r);
+        assert!(value > 0. && value <= 5.01, "manual {value}");
+        r.controls.headroom = crate::settings::Headroom::Abl;
+        let abl = red(&r);
+        assert!(abl > 0. && abl < 11.99, "ABL {abl}");
+    }
+
+    #[test]
+    fn gpu_sdr_white_and_wide_gamut_clip_follow_display() {
+        let mut r = Renderer::new(1, 1).unwrap();
+        r.controls.display = test_display();
+        r.load(&Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba8(vec![255; 4]),
+        })
+        .unwrap();
+        assert!((red(&r) - 2.).abs() < 0.005);
+        r.controls.display = Default::default();
+        assert!((red(&r) - 1.).abs() < 0.005);
+        r.controls.display = test_display();
+        r.controls.prefs.mode = Mode::Alternate;
+        r.load(&Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Half(vec![0, 0x3c00, 0, 0x3c00], 1.),
+        })
+        .unwrap();
+        assert!(red(&r) < -0.21);
+        r.controls.prefs.clip = true;
+        assert!(red(&r).abs() < 0.003);
+    }
+
+    #[test]
+    fn abl_uses_visible_luma_and_preserves_global_peaks() {
+        let mut r = Renderer::new(2, 1).unwrap();
+        r.controls.display = test_display();
+        r.load(&Image {
+            width: 2,
+            height: 1,
+            pixels: Pixels::ScRgb(vec![[0., 0., 0., 1.], [16., 16., 16., 1.]]),
+        })
+        .unwrap();
+        let texture = r.texture.as_ref().unwrap();
+        let left = [2., 1., 0., 0.];
+        let right = [2., 1., -1., 0.];
+        let system = texture.constants(r.controls, left);
+        assert_eq!(
+            system.tone_map,
+            texture.constants(r.controls, right).tone_map
+        );
+        assert!((system.tone_map[0][3] - 8.).abs() < 0.001);
+        r.controls.headroom = crate::settings::Headroom::Abl;
+        let dark = texture.constants(r.controls, left);
+        let light = texture.constants(r.controls, right);
+        assert_eq!(dark.tone_map[0][3], 0.);
+        assert!((light.tone_map[0][3] - 16.).abs() < 0.001);
+        assert_eq!(dark.tone_map[0][2], light.tone_map[0][2]);
+        assert!(light.tone_map[1][2] < dark.tone_map[1][2]);
+        assert!(light.tone_map[1][3] < dark.tone_map[1][3]);
+    }
+
+    #[test]
+    fn adaptive_gain_weight_and_sdr_white_across_displays() {
+        let pixel = |v| Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba8(vec![v, v, v, 255]),
+        };
+        let image = crate::gain::Pair::combine(
+            pixel(128),
+            pixel(255),
+            crate::gain::Metadata {
+                params: [[0.; 4], [4.; 4], [1.; 4], [0.; 4], [0.; 4]],
+                headroom: [0., 4.],
+                apple: false,
+                use_base: true,
+                base_gamut: 0.,
+                alternate_gamut: 0.,
+                rec709: false,
+            },
+        );
+        let mut r = Renderer::new(1, 1).unwrap();
+        r.controls.display = test_display();
+        r.load(&image).unwrap();
+        let base = 0.215861 * 203. / 80.;
+        for (mode, expected) in [
+            (Mode::Adaptive, base * 4.),
+            (Mode::Alternate, base * 16.),
+            (Mode::Sdr, 0.215861 * 2.),
+            (Mode::Gain, 2.),
+        ] {
+            r.controls.prefs.mode = mode;
+            let value = red(&r);
+            assert!(
+                (value - expected).abs() < 0.012,
+                "{mode:?} got {value} wanted {expected}"
+            );
+        }
+        r.controls.prefs.mode = Mode::Adaptive;
+        r.controls.display.peak = 4.;
+        assert!((red(&r) - base * 2.).abs() < 0.005);
     }
 
     #[test]
@@ -733,16 +942,16 @@ mod tests {
             },
         );
         assert_eq!(image.texture_bytes(), 8);
-        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut renderer = reference_renderer(1, 1);
         renderer.load(&image).unwrap();
         let white = 203.0 / 80.0;
         let mid = 128.0 / 255.0;
         for (mode, expected) in [
-            (1, [2.0 * white, 2f32.powf(2.0 * mid) * white, white]),
+            (2, [2.0 * white, 2f32.powf(2.0 * mid) * white, white]),
             (0, [1.0; 3]),
             (3, [1.0, mid, 0.0]),
         ] {
-            renderer.gain_mode = mode;
+            renderer.controls.prefs.mode = Mode::ALL[mode];
             let actual = first_pixel(&renderer).unwrap().map(half);
             for (got, want) in actual.iter().zip(expected) {
                 assert!(
@@ -766,7 +975,7 @@ mod tests {
             pixels: Pixels::Rgba8(vec![255, 0, 128, 255]),
         };
         let image = crate::gain::Pair::combine(white(), map, crate::apple::metadata(4.0));
-        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut renderer = reference_renderer(1, 1);
         renderer.load(&image).unwrap();
         let actual = first_pixel(&renderer).unwrap().map(half);
         let mid = ((128.0f32 / 255.0 + 0.099) / 1.099).powf(1.0 / 0.45);
@@ -777,7 +986,7 @@ mod tests {
 
     #[test]
     fn native_ten_bit_inverse_map_preserves_hdr_base_and_recovers_sdr() {
-        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut renderer = reference_renderer(1, 1);
         let upload = |pixel: [u16; 4]| {
             let data = D3D11_SUBRESOURCE_DATA {
                 pSysMem: pixel.as_ptr().cast(),
@@ -813,8 +1022,8 @@ mod tests {
             },
         });
         renderer.select(base);
-        for (mode, expected) in [(1, [203.0 / 80.0; 3]), (0, [1.0, 0.5, 1.0])] {
-            renderer.gain_mode = mode;
+        for (mode, expected) in [(2, [203.0 / 80.0; 3]), (0, [1.0, 0.5, 1.0])] {
+            renderer.controls.prefs.mode = Mode::ALL[mode];
             let pixel = first_pixel(&renderer).unwrap().map(half);
             for (got, want) in pixel.iter().zip(expected) {
                 assert!((got - want).abs() < 0.01, "mode {mode}: {pixel:?}");
@@ -827,7 +1036,7 @@ mod tests {
     fn gpu_gain_reconstruction() {
         let directory =
             std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_GAIN_SAMPLES").unwrap());
-        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut renderer = reference_renderer(1, 1);
         let mut worst = 0.0f64;
         for name in [
             "ultrahdr-Rgb.jpg",
@@ -889,7 +1098,7 @@ mod tests {
     #[ignore = "requires HDR_VIEWER_INTEGRATION pointing at the release integration output"]
     fn release_hdr_roundtrips() {
         let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
-        let mut renderer = Renderer::new(640, 320).unwrap();
+        let mut renderer = reference_renderer(640, 320);
         let mut render = |name: &str| {
             let image =
                 crate::decode::load(&dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -980,7 +1189,7 @@ mod tests {
                 .join("codecs");
         let original = std::fs::read(directory.join("ultrahdr-Rgb.jpg")).unwrap();
         let path = std::env::temp_dir().join(format!("hdr-exif-{}.jpg", std::process::id()));
-        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut renderer = reference_renderer(1, 1);
         let mut render = |file: &std::path::Path| {
             let image = crate::decode::load(file).unwrap();
             renderer.resize(image.width, image.height).unwrap();
@@ -1029,7 +1238,7 @@ mod tests {
 
     #[test]
     fn decodes_low_bit_aligned_heif_hdr_on_gpu() {
-        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut renderer = reference_renderer(1, 1);
         // PQ 769/1023 -> 998.93 nits, HLG 3079/4095 -> 205.52 nits
         // (1000 nit reference display). Expected values are FP16 scRGB.
         for (bits, transfer, value, expected) in
@@ -1059,7 +1268,7 @@ mod tests {
 
     #[test]
     fn downsample_averages_light_instead_of_pq_codes() {
-        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut renderer = reference_renderer(1, 1);
         // A single 999-nit highlight in a 2x2 block gives ~250 nits.
         let mut pixels = [[0u16, 0, 0, 1023]; 4];
         pixels[0] = [769, 769, 769, 1023];
@@ -1084,7 +1293,7 @@ mod tests {
 
     #[test]
     fn preserves_scrgb_highlights_and_linearizes_srgb_after_resize() {
-        let mut renderer = Renderer::new(2, 2).unwrap();
+        let mut renderer = reference_renderer(2, 2);
         renderer.set_scale(1.25, 1.25).unwrap();
         renderer
             .load(&Image {

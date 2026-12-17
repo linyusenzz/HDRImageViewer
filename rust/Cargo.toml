@@ -10,6 +10,8 @@ roxmltree = "0.21.2"
 windows-reactor = "=0.101.0"
 windows = { version = "=0.101.0", features = [
     "Win32_Foundation",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

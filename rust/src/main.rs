@@ -6,6 +6,7 @@ mod bench;
 mod cache;
 mod color;
 mod decode;
+mod display;
 mod exr;
 mod files;
 mod gain;
@@ -13,6 +14,7 @@ mod heif;
 mod jxl;
 mod native;
 mod renderer;
+mod settings;
 mod viewer;
 
 use windows_reactor::{App, WindowPolicy, WindowTheme};

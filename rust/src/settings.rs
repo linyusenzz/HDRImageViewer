@@ -1,0 +1,182 @@
+use crate::display::Display;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+// Numeric order is shared with ViewModeParams in GainMap.hlsl.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
+pub enum Mode {
+    Sdr,
+    #[default]
+    Adaptive,
+    Alternate,
+    Gain,
+}
+
+impl Mode {
+    pub const ALL: [Self; 4] = [Self::Sdr, Self::Adaptive, Self::Alternate, Self::Gain];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Adaptive => "自适应 HDR",
+            Self::Alternate => "完整 HDR",
+            Self::Gain => "增益图",
+        }
+    }
+
+    pub fn effective(self, hdr: bool, gain: bool) -> Self {
+        if !hdr {
+            Self::Sdr
+        } else if self == Self::Gain && !gain {
+            Self::Adaptive
+        } else {
+            self
+        }
+    }
+
+    pub fn next(self, gain: bool) -> Self {
+        match self {
+            Self::Adaptive => Self::Sdr,
+            Self::Sdr if gain => Self::Gain,
+            Self::Sdr | Self::Gain => Self::Alternate,
+            Self::Alternate => Self::Adaptive,
+        }
+    }
+
+    pub fn uses_white(self) -> bool {
+        matches!(self, Self::Adaptive | Self::Alternate)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(u8)]
+pub enum Headroom {
+    #[default]
+    System,
+    Manual,
+    Abl,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Preferences {
+    pub mode: Mode,
+    pub clip: bool,
+    pub inspector: bool,
+}
+
+// Slider positions and overrides only live for the current viewer session.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Controls {
+    pub prefs: Preferences,
+    pub display: Display,
+    pub headroom: Headroom,
+    pub peak_nits: Option<f32>,
+    pub white_nits: Option<f32>,
+}
+
+impl Controls {
+    pub fn target(self) -> f32 {
+        self.peak_nits
+            .unwrap_or_else(|| self.display.default_target())
+            .clamp(100., 4000.)
+    }
+
+    pub fn reference(self, apple: bool) -> f32 {
+        if apple {
+            self.display.white * 80.
+        } else {
+            203.
+        }
+    }
+}
+
+impl Preferences {
+    fn path() -> Option<PathBuf> {
+        let dir = std::env::var_os("HDR_VIEWER_SETTINGS_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA")
+                    .map(|v| PathBuf::from(v).join("HDRImageViewer.Rust"))
+            })?;
+        Some(dir.join("viewer.ini"))
+    }
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|s| Self::parse(&s))
+            .unwrap_or_default()
+    }
+    fn parse(s: &str) -> Self {
+        let mut result = Self::default();
+        for (key, value) in s.lines().filter_map(|line| line.split_once('=')) {
+            match key {
+                "mode" => {
+                    result.mode = value
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| Mode::ALL.get(i).copied())
+                        .unwrap_or_default()
+                }
+                "clip" => result.clip = value == "true",
+                "inspector" => result.inspector = value == "true",
+                _ => {}
+            }
+        }
+        result
+    }
+    pub fn save(self) -> io::Result<()> {
+        if let Some(path) = Self::path() {
+            self.write(&path)?;
+        }
+        Ok(())
+    }
+    fn write(self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::write(
+            &temp,
+            format!(
+                "mode={}\nclip={}\ninspector={}\n",
+                self.mode as u8, self.clip, self.inspector
+            ),
+        )?;
+        fs::rename(temp, path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fallback_does_not_replace_preferred_mode() {
+        let mode = Mode::Gain;
+        assert_eq!(mode.effective(false, false), Mode::Sdr);
+        assert_eq!(mode.effective(true, false), Mode::Adaptive);
+        assert_eq!(mode.effective(true, true), Mode::Gain);
+        assert_eq!(Mode::Sdr.next(false), Mode::Alternate);
+    }
+    #[test]
+    fn settings_round_trip_and_corrupt_values() {
+        let path = std::env::temp_dir().join(format!("hdr-viewer-{}-test.ini", std::process::id()));
+        let prefs = Preferences {
+            mode: Mode::Alternate,
+            clip: true,
+            inspector: true,
+        };
+        Preferences::default().write(&path).unwrap();
+        prefs.write(&path).unwrap();
+        assert_eq!(
+            Preferences::parse(&fs::read_to_string(&path).unwrap()),
+            prefs
+        );
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            Preferences::parse("mode=999\nclip=oops\nnew-option=1"),
+            Preferences::default()
+        );
+    }
+}
