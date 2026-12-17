@@ -10,6 +10,10 @@ using System.Threading;
 
 public static class ViewerProbe
 {
+    public static bool Panorama { get; set; }
+    public static int Width => Panorama ? 20003 : 4000;
+    public static int Height => Panorama ? 1408 : 3000;
+
     [StructLayout(LayoutKind.Sequential)]
     struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
@@ -55,7 +59,8 @@ public static class ViewerProbe
                 if (handle != IntPtr.Zero && GetWindowRect(handle, out Rect r))
                 {
                     int x = r.Left + (r.Right - r.Left) * 3 / 8;
-                    int y = (r.Top + r.Bottom) / 2;
+                    // Stay inside the thin image band with or without the filmstrip.
+                    int y = (r.Top + r.Bottom) / 2 - (Panorama ? (r.Bottom - r.Top) / 40 : 0);
                     var hit = WindowFromPoint(((long)y << 32) | (uint)x);
                     GetWindowThreadProcessId(hit, out int id);
                     if (process.Id == id)
@@ -119,18 +124,18 @@ public static class ViewerProbe
 
     public static void Generate(string path, bool green)
     {
-        const int width = 4000, height = 3000;
+        int width = Width, height = Height;
         using var file = new FileStream(path,FileMode.CreateNew);
         file.Write(new byte[] {137,80,78,71,13,10,26,10});
         using var header = new MemoryStream();
-        Write32(header, width);
-        Write32(header, height);
+        Write32(header, (uint)width);
+        Write32(header, (uint)height);
         header.Write(new byte[]{16,2,0,0,0});
         Chunk(file,"IHDR",header.ToArray());
         Chunk(file,"cICP",new byte[]{9,16,0,1});
         byte[] row = new byte[1 + width * 6];
         for (int x = 0; x < width; ++x)
-            BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(1 + x*6 + (green ? 2 : 0)), (ushort)(22000 + x * 5));
+            BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(1 + x*6 + (green ? 2 : 0)), (ushort)(22000 + x * 20000 / width));
         using var data = new MemoryStream();
         using (var z = new ZLibStream(data, CompressionLevel.Fastest, true))
             for (int y = 0; y < height; ++y) z.Write(row);

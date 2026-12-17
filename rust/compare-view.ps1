@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Official,
     [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
     [switch]$Edges,
+    [switch]$Panorama,
     [ValidateRange(4, 100)][int]$EdgeCount = 4,
     [ValidateRange(25, 10000)][int]$DwellMs = 300,
     [ValidateRange(1, 20)][int]$Rounds = 4,
@@ -19,6 +20,7 @@ $officialPath = (Get-Item -LiteralPath $Official).FullName
 $rustPath = (Get-Item -LiteralPath $Viewer).FullName
 $code = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'bench\ScreenProbe.cs.txt') -Raw
 Add-Type -TypeDefinition $code
+[ViewerProbe]::Panorama = $Panorama.IsPresent
 $root = Join-Path $PSScriptRoot ('target\screen-probe\' + [guid]::NewGuid().ToString('N'))
 $folder = Join-Path $root 'pictures'
 $null = New-Item -ItemType Directory -Path $folder
@@ -66,6 +68,8 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
         $process.Refresh()
         [PSCustomObject]@{
             Build = $Build
+            ImageWidth = [ViewerProbe]::Width
+            ImageHeight = [ViewerProbe]::Height
             Edges = $Edges.IsPresent
             PictureCount = if ($Edges) { $EdgeCount } else { 2 }
             DwellMs = $DwellMs

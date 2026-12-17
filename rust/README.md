@@ -54,9 +54,9 @@ $preview = .\rust\package-msix.ps1
 
 ## 图像路径和边界
 
-1. 后台线程用 libheif 解码主图，由 `Plane` 独占解码结果，同时保留真实行跨度、位深和 NCLX 色彩信息。单边上限 16384 像素，单个解码像素缓冲上限 1 GiB。
+1. 后台线程用 libheif 解码主图，由 `Plane` 独占解码结果，同时保留真实行跨度、位深和 NCLX 色彩信息。查看器的单边上限为 131,072 像素，单层解码像素上限为 1 GiB。各格式还受解码器限制。
 2. D3D11 从原生缓冲直接初始化不可变纹理。上传仍需 CPU 到 GPU 的传输。应用无需额外分配一份 CPU 全图和一份 CPU 预览图。纹理创建完成后即可释放原生图像。
-3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩小时按线性光和透明度做面积平均，极端缩小时每个目标像素最多采样 8 × 8 个点。放大和平移复用同一张全尺寸纹理。
+3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩小时按线性光和透明度做面积平均，极端缩小时每个目标像素最多采样 8 × 8 个点。放大和平移复用原尺寸纹理。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。
 4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息，保留 16 位样本，浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
 5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
 6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。Radiance RGBE / XYZE 由 Rust 解码。
@@ -64,6 +64,8 @@ $preview = .\rust\package-msix.ps1
 8. 文件夹索引监听变化通知，在不支持通知的目录中短暂缓存结果。胶片栏只创建可见范围附近的控件，用解码缓冲生成小预览，按需加载其他本地文件。WIC 支持先缩放再取像素，部分原生格式仍需整图解码。启用默认保护时，对云端占位文件只查询系统缩略图缓存，主动打开图片可能触发下载。
 9. 单张、裁剪和批量导出共用 GPU 转换。JPEG XL 在进程内送入 libjxl。AVIF 和 HEIC 在着色器里将 BT.2020 转为 10 位全范围 YUV，计算场景亮度统计，分别交给 libavif 和 libheif。JPEG XR 使用系统 WIC 编码器。增益图导出则将线性 BT.2100 半精度数据送入 libultrahdr。以上路径均不需要外部编码程序或临时 PNG。
 10. WIC 高位深和 JPEG XL 路径可在同一窗口内复用一块 16 位 CPU 缓冲，最大 128 MiB。只有纹理上传成功后才归还缓冲，空闲约 2 秒后释放。
+
+**超宽和超高图片**仍需整层解码。单独获取胶片栏缩略图时，EXR 可直接请求长边 240 像素的预览，JPEG XL 仍需整图解码。超出单张纹理尺寸时，PNG、TIFF、EXR 和单层 HDR JPEG XL 支持分块回读再拼接，仍须为完整输出分配内存。普通 JPEG 单边最多 65,535 像素，具体取决于编码器。HEIC、AVIF、JPEG XR 和增益图导出单边最多 16,384 像素，可以先裁剪到支持的尺寸。详见[分块与裁剪验证](PARITY.md#超宽和超高图片)。
 
 目前优先显示 PQ / HLG 主图，无法解析增益图时保留主图。HEIF 和 AVIF 需要在备用色域重建时，读取 tmap 项目关联的 nclx 或 ICC，未识别时按 Display P3 处理。scRGB 1.0 对应 80 尼特，HLG 按目标屏幕峰值调整，SDR 预览使用 1000 尼特参考峰值。
 
@@ -80,6 +82,7 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 
 ```powershell
 .\rust\test-ui.ps1 -Integration .\artifacts\integration-1.0.50
+.\rust\test-panorama.ps1
 .\rust\test-languages.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-export.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-batch.ps1 -Integration .\artifacts\integration-1.0.50
