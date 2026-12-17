@@ -24,25 +24,69 @@ pub(super) struct Heatmap {
     constants: ID3D11Buffer,
 }
 
+// Only pixel centres inside the projected image contribute to either
+// histogram. Keep the full canvas coordinates for pointer sampling.
+#[derive(Clone, Copy)]
+struct Region {
+    canvas: (u32, u32),
+    origin: (u32, u32),
+    size: (u32, u32),
+}
+
+impl Region {
+    fn visible(canvas: (u32, u32), [w, h, x, y]: [f32; 4]) -> Self {
+        let edge = |v: f32, n: u32| (v * n as f32 - 0.5).ceil().clamp(0., n as f32) as u32;
+        let origin = (edge(x, canvas.0), edge(y, canvas.1));
+        let size = (
+            edge(x + w, canvas.0).saturating_sub(origin.0),
+            edge(y + h, canvas.1).saturating_sub(origin.1),
+        );
+        Self {
+            canvas,
+            origin,
+            size: if size.0 == 0 || size.1 == 0 {
+                (0, 0)
+            } else {
+                size
+            },
+        }
+    }
+
+    fn target_size(self) -> WinResult<(u32, u32)> {
+        // Bound the temporary full-canvas GPU target at 256 MiB (8K UHD)
+        // and each compact staging / CPU snapshot at 128 MiB.
+        let (w, h) = self.size;
+        if u64::from(self.canvas.0) * u64::from(self.canvas.1) > 32 * 1024 * 1024
+            || u64::from(w) * u64::from(h) > 16 * 1024 * 1024
+        {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        // A subpixel image may cover no pixel centres. D3D11 still needs
+        // nonzero dimensions, while the snapshot keeps an empty sample set.
+        if w == 0 || h == 0 {
+            return Ok((1, 1));
+        }
+        Ok(self.size)
+    }
+}
+
 pub struct Pending {
     staging: ID3D11Texture2D,
-    size: (u32, u32),
-    layout: [f32; 4],
+    region: Region,
     white: f32,
 }
 
 pub struct Frame {
     pixels: Vec<[u16; 4]>,
-    size: (u32, u32),
-    layout: [f32; 4],
+    region: Region,
     white: f32,
 }
 
 impl Renderer {
-    fn scene_buffer(&self, staging: bool) -> WinResult<ID3D11Texture2D> {
+    fn scene_buffer(&self, size: (u32, u32), staging: bool) -> WinResult<ID3D11Texture2D> {
         let mut desc = D3D11_TEXTURE2D_DESC {
-            Width: self.size.0,
-            Height: self.size.1,
+            Width: size.0,
+            Height: size.1,
             Format: SURFACE,
             ArraySize: 1,
             MipLevels: 1,
@@ -65,7 +109,7 @@ impl Renderer {
         let mut cache = self.heat.borrow_mut();
         unsafe {
             if cache.is_none() {
-                let buffer = self.scene_buffer(false)?;
+                let buffer = self.scene_buffer(self.size, false)?;
                 let desc = D3D11_BUFFER_DESC {
                     ByteWidth: 9 * 16,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
@@ -119,12 +163,13 @@ impl Renderer {
         comparison: Option<crate::settings::Mode>,
     ) -> WinResult<Pending> {
         let texture = self.texture.as_ref().ok_or(E_POINTER)?;
-        // Bound each allocation at 128 MiB. Larger desktops can still render.
-        if self.size.0 as u64 * self.size.1 as u64 > 16 * 1024 * 1024 {
-            return Err(E_OUTOFMEMORY.into());
-        }
-        let buffer = self.scene_buffer(false)?;
-        let staging = self.scene_buffer(true)?;
+        let layout = self.layout(texture, zoom);
+        let region = Region::visible(self.size, layout);
+        let size = region.target_size()?;
+        // Moving the viewport can change GPU interpolation at FP16 precision.
+        // Render in the original coordinate system and crop only the copy.
+        let buffer = self.scene_buffer(self.size, false)?;
+        let staging = self.scene_buffer(size, true)?;
         unsafe {
             let target =
                 created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
@@ -139,7 +184,7 @@ impl Renderer {
                     texture,
                     Scene {
                         size: self.size,
-                        layout: self.layout(texture, zoom),
+                        layout,
                         controls,
                         split: None,
                         clean: true,
@@ -149,13 +194,25 @@ impl Renderer {
             } else {
                 self.draw_scene(zoom, &target, true);
             }
-            self.context.CopyResource(&staging, &buffer);
+            let (left, top) = region.origin;
+            let (w, h) = region.size;
+            if w > 0 && h > 0 {
+                let rect = D3D11_BOX {
+                    left,
+                    top,
+                    front: 0,
+                    right: left + w,
+                    bottom: top + h,
+                    back: 1,
+                };
+                self.context
+                    .CopySubresourceRegion(&staging, 0, 0, 0, 0, &buffer, 0, Some(&rect));
+            }
             self.context.Flush();
         }
         Ok(Pending {
             staging,
-            size: self.size,
-            layout: self.layout(texture, zoom),
+            region,
             white: self.controls.display.white,
         })
     }
@@ -173,8 +230,12 @@ impl Renderer {
                 Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
                 result => result?,
             }
-            let (w, h) = request.size;
-            let mut pixels = Vec::with_capacity((w * h) as usize);
+            let (w, h) = request.region.size;
+            let mut pixels = Vec::new();
+            if pixels.try_reserve_exact((w * h) as usize).is_err() {
+                self.context.Unmap(&request.staging, 0);
+                return Err(E_OUTOFMEMORY.into());
+            }
             // RGBA16F staging rows may have padding. The copy owns its data
             // before the mapped resource is released back to the UI context.
             for y in 0..h as usize {
@@ -187,8 +248,7 @@ impl Renderer {
             self.context.Unmap(&request.staging, 0);
             Ok(Some(Frame {
                 pixels,
-                size: request.size,
-                layout: request.layout,
+                region: request.region,
                 white: request.white,
             }))
         }
@@ -211,28 +271,18 @@ fn nits([r, g, b]: [f32; 3]) -> f32 {
 }
 
 impl Frame {
-    fn bounds(&self) -> [usize; 4] {
-        let [w, h, x, y] = self.layout;
-        let (width, height) = self.size;
-        let edge = |v: f32, n: u32| (v * n as f32 - 0.5).ceil().clamp(0., n as f32) as usize;
-        [
-            edge(x, width),
-            edge(y, height),
-            edge(x + w, width),
-            edge(y + h, height),
-        ]
+    fn rows(&self) -> impl Iterator<Item = &[[u16; 4]]> {
+        self.pixels.chunks_exact(self.region.size.0.max(1) as usize)
     }
 
     pub fn distribution(self, cancelled: impl Fn() -> bool) -> Option<gamut::Distribution> {
         let mut d = gamut::Distribution::new();
-        let [left, top, right, bottom] = self.bounds();
         let lut = samples::half_table();
-        for y in top..bottom {
+        for row in self.rows() {
             if cancelled() {
                 return None;
             }
-            let start = y * self.size.0 as usize;
-            for &[r, g, b, _] in &self.pixels[start + left..start + right] {
+            for &[r, g, b, _] in row {
                 let rgb = [r, g, b].map(|v| lut[v as usize]);
                 d.add(rgb, nits(rgb));
             }
@@ -246,8 +296,7 @@ impl Frame {
         let mut histogram = [0u32; 64];
         let mut channels = [[0u32; 256]; 3];
         let mut distribution = gamut::Distribution::new();
-        let [left, top, right, bottom] = self.bounds();
-        let count = ((right - left) * (bottom - top)) as u32;
+        let count = self.pixels.len() as u32;
         let lut = samples::half_table();
         let bins: Vec<_> = lut
             .iter()
@@ -263,12 +312,11 @@ impl Frame {
                 (position * 256.) as u8
             })
             .collect();
-        for y in top..bottom {
+        for row in self.rows() {
             if cancelled() {
                 return None;
             }
-            let start = y * self.size.0 as usize;
-            for &[r, g, b, _] in &self.pixels[start + left..start + right] {
+            for &[r, g, b, _] in row {
                 let rgb = [r, g, b].map(|v| lut[v as usize]);
                 let value = nits(rgb);
                 peak = peak.max(value);
@@ -302,16 +350,24 @@ impl Snapshot {
     }
 
     pub fn sample(&self, u: f64, v: f64) -> Option<([usize; 2], [f32; 3], f32)> {
-        let [l, t, r, b] = self.frame.bounds();
-        let (w, h) = self.frame.size;
-        let x = (u * w as f64).floor() as usize;
-        let y = (v * h as f64).floor() as usize;
-        if u < 0. || v < 0. || !(l..r).contains(&x) || !(t..b).contains(&y) {
+        let Region {
+            canvas,
+            origin,
+            size,
+        } = self.frame.region;
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
             return None;
         }
-        let [r, g, b, _] = self.frame.pixels[y * w as usize + x];
+        let x = (u * canvas.0 as f64).floor() as u32;
+        let y = (v * canvas.1 as f64).floor() as u32;
+        let col = x.checked_sub(origin.0)?;
+        let row = y.checked_sub(origin.1)?;
+        if col >= size.0 || row >= size.1 {
+            return None;
+        }
+        let [r, g, b, _] = self.frame.pixels[(row * size.0 + col) as usize];
         let rgb = [r, g, b].map(samples::half);
-        Some(([x, y], rgb, nits(rgb)))
+        Some(([x as usize, y as usize], rgb, nits(rgb)))
     }
 }
 
@@ -358,11 +414,119 @@ mod tests {
     use super::*;
 
     #[test]
+    fn analysis_limit_counts_only_the_visible_picture() {
+        let canvas = (7680, 4320);
+        let region = Region::visible(canvas, [1., 0.25, 0., 0.375]);
+        assert_eq!(region.origin, (0, 1620));
+        assert_eq!(region.target_size().unwrap(), (7680, 1080));
+        assert!(
+            Region::visible(canvas, [1., 1., 0., 0.])
+                .target_size()
+                .is_err()
+        );
+        assert!(
+            Region::visible((8192, 8192), [1., 0.1, 0., 0.45])
+                .target_size()
+                .is_err()
+        );
+        let empty = Region::visible(canvas, [1., 0.00001, 0., 0.5]);
+        assert_eq!(empty.target_size().unwrap(), (1, 1));
+        assert_eq!(empty.size, (0, 0));
+    }
+
+    fn finish(r: &Renderer, pending: Pending) -> Frame {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(frame) = r.poll_analysis(&pending).unwrap() {
+                return frame;
+            }
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn full_canvas(r: &Renderer, zoom: f32) -> Frame {
+        let buffer = r.scene_buffer(r.size, false).unwrap();
+        let staging = r.scene_buffer(r.size, true).unwrap();
+        unsafe {
+            let target =
+                created(|out| r.device.CreateRenderTargetView(&buffer, None, Some(out))).unwrap();
+            r.context.ClearRenderTargetView(&target, &[0.; 4]);
+            r.draw_scene(zoom, &target, true);
+            r.context.CopyResource(&staging, &buffer);
+            r.context.Flush();
+        }
+        finish(
+            r,
+            Pending {
+                staging,
+                region: Region::visible(r.size, [1., 1., 0., 0.]),
+                white: r.controls.display.white,
+            },
+        )
+    }
+
+    #[test]
+    fn compact_capture_matches_full_canvas_and_preserves_coordinates() {
+        let mut r = Renderer::new(1430, 1109).unwrap();
+        r.split = Some(0.415);
+        for (width, height, zoom) in [(20003, 1408, 1.), (127, 20003, 0.75), (137, 216, 1.25)] {
+            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let v = 0x3c00 + (((x / 17 + y / 19) % 5) as u16 * 0x400);
+                    pixels.extend_from_slice(&[v, 0x3800, 0x4000, 0x3c00]);
+                }
+            }
+            r.load(&Image {
+                width,
+                height,
+                pixels: Pixels::Half(pixels, 0.),
+            })
+            .unwrap();
+            let reference = full_canvas(&r, zoom);
+            let pending = r.capture(zoom, None).unwrap();
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { pending.staging.GetDesc(&mut desc) };
+            let compact = finish(&r, pending);
+            let (x, y) = compact.region.origin;
+            let (w, h) = compact.region.size;
+            assert_eq!((desc.Width, desc.Height), (w, h));
+            assert_eq!(compact.pixels.len(), (w * h) as usize);
+            if width == 20003 {
+                assert_eq!((w, h), (1430, 101));
+            }
+            eprintln!(
+                "analysis {width}x{height} at {zoom}: {} -> {} bytes",
+                reference.pixels.len() * 8,
+                compact.pixels.len() * 8
+            );
+            for (i, row) in compact.rows().enumerate() {
+                let offset = (i + y as usize) * r.size.0 as usize + x as usize;
+                for (col, &pixel) in row.iter().enumerate() {
+                    assert_eq!(
+                        pixel,
+                        reference.pixels[offset + col],
+                        "source {width} pixel {col},{i}"
+                    );
+                }
+            }
+            let snap = compact.measure(Default::default(), || false).unwrap();
+            assert_eq!(snap.count, w * h);
+            for (cx, cy) in [(x, y), (x + w - 1, y + h - 1)] {
+                let u = (f64::from(cx) + 0.5) / f64::from(r.size.0);
+                let v = (f64::from(cy) + 0.5) / f64::from(r.size.1);
+                assert_eq!(snap.sample(u, v).unwrap().0, [cx as usize, cy as usize]);
+            }
+            assert!(snap.sample(0., 0.).is_none());
+        }
+    }
+
+    #[test]
     fn probe_and_histograms_only_include_image_pixels() {
         let frame = Frame {
-            pixels: vec![[0x3c00; 4], [0x4000; 4], [0; 4], [0x4400; 4]],
-            size: (4, 1),
-            layout: [0.5, 1., 0.25, 0.],
+            pixels: vec![[0x4000; 4], [0; 4]],
+            region: Region::visible((4, 1), [0.5, 1., 0.25, 0.]),
             white: 2.,
         };
         let result = frame.measure(Default::default(), || false).unwrap();

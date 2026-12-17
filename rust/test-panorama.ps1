@@ -9,6 +9,13 @@ $ErrorActionPreference = 'Stop'
 $null = Get-Command winapp -ErrorAction Stop
 $exe = (Get-Item -LiteralPath $Viewer).FullName
 . (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
+function Get-PanoramaAnalysisCount {
+    $tree = winapp ui inspect -a $process.Id --depth 15 2>&1 | Out-String -Width 500
+    if ($LASTEXITCODE -or $tree -notmatch 'AnalysisSummary Text "已分析 ([0-9,]+) 个预览像素') {
+        throw "Missing panorama analysis result. $tree"
+    }
+    [int]($Matches[1] -replace ',', '')
+}
 $root = Join-Path $PSScriptRoot ('target\panorama-' + [guid]::NewGuid().ToString('N'))
 $old = $env:HDR_VIEWER_SETTINGS_DIR, $env:HDR_VIEWER_PANORAMA_DIR
 $process = $null
@@ -26,8 +33,28 @@ try {
         Assert-ViewerText ('FolderPositionText Text "' + ($i+1) + ' / 6"')
         Assert-ViewerText ('ViewerFileName Text "' + $files[$i].Name + '"')
         Assert-ViewerText '20003 × 128'
+        if ($i -eq 0) {
+            Invoke-ViewerInput invoke InspectorAnalysisTab
+            Assert-ViewerText 'AnalysisSummary Text "已分析'
+            $fitPixels = Get-PanoramaAnalysisCount
+            Invoke-ViewerInput hover '图片查看区'
+            Assert-ViewerText '预览像素 ('
+        }
         Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
         Assert-ViewerText '缩放 100%'
+        if ($i -eq 0) {
+            Assert-ViewerText "已分析 $fitPixels 个预览像素" -Absent
+            Assert-ViewerText 'AnalysisSummary Text "已分析'
+            $actualPixels = Get-PanoramaAnalysisCount
+            if ($fitPixels -le 0 -or $actualPixels -le $fitPixels -or $actualPixels % 128 -ne 0) {
+                throw "Unexpected fit and actual analysis counts $fitPixels and $actualPixels"
+            }
+            Write-Output "Verified fit and actual analysis coverage $fitPixels and $actualPixels"
+            Invoke-ViewerInput invoke InspectorGamutTab
+            Assert-ViewerText '可实现色度'
+            Invoke-ViewerInput invoke InspectorDetailsTab
+            Assert-ViewerText 'OpenEXR'
+        }
         if ($i -le 1) {
             Invoke-ViewerInput invoke TopCropButton
             Assert-ViewerText 'CropFrame'
