@@ -1,10 +1,10 @@
 HDR 图片查看器 · Rust 预览版
 
-这是用于本地测试的 Windows x64 构建。请完整解压后运行 hdr-image-viewer.exe，并保留旁边的 encoders 文件夹。
+这是用于本地测试的 Windows x64 构建。使用 ZIP 时请完整解压后运行 hdr-image-viewer.exe，并保留旁边的 encoders 文件夹。
 依赖已安装的 Windows App Runtime 2.x（Reactor 目标为 2.6.4）。打开 WebP 等图片还需要相应的系统解码器。
 
 按 Ctrl+O 打开，左右方向键翻图，按住 Ctrl 滚动滚轮缩放。按 G 切换显示模式，按 I 打开信息栏，F11 全屏，Esc 退出。
-有「动态」标记的照片可按空格键播放和停止，默认静音。视频按 SDR 显示，依赖 Windows 媒体解码器。
+有「动态」标记的照片可按空格键播放和停止，默认静音。视频播放依赖 Windows 媒体解码器。
 点击「更多选项」进入设置或关于。配置保存在 %LOCALAPPDATA%\HDRImageViewer.Rust，不改正式版设置。
 Ctrl+S 可另存原文件副本，或转换为 SDR PNG、JPEG 和 16 位 SDR TIFF。HDR 图片可选 PQ / HLG 的 PNG、JPEG XL、AVIF 和 HEIC，或线性浮点 TIFF、OpenEXR 和 JPEG XR。HLG 峰值可设为 400 到 1000 尼特。
 「更多选项」里的「批量导出」支持多选或拖入文件夹，遇到重名自动编号。取消后可重试未完成的项目。批量单层 HDR 导出时，JPEG XL、AVIF、HEIC 使用 PQ，PNG 可选 PQ 或 1000 尼特 HLG。
@@ -16,5 +16,6 @@ Delete 确认后删除原文件，能否恢复取决于所在位置。测试请�
 
 「色域」页支持暗部筛选、非物理色度标记和三种色域边界。增益图照片还能叠加 SDR 和 HDR 色度分布。色度图所用数据和许可见 CIE-NOTICE.md。
 「更多选项」→「设置」中可以跟随系统或选择 12 种界面语言。切换后选择「立即重启」会重新打开当前图片。系统对话框和部分控件仍跟随 Windows 语言。
-此预览版尚未注册文件关联。在 HDR 屏幕上，PQ 和 HLG 动态照片优先使用 FP16 scRGB。普通 SDR 视频、SDR 屏幕或浮点纹理不可用时使用 BGRA8。播放期间可在详情面板核对实际格式。
+在 HDR 屏幕上，PQ 和 HLG 动态照片优先使用 FP16 scRGB。普通 SDR 视频、SDR 屏幕或浮点纹理不可用时使用 BGRA8。播放期间可在详情面板核对实际格式。
+ZIP 不注册文件关联。开发用 MSIX 声明了与正式版相同的图片扩展名，未经签名和安装验证。
 项目及第三方声明见 LICENSE、THIRD_PARTY_NOTICES.md、encoders\x64\licenses 和 rust-licenses。

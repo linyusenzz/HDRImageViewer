@@ -13,6 +13,15 @@
 
 运行 `.\rust\package-preview.ps1` 可在 `artifacts` 下生成本地测试 ZIP。脚本要求 PowerShell 7.3 或更高版本、完整编解码库和已编译的 OpenEXR 原生桥接库，会新建暂存目录并逐文件验证归档 SHA-256。解压后直接运行 `hdr-image-viewer.exe`。此包依赖已安装的 Windows App Runtime，不含运行库安装程序，未签名。
 
+运行 `.\rust\package-msix.ps1` 会为同一次构建生成 ZIP 和未签名的开发用 MSIX。需要 Windows SDK 的 x64 MakePri 和 MakeAppx。MSIX 使用独立包标识 `LinYuSen.HDRImageViewer.RustPreview`，声明 16 种图片扩展名和 12 种语言，最低要求为 Windows 11 24H2 x64、Microsoft.WindowsAppRuntime.2 2.6.4.0 和 Microsoft.VCLibs.140.00.UWPDesktop 14.0.33728.0。脚本只打包并解包校验，不安装应用、不导入证书、不修改默认打开方式。直接试用请选 ZIP。
+
+在交互式桌面上，准备好 `winapp` 命令和正式版集成样本后，可以从仓库根目录复测打包结果。
+
+```powershell
+$preview = .\rust\package-msix.ps1
+.\rust\test-package.ps1 -Zip $preview.Zip -Unpacked $preview.Unpacked -Integration .\artifacts\integration-1.0.50
+```
+
 「更多选项」→「设置」支持跟随系统或选择正式版的 12 种语言。修改后可立即重启并恢复当前图片，或在下次启动时生效。设置保存在 Rust 版独立的 viewer.ini 中。Windows 文件选择器、部分系统控件和编解码库返回的诊断信息可能使用其他语言。
 
 构建时从项目的 `Strings/<语言>/Resources.resw` 读取正式版资源。`rust/strings/languages.txt` 定义顺序，`viewer.txt` 存放 Rust 新增文案，`labels.txt` 从译文生成快捷键及带格式名称的标签。构建会检查每种语言是否缺少条目、占位符是否一致，Rust 编译器会检查调用时的参数数量。预览包无需附带 XML。
