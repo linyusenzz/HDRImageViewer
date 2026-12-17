@@ -1,0 +1,36 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(test)]
+mod bench;
+mod decode;
+mod files;
+mod heif;
+mod renderer;
+mod viewer;
+
+use windows_reactor::{App, WindowPolicy, WindowTheme};
+
+fn main() {
+    let path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let policy = WindowPolicy::new()
+        .title(viewer::TITLE)
+        .theme(WindowTheme::Dark)
+        .client_size(1120.0, 740.0)
+        .minimum_client_size(520.0, 360.0);
+    if let Err(error) = App::run_component_with_policy::<viewer::Viewer>(path, policy) {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+        use windows::core::HSTRING;
+        let message =
+            format!("无法启动查看器，请确认已安装 Windows App Runtime 2.6.4 或兼容版本。\n{error}");
+        // The window may not have been created yet.
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(message),
+                &HSTRING::from(viewer::TITLE),
+                MB_ICONERROR,
+            )
+        };
+        std::process::exit(1);
+    }
+}

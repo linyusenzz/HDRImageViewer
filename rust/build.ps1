@@ -1,0 +1,90 @@
+param(
+    [string]$Toolchain = '1.100.1',
+    [ValidateSet('Release', 'Debug')]
+    [string]$Configuration = 'Release',
+    [switch]$CompileShader,
+    [switch]$SkipCodecs
+)
+
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$manifest = Join-Path $PSScriptRoot 'Cargo.toml'
+$codecs = Join-Path $repo 'external\encoders\x64'
+
+# Transitive, non-system PE imports of the pinned libheif 1.23.5 x64 build.
+# Recheck recursively with objdump -p when updating eng/codecs.lock.json.
+# This build links its encoders too, so their DLLs are required even for reads.
+$runtime = @(
+    'libheif.dll', 'libaom.dll', 'libbrotlicommon.dll', 'libbrotlidec.dll',
+    'libbrotlienc.dll', 'libcryptopp.dll', 'libdav1d-7.dll', 'libde265-0.dll',
+    'libgcc_s_seh-1.dll', 'libjpeg-8.dll', 'libkvazaar-7.dll', 'libopenh264-7.dll',
+    'libopenjp2-7.dll', 'libopenjph-0.32.dll', 'librav1e.dll', 'libsharpyuv-0.dll',
+    'libstdc++-6.dll', 'libSvtAv1Enc-4.dll', 'libwinpthread-1.dll', 'libx264-165.dll',
+    'libx265-217.dll', 'zlib1.dll'
+)
+if (-not $SkipCodecs) {
+    $hashes = $null
+    $bundle = Join-Path $codecs 'codec-manifest.json'
+    if (Test-Path -LiteralPath $bundle -PathType Leaf) {
+        $hashes = (Get-Content -Raw -LiteralPath $bundle | ConvertFrom-Json).files.encoders
+    }
+    foreach ($name in $runtime) {
+        $path = Join-Path $codecs $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "Missing $path. Restore the codec bundle with python eng/build-codecs.py --apply or use -SkipCodecs."
+        }
+        if ($hashes -and (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $hashes.$name) {
+            throw "Codec checksum mismatch for $name. Restore the pinned codec bundle."
+        }
+    }
+}
+
+if ($CompileShader) {
+    $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    $fxc = $null
+    if ($env:WindowsSdkVerBinPath) {
+        $fxc = Get-Item -LiteralPath (Join-Path $env:WindowsSdkVerBinPath 'x64\fxc.exe') -ErrorAction SilentlyContinue
+    }
+    if (-not $fxc) {
+        $fxc = Get-ChildItem -Path (Join-Path $kits '*\x64\fxc.exe') -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Parent.Name -match '^\d+(\.\d+){1,3}$' } |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+    }
+    if (-not $fxc) { throw 'Install the Windows SDK to regenerate the HEIF shader with fxc.exe.' }
+    $source = Join-Path $PSScriptRoot 'shaders\Heif.hlsl'
+    $shader = Join-Path $PSScriptRoot 'shaders\Heif.PS.cso'
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E HeifPSMain /Fo $shader $source
+    if ($LASTEXITCODE -ne 0) { throw 'HEIF shader compilation failed.' }
+}
+
+# Cargo emits UTF-8 JSON, including non-ASCII checkout and target paths.
+$previousEncoding = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $metadata = & cargo "+$Toolchain" metadata --manifest-path $manifest --locked --no-deps --format-version 1
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo metadata failed.' }
+    $target = ($metadata | ConvertFrom-Json).target_directory
+} finally {
+    [Console]::OutputEncoding = $previousEncoding
+}
+if ($env:CARGO_BUILD_TARGET) {
+    if ($env:CARGO_BUILD_TARGET -ne 'x86_64-pc-windows-msvc') { throw 'The viewer requires x64 Windows MSVC.' }
+    $target = Join-Path $target $env:CARGO_BUILD_TARGET
+}
+$options = @('build', '--manifest-path', $manifest, '--locked')
+if ($Configuration -eq 'Release') { $options += '--release' }
+& cargo "+$Toolchain" @options
+if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }
+
+$output = Join-Path $target $Configuration.ToLowerInvariant()
+$exe = Join-Path $output 'hdr-image-viewer.exe'
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing build output $exe" }
+Copy-Item -LiteralPath (Join-Path $repo 'Assets\AppIcon.ico') -Destination $output -Force
+if (-not $SkipCodecs) {
+    $destination = Join-Path $output 'encoders\x64'
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    foreach ($name in $runtime) {
+        Copy-Item -LiteralPath (Join-Path $codecs $name) -Destination $destination -Force
+    }
+}
+Write-Output $exe

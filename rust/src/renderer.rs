@@ -1,0 +1,559 @@
+//! D3D11 presentation for the Reactor SwapChainPanel. The shaders are shared
+//! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
+
+use crate::decode::{Image, Pixels};
+use windows::{
+    Win32::{
+        Foundation::{E_POINTER, HMODULE},
+        Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*, Dxgi::*},
+    },
+    core::{Error, IUnknown, Interface, Result as WinResult},
+};
+
+const VERTEX_SHADER: &[u8] = include_bytes!("../../Rendering/Shaders/GainMap.VS.cso");
+const PIXEL_SHADER: &[u8] = include_bytes!("../../Rendering/Shaders/BaseImage.PS.cso");
+const HEIF_SHADER: &[u8] = include_bytes!("../shaders/Heif.PS.cso");
+const SURFACE: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
+    Count: 1,
+    Quality: 0,
+};
+
+// Mirrors GainMapConstants in Rendering/Shaders/GainMap.hlsl.
+#[repr(C)]
+#[derive(Default)]
+struct Constants {
+    gain_map: [[f32; 4]; 6],
+    source_encoding: [f32; 4],
+    orientation: [f32; 4],
+    display_mapping: [f32; 4],
+    hdr_capacity: [f32; 4],
+    image_layout: [f32; 4],
+    tone_map: [[f32; 4]; 2],
+    view_mode: [f32; 4],
+    viewer_tools: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Srgb,
+    ScRgb,
+    Heif {
+        bits: u32,
+        transfer: f32,
+        gamut: f32,
+    },
+}
+
+struct Texture {
+    view: ID3D11ShaderResourceView,
+    width: f32,
+    height: f32,
+    encoding: Encoding,
+}
+
+pub struct Renderer {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    chain: IDXGISwapChain3,
+    constants: ID3D11Buffer,
+    base_shader: ID3D11PixelShader,
+    heif_shader: ID3D11PixelShader,
+    size: (u32, u32),
+    pan: (f32, f32),
+    texture: Option<Texture>,
+}
+
+fn created<T>(create: impl FnOnce(*mut Option<T>) -> WinResult<()>) -> WinResult<T> {
+    let mut value = None;
+    create(&mut value)?;
+    value.ok_or_else(|| E_POINTER.into())
+}
+
+fn describe(error: Error) -> String {
+    format!("D3D11 / DXGI: {error}")
+}
+
+fn device(driver: D3D_DRIVER_TYPE) -> WinResult<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut context = None;
+    // The SDK fills the two owned COM pointers synchronously.
+    let device = created(|out| unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(out),
+            None,
+            Some(&mut context),
+        )
+    })?;
+    Ok((device, context.ok_or(E_POINTER)?))
+}
+
+impl Renderer {
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        let (device, context) = device(D3D_DRIVER_TYPE_HARDWARE)
+            .or_else(|_| device(D3D_DRIVER_TYPE_WARP))
+            .map_err(describe)?;
+        Self::initialize(device, context, width.max(1), height.max(1)).map_err(describe)
+    }
+
+    fn initialize(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> WinResult<Self> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: SURFACE,
+            SampleDesc: SAMPLE,
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            ..Default::default()
+        };
+        let buffer = D3D11_BUFFER_DESC {
+            ByteWidth: size_of::<Constants>() as u32,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let sampler = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        // The immediate context retains the shader and sampler bindings. No
+        // other component uses it, and the vertex shader uses SV_VertexID.
+        unsafe {
+            let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            let chain: IDXGISwapChain3 = factory
+                .CreateSwapChainForComposition(&device, &desc, None)?
+                .cast()?;
+            chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)?;
+            let vs = created(|out| device.CreateVertexShader(VERTEX_SHADER, None, Some(out)))?;
+            let base_shader =
+                created(|out| device.CreatePixelShader(PIXEL_SHADER, None, Some(out)))?;
+            let heif_shader =
+                created(|out| device.CreatePixelShader(HEIF_SHADER, None, Some(out)))?;
+            let constants = created(|out| device.CreateBuffer(&buffer, None, Some(out)))?;
+            let sampler = created(|out| device.CreateSamplerState(&sampler, Some(out)))?;
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&vs, None);
+            context.PSSetSamplers(0, Some(&[Some(sampler)]));
+            context.PSSetConstantBuffers(0, Some(&[Some(constants.clone())]));
+            Ok(Self {
+                device,
+                context,
+                chain,
+                constants,
+                base_shader,
+                heif_shader,
+                size: (width, height),
+                pan: (0.0, 0.0),
+                texture: None,
+            })
+        }
+    }
+
+    pub fn swap_chain(&self) -> IUnknown {
+        self.chain.clone().into()
+    }
+
+    pub fn set_scale(&self, x: f32, y: f32) -> Result<(), String> {
+        let transform = DXGI_MATRIX_3X2_F {
+            _11: 1.0 / x.max(0.0001),
+            _22: 1.0 / y.max(0.0001),
+            ..Default::default()
+        };
+        unsafe { self.chain.SetMatrixTransform(&transform) }.map_err(describe)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if width == 0 || height == 0 || self.size == (width, height) {
+            return Ok(());
+        }
+        // No back-buffer references survive render_frame.
+        unsafe {
+            self.chain
+                .ResizeBuffers(2, width, height, SURFACE, DXGI_SWAP_CHAIN_FLAG(0))
+                .map_err(describe)?;
+            self.size = (width, height);
+            self.chain
+                .SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+                .map_err(describe)
+        }
+    }
+
+    pub fn load(&mut self, image: &Image) -> Result<(), String> {
+        let (width, height) = (image.width, image.height);
+        let valid = 1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        if !valid.contains(&width) || !valid.contains(&height) {
+            return Err(format!("Invalid D3D11 texture size: {width} × {height}"));
+        }
+        let count = (width * height) as usize;
+        let (encoding, data, pitch) = match &image.pixels {
+            Pixels::Rgba8(bytes) if bytes.len() == count * 4 => {
+                (Encoding::Srgb, bytes.as_ptr().cast(), width * 4)
+            }
+            Pixels::ScRgb(values) if values.len() == count => {
+                (Encoding::ScRgb, values.as_ptr().cast(), width * 16)
+            }
+            Pixels::Heif(plane) if (width, height) == (plane.width(), plane.height()) => {
+                let transfer = if plane.pq {
+                    3.0
+                } else if plane.hlg {
+                    2.0
+                } else {
+                    0.0
+                };
+                let gamut = if plane.bt2020 {
+                    2.0
+                } else if plane.p3 {
+                    1.0
+                } else {
+                    0.0
+                };
+                if !(8..=16).contains(&plane.bits)
+                    || plane.stride() < width * if plane.bits == 8 { 4 } else { 8 }
+                    || plane.data().is_null()
+                {
+                    return Err("Invalid libheif image plane".to_owned());
+                }
+                (
+                    Encoding::Heif {
+                        bits: plane.bits,
+                        transfer,
+                        gamut,
+                    },
+                    plane.data(),
+                    plane.stride(),
+                )
+            }
+            _ => return Err("Image buffer size does not match its dimensions".to_owned()),
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: data,
+            SysMemPitch: pitch,
+            ..Default::default()
+        };
+        // Plane owns the libheif decode buffer. All three inputs remain
+        // borrowed until D3D11 has read the last row.
+        unsafe { self.upload(width, height, encoding, &data) }.map_err(describe)
+    }
+
+    /// Safety: data must reference height rows of the stated format, with
+    /// valid row pitch and readable pixels throughout this call.
+    unsafe fn upload(
+        &mut self,
+        width: u32,
+        height: u32,
+        encoding: Encoding,
+        data: &D3D11_SUBRESOURCE_DATA,
+    ) -> WinResult<()> {
+        let format = match encoding {
+            Encoding::Srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            Encoding::ScRgb => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Encoding::Heif { bits: 8, .. } => DXGI_FORMAT_R8G8B8A8_UNORM,
+            Encoding::Heif { .. } => DXGI_FORMAT_R16G16B16A16_UNORM,
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            Format: format,
+            ArraySize: 1,
+            SampleDesc: SAMPLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        // HEIF goes directly from the decoder into an immutable texture.
+        // Its nonlinear samples are filtered by Heif.PS instead of generating
+        // mip levels in the PQ/HLG encoding.
+        let heif = matches!(encoding, Encoding::Heif { .. });
+        if heif {
+            desc.MipLevels = 1;
+            desc.Usage = D3D11_USAGE_IMMUTABLE;
+        } else {
+            desc.BindFlags |= D3D11_BIND_RENDER_TARGET.0 as u32;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
+        }
+        let view = unsafe {
+            let initial = heif.then_some(data as *const _);
+            let texture = created(|out| self.device.CreateTexture2D(&desc, initial, Some(out)))?;
+            let view = created(|out| {
+                self.device
+                    .CreateShaderResourceView(&texture, None, Some(out))
+            })?;
+            if !heif {
+                self.context.UpdateSubresource(
+                    &texture,
+                    0,
+                    None,
+                    data.pSysMem,
+                    data.SysMemPitch,
+                    0,
+                );
+                self.context.GenerateMips(&view);
+            }
+            view
+        };
+        self.texture = Some(Texture {
+            view,
+            width: width as f32,
+            height: height as f32,
+            encoding,
+        });
+        self.pan = (0.0, 0.0);
+        Ok(())
+    }
+
+    pub fn center(&mut self) {
+        self.pan = (0.0, 0.0);
+    }
+
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan.0 += dx;
+        self.pan.1 += dy;
+    }
+
+    pub fn draw(&mut self, zoom: f32) -> Result<(), String> {
+        if let Some(texture) = &self.texture {
+            let (w, h) = self.extents(texture, zoom);
+            // Discard overscroll so reversing the mouse moves the image immediately.
+            self.pan.0 = clamp_pan(w, self.pan.0);
+            self.pan.1 = clamp_pan(h, self.pan.1);
+        }
+        self.render_frame(zoom).map_err(describe)?;
+        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok() }.map_err(describe)
+    }
+
+    fn extents(&self, texture: &Texture, zoom: f32) -> (f32, f32) {
+        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+        let scale = (width / texture.width).min(height / texture.height) * zoom;
+        (
+            texture.width * scale / width,
+            texture.height * scale / height,
+        )
+    }
+
+    fn render_frame(&self, zoom: f32) -> WinResult<()> {
+        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
+        // Get a short-lived view so resizing never holds the previous buffer.
+        let target = unsafe {
+            let buffer: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+            let target =
+                created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
+            self.context
+                .ClearRenderTargetView(&target, &[0.006, 0.006, 0.006, 1.0]);
+            target
+        };
+        let Some(texture) = &self.texture else {
+            return Ok(());
+        };
+        let (w, h) = self.extents(texture, zoom);
+        let (shader, transfer, gamut, multiplier) = match texture.encoding {
+            Encoding::Srgb => (&self.base_shader, 0.0, 0.0, 1.0),
+            Encoding::ScRgb => (&self.base_shader, 4.0, 0.0, 1.0),
+            Encoding::Heif {
+                bits,
+                transfer,
+                gamut,
+            } => {
+                // libheif packs 9..16-bit channels in the low bits of u16.
+                let multiplier = if bits == 8 {
+                    1.0
+                } else {
+                    65535.0 / ((1u32 << bits) - 1) as f32
+                };
+                (&self.heif_shader, transfer, gamut, multiplier)
+            }
+        };
+        let linear = if matches!(texture.encoding, Encoding::Heif { .. }) {
+            0.0
+        } else {
+            1.0
+        };
+        let constants = Constants {
+            source_encoding: [transfer, gamut, 0.0, 0.0],
+            orientation: [1.0, linear, 0.0, 0.0],
+            display_mapping: [1.0, 0.0, 0.0, 0.0],
+            image_layout: [w, h, offset(w, self.pan.0), offset(h, self.pan.1)],
+            view_mode: [1.0, 0.0, 1.0, 0.0],
+            viewer_tools: [0.0, 1.0, 0.0, multiplier],
+            ..Default::default()
+        };
+        // The constant buffer is exactly size_of::<Constants>() bytes.
+        unsafe {
+            self.context.PSSetShader(shader, None);
+            self.context.UpdateSubresource(
+                &self.constants,
+                0,
+                None,
+                (&raw const constants).cast(),
+                0,
+                0,
+            );
+            self.context.OMSetRenderTargets(Some(&[Some(target)]), None);
+            self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: width,
+                Height: height,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            self.context
+                .PSSetShaderResources(0, Some(&[Some(texture.view.clone())]));
+            self.context.Draw(3, 0);
+            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+}
+
+fn offset(extent: f32, pan: f32) -> f32 {
+    (1.0 - extent) * 0.5 + pan
+}
+
+fn clamp_pan(extent: f32, pan: f32) -> f32 {
+    let range = ((extent - 1.0) * 0.5).max(0.0);
+    pan.clamp(-range, range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Read a single linear FP16 pixel before Present rotates the back buffer.
+    fn first_pixel(renderer: &Renderer) -> WinResult<[u16; 4]> {
+        renderer.render_frame(1.0)?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: renderer.size.0,
+            Height: renderer.size.1,
+            Format: SURFACE,
+            ArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: SAMPLE,
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        // The mapped buffer contains at least one RGBA16F pixel.
+        unsafe {
+            let buffer: ID3D11Texture2D = renderer.chain.GetBuffer(0)?;
+            let staging = created(|out| renderer.device.CreateTexture2D(&desc, None, Some(out)))?;
+            renderer.context.CopyResource(&staging, &buffer);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            renderer
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pixel = mapped.pData.cast::<[u16; 4]>().read_unaligned();
+            renderer.context.Unmap(&staging, 0);
+            Ok(pixel)
+        }
+    }
+
+    #[test]
+    fn pan_clamps_to_the_visible_edges() {
+        let visible = |extent, pan| offset(extent, clamp_pan(extent, pan));
+        assert_eq!(visible(0.5, 1.0), 0.25);
+        assert_eq!(visible(1.0, -1.0), 0.0);
+        assert_eq!(visible(2.0, 0.25), -0.25);
+        assert_eq!(visible(2.0, -3.0), -1.0);
+        assert_eq!(visible(2.0, 3.0), 0.0);
+    }
+
+    #[test]
+    fn decodes_low_bit_aligned_heif_hdr_on_gpu() {
+        let mut renderer = Renderer::new(1, 1).unwrap();
+        // PQ 769/1023 -> 998.93 nits, HLG 3079/4095 -> 205.52 nits
+        // (1000 nit reference display). Expected values are FP16 scRGB.
+        for (bits, transfer, value, expected) in
+            [(10, 3.0, 769u16, 0x4a3e), (12, 2.0, 3079, 0x4123)]
+        {
+            let pixel = [value, value, value, (1u16 << bits) - 1];
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixel.as_ptr().cast(),
+                SysMemPitch: 8,
+                ..Default::default()
+            };
+            let encoding = Encoding::Heif {
+                bits,
+                transfer,
+                gamut: 2.0,
+            };
+            // A single RGBA16 texel remains borrowed for the upload.
+            unsafe { renderer.upload(1, 1, encoding, &data) }.unwrap();
+            let actual = first_pixel(&renderer).unwrap();
+            for channel in &actual[..3] {
+                assert!(channel.abs_diff(expected) <= 4, "{bits} bits, {actual:x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn downsample_averages_light_instead_of_pq_codes() {
+        let mut renderer = Renderer::new(1, 1).unwrap();
+        // A single 999-nit highlight in a 2x2 block gives ~250 nits.
+        let mut pixels = [[0u16, 0, 0, 1023]; 4];
+        pixels[0] = [769, 769, 769, 1023];
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: 16,
+            ..Default::default()
+        };
+        let encoding = Encoding::Heif {
+            bits: 10,
+            transfer: 3.0,
+            gamut: 2.0,
+        };
+        // The array contains two complete rows and lives through upload.
+        unsafe { renderer.upload(2, 2, encoding, &data) }.unwrap();
+        let actual = first_pixel(&renderer).unwrap();
+        for channel in &actual[..3] {
+            assert!(channel.abs_diff(0x423e) <= 4, "{actual:x?}");
+        }
+    }
+
+    #[test]
+    fn preserves_scrgb_highlights_and_linearizes_srgb_after_resize() {
+        let mut renderer = Renderer::new(2, 2).unwrap();
+        renderer.set_scale(1.25, 1.25).unwrap();
+        renderer
+            .load(&Image {
+                width: 1,
+                height: 1,
+                pixels: Pixels::ScRgb(vec![[2.0, 4.0, 8.0, 1.0]]),
+            })
+            .unwrap();
+        let highlights = first_pixel(&renderer).unwrap();
+        // One FP16 unit of tolerance for output dithering and driver rounding.
+        for (actual, expected) in highlights.into_iter().zip([0x4000, 0x4400, 0x4800, 0x3c00]) {
+            assert!(actual.abs_diff(expected) <= 1, "{highlights:x?}");
+        }
+        renderer.resize(4, 4).unwrap();
+        renderer
+            .load(&Image {
+                width: 1,
+                height: 1,
+                pixels: Pixels::Rgba8(vec![128, 255, 0, 255]),
+            })
+            .unwrap();
+        let [red, green, blue, alpha] = first_pixel(&renderer).unwrap();
+        // sRGB 128 becomes 0.216 in linear light (plus a small output dither).
+        assert!((0x32c0..=0x3310).contains(&red));
+        assert!((0x3bfe..=0x3c01).contains(&green));
+        assert!((blue & 0x7fff) < 0x1100);
+        assert_eq!(alpha, 0x3c00);
+    }
+}

@@ -1,5 +1,7 @@
 # HDR Image Viewer
 
+> 本分支包含独立的 [Rust + Windows Reactor 预览版](rust/README.md)。它已支持 HEIC 和 AVIF 主图从 libheif 直接上传 D3D11 纹理。下文介绍原有的 C# 应用。
+
 HDR Image Viewer 是一个面向 Windows 的 WinUI 3 图片查看器，重点支持 HDR 静态图片、gain map 图片和常见 HDR 容器的探测/预览。项目仍在快速开发中，当前目标是把 Ultra HDR、HEIF/AVIF、JPEG XL、OpenEXR 等格式的打开、显示、裁剪和导出流程逐步做完整。
 
 ## 当前能力
