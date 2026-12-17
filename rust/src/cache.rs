@@ -45,17 +45,21 @@ impl Key {
     }
 }
 
-pub fn neighbours(path: &Path, direction: i32) -> Vec<Key> {
+pub fn neighbours(path: &Path, direction: i32) -> ([bool; 2], Vec<Key>) {
     // Pop from the end so the current direction has priority.
     let mut paths = files::adjacent(path).unwrap_or_default();
+    let available = [paths[0].is_some(), paths[1].is_some()];
     if direction < 0 {
         paths.reverse();
     }
-    paths
-        .into_iter()
-        .flatten()
-        .filter_map(|p| Key::read(p).ok())
-        .collect()
+    (
+        available,
+        paths
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Key::read(p).ok())
+            .collect(),
+    )
 }
 
 #[derive(Default)]

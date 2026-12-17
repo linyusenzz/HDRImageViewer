@@ -187,6 +187,17 @@ impl Viewer {
                 .content(StackPanel::new().spacing(9.).children(facts))
                 .into(),
         );
+        items.push(
+            ToggleSwitch::new()
+                .header("鼠标滚轮")
+                .automation_name("滚轮缩放")
+                .is_enabled(self.wheel.is_some())
+                .is_on(c.prefs.wheel_zoom)
+                .off_content("翻图")
+                .on_content("缩放")
+                .on_toggled(ctx.callback(|zoom| Message::Action(Action::WheelZoom(zoom))))
+                .into(),
+        );
         items.push(caption(&self.info).into());
         ScrollViewer::new()
             .width(304.)

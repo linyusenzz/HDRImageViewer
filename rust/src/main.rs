@@ -16,6 +16,7 @@ mod native;
 mod renderer;
 mod settings;
 mod viewer;
+mod wheel;
 
 use windows_reactor::{App, WindowPolicy, WindowTheme};
 

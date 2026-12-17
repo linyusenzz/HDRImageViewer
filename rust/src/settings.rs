@@ -64,6 +64,7 @@ pub struct Preferences {
     pub mode: Mode,
     pub clip: bool,
     pub inspector: bool,
+    pub wheel_zoom: bool,
 }
 
 // Slider positions and overrides only live for the current viewer session.
@@ -120,6 +121,7 @@ impl Preferences {
                         .unwrap_or_default()
                 }
                 "clip" => result.clip = value == "true",
+                "wheel_zoom" => result.wheel_zoom = value == "true",
                 "inspector" => result.inspector = value == "true",
                 _ => {}
             }
@@ -140,8 +142,8 @@ impl Preferences {
         fs::write(
             &temp,
             format!(
-                "mode={}\nclip={}\ninspector={}\n",
-                self.mode as u8, self.clip, self.inspector
+                "mode={}\nclip={}\ninspector={}\nwheel_zoom={}\n",
+                self.mode as u8, self.clip, self.inspector, self.wheel_zoom
             ),
         )?;
         fs::rename(temp, path)
@@ -166,6 +168,7 @@ mod tests {
             mode: Mode::Alternate,
             clip: true,
             inspector: true,
+            wheel_zoom: true,
         };
         Preferences::default().write(&path).unwrap();
         prefs.write(&path).unwrap();

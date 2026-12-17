@@ -1,13 +1,17 @@
 mod inspector;
+mod navigation;
+mod zoom;
 use crate::{
     cache::{self, Cache, Key},
     display::{self, Display},
     files,
     renderer::{Prepared, Renderer, Texture},
     settings::{Controls, Headroom, Mode, Preferences},
+    wheel,
 };
 use std::path::PathBuf;
 use windows_reactor::*;
+use zoom::Zoom;
 
 pub const TITLE: &str = "HDR Image Viewer · Rust";
 
@@ -16,7 +20,7 @@ pub enum Action {
     Open,
     Step(i32),
     Zoom(i32),
-    Fit,
+    Scale(Zoom),
     GainMode,
     Inspector,
     Mode(Option<usize>),
@@ -24,19 +28,24 @@ pub enum Action {
     Target(Option<f32>),
     White(Option<f32>),
     Clip(bool),
+    WheelZoom(bool),
     Refresh,
 }
 
 pub enum Message {
     Window(isize),
     OutputChanged,
+    Wheel(i32, bool, windows::Foundation::Point),
     Display(Option<Display>),
     Surface(SwapChainPanelEvent),
     Attached(Result<(), String>),
     Action(Action),
     Selected(Result<Option<PathBuf>, String>),
     Located(Result<Key, String>),
-    Neighbours(Vec<Key>),
+    Neighbours(([bool; 2], Vec<Key>)),
+    ShowArrows,
+    HideArrows,
+    ArrowFocus(bool),
     ReleaseScratch,
     Ready(Key, Result<Option<Box<Prepared>>, String>),
     Drag(Option<(f64, f64)>),
@@ -56,6 +65,8 @@ pub struct Viewer {
     direction: i32,
     queue: Vec<Key>,
     neighbours: Option<ComponentTask>,
+    navigation: navigation::Navigation,
+    wheel: Option<wheel::Subscription>,
     idle: Option<ComponentTimer>,
     worker: Option<(Key, ComponentTask)>,
     requested: Option<Key>,
@@ -72,15 +83,11 @@ pub struct Viewer {
     loading: bool,
     pending: Option<PathBuf>,
     steps: i32,
-    zoom_steps: i32,
+    magnification: Zoom,
     drag: Option<(f64, f64)>,
 }
 
 impl Viewer {
-    fn zoom(&self) -> f32 {
-        2.0f32.powf(self.zoom_steps as f32 / 3.0)
-    }
-
     fn draw(&mut self) -> Result<(), String> {
         let zoom = self.zoom();
         if let Some(renderer) = &mut self.renderer {
@@ -219,7 +226,7 @@ impl Viewer {
         {
             self.cache.insert(old, previous);
         }
-        self.zoom_steps = 0;
+        self.magnification = Zoom::Fit;
         _ = self.canvas.request_focus();
         self.draw()?;
         self.schedule_neighbours(ctx, path);
@@ -254,7 +261,33 @@ impl Viewer {
         match message {
             Message::Window(window) => {
                 self.window = window;
+                let completion = ctx.completion();
+                let sub = wheel::subscribe(move |delta, ctrl, position| {
+                    _ = completion
+                        .clone()
+                        .complete(Message::Wheel(delta, ctrl, position));
+                });
+                self.wheel = sub.ok();
                 self.refresh(ctx);
+            }
+            Message::Wheel(delta, ctrl, position) => {
+                let Some(point) = self.navigation.local_point(position, self.viewport) else {
+                    return Ok(());
+                };
+                if self.current.is_none() {
+                    return Ok(());
+                }
+                self.navigation.show(ctx);
+                match self
+                    .navigation
+                    .wheel(delta, ctrl, self.controls.prefs.wheel_zoom)
+                {
+                    navigation::Wheel::Zoom => self.wheel_zoom(delta, point)?,
+                    navigation::Wheel::Step(steps) => {
+                        self.handle(Message::Action(Action::Step(steps)), ctx)?
+                    }
+                    navigation::Wheel::Pending => {}
+                }
             }
             Message::OutputChanged => {
                 self.display_timer = Some(ctx.set_timeout(
@@ -335,8 +368,12 @@ impl Viewer {
                     self.upload(ctx, key, false);
                 }
             }
-            Message::Neighbours(keys) => {
+            Message::ShowArrows => self.navigation.show(ctx),
+            Message::HideArrows => self.navigation.expire(ctx),
+            Message::ArrowFocus(keyboard) => self.navigation.focus(ctx, keyboard),
+            Message::Neighbours((available, keys)) => {
                 if !self.loading {
+                    self.navigation.update(ctx, available);
                     self.cache.retain(&keys);
                     self.queue = keys;
                     self.prefetch(ctx);
@@ -381,19 +418,8 @@ impl Viewer {
                     self.prefetch(ctx);
                 }
             }
-            Message::Action(action @ (Action::Zoom(_) | Action::Fit)) => {
-                if self.current.is_none() {
-                    return Ok(());
-                }
-                self.zoom_steps = match action {
-                    Action::Zoom(delta) => (self.zoom_steps + delta).clamp(-9, 15),
-                    _ => 0,
-                };
-                self.error = None;
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.center();
-                }
-                self.draw()?;
+            Message::Action(action @ (Action::Zoom(_) | Action::Scale(_))) => {
+                self.change_zoom(action)?
             }
             Message::Action(action) => {
                 let previous = self.controls;
@@ -429,6 +455,10 @@ impl Viewer {
                     {
                         self.controls.peak_nits = nits
                     }
+                    Action::WheelZoom(zoom) => {
+                        self.navigation.reset_wheel();
+                        self.controls.prefs.wheel_zoom = zoom;
+                    }
                     Action::Clip(clip) => self.controls.prefs.clip = clip,
                     _ => return Ok(()),
                 }
@@ -445,8 +475,11 @@ impl Viewer {
                 }
             }
             Message::Drag(point) => {
+                if point.is_some() && self.drag.is_none() {
+                    self.navigation.show(ctx);
+                }
                 if let (Some((x, y)), Some((last_x, last_y))) = (point, self.drag)
-                    && self.zoom_steps > 0
+                    && self.zoom() > 1.
                     && let Some(renderer) = &mut self.renderer
                 {
                     renderer.pan_by(
@@ -471,7 +504,8 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
         (VirtualKey::RIGHT | VirtualKey::PAGE_DOWN, InputModifiers::NONE) => Some(Action::Step(1)),
         (VirtualKey(0xbb | 0x6b), _) => Some(Action::Zoom(1)),
         (VirtualKey(0xbd | 0x6d), _) => Some(Action::Zoom(-1)),
-        (VirtualKey(0x30 | 0x60), _) => Some(Action::Fit),
+        (VirtualKey(0x31 | 0x61), InputModifiers::CONTROL) => Some(Action::Scale(Zoom::Pixels(1.))),
+        (VirtualKey(0x30 | 0x60), _) => Some(Action::Scale(Zoom::Fit)),
         _ => None,
     }
 }
@@ -490,6 +524,7 @@ impl Component for Viewer {
                 visuals = visuals.icon(icon.to_string_lossy().as_ref());
             }
         }
+        let navigation = navigation::Navigation::default();
         let observer = ctx.sender();
         _ = ctx.run_window(move |window| {
             let handle = window.as_raw() as isize;
@@ -505,6 +540,7 @@ impl Component for Viewer {
         });
         Self {
             panel,
+            navigation,
             controls: Controls {
                 prefs: Preferences::load(),
                 ..Controls::default()
@@ -600,9 +636,9 @@ impl Component for Viewer {
             })
             .on_pointer_released(ctx.callback(|_: PointerEventInfo| Message::Drag(None)))
             .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(None)))
-            .on_double_tapped(action(Action::Fit));
+            .on_double_tapped(action(Action::Scale(Zoom::Fit)));
 
-        let mut content = vec![View::from(canvas)];
+        let mut content = vec![self.navigation.overlay(canvas, ctx)];
         if loaded {
             if self.controls.prefs.inspector {
                 content.push(self.inspector(ctx));
@@ -610,6 +646,11 @@ impl Component for Viewer {
             let button = |glyph: &'static str, label: &'static str, command| {
                 Button::new()
                     .style(ButtonStyle::Subtle)
+                    .is_enabled(match command {
+                        Action::Step(-1) => self.navigation.available[0],
+                        Action::Step(1) => self.navigation.available[1],
+                        _ => true,
+                    })
                     .width(38.0)
                     .height(34.0)
                     .content(FontIcon::new().font_size(16.0).glyph(glyph))
@@ -625,28 +666,16 @@ impl Component for Viewer {
                     button("\u{e76b}", "上一张 (←)", Action::Step(-1)),
                     button("\u{e76c}", "下一张 (→)", Action::Step(1)),
                 ));
-            let percent = if self.zoom_steps == 0 {
-                "适应".into()
-            } else {
-                format!("{:.2}×", self.zoom())
-            };
-            let right = StackPanel::new()
-                .grid_column(2)
-                .orientation(Orientation::Horizontal)
-                .children((
-                    button("\u{e71f}", "缩小 (-)", Action::Zoom(-1)),
-                    Button::new()
-                        .style(ButtonStyle::Subtle)
-                        .width(68.0)
-                        .content(TextBlock::new().text(percent))
-                        .on_click(action(Action::Fit))
-                        .automation_name("适应窗口")
-                        .tooltip("适应窗口 (0)"),
-                    button("\u{e8a3}", "放大 (+)", Action::Zoom(1)),
-                    button("\u{e946}", "显示与 HDR (I)", Action::Inspector),
-                ));
+            let right = self.zoom_controls(ctx);
+            let narrow = self.viewport.0
+                + if self.controls.prefs.inspector {
+                    304.
+                } else {
+                    0.
+                }
+                < 700.;
             let info = TextBlock::new()
-                .text(&self.info)
+                .text(if narrow && self.hdr { "" } else { &self.info })
                 .font_size(13.0)
                 .opacity(0.85)
                 .vertical_alignment(VerticalAlignment::Center)
@@ -688,8 +717,13 @@ impl Component for Viewer {
             Border::new()
                 .on_preview_key_down(RoutedCallback::new(move |key| {
                     shortcut(key).is_some_and(|a| {
-                        matches!(a, Action::Inspector | Action::GainMode | Action::Open)
-                            && key_sender.send(Message::Action(a))
+                        matches!(
+                            a,
+                            Action::Inspector
+                                | Action::GainMode
+                                | Action::Open
+                                | Action::Scale(Zoom::Pixels(_))
+                        ) && key_sender.send(Message::Action(a))
                     })
                 }))
                 .drop_policy(DragDropPolicy::new().storage_items(

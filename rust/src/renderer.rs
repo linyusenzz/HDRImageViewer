@@ -620,6 +620,18 @@ impl Uploader {
 }
 
 impl Renderer {
+    pub fn scales(&self) -> Option<(f32, f32)> {
+        let texture = self.texture.as_ref()?;
+        let x = self.size.0 as f32 / texture.width;
+        let y = self.size.1 as f32 / texture.height;
+        Some((x.min(y), x.max(y)))
+    }
+
+    pub fn scale_pan(&mut self, ratio: f32) {
+        self.pan.0 *= ratio;
+        self.pan.1 *= ratio;
+    }
+
     pub fn center(&mut self) {
         self.pan = (0.0, 0.0);
     }
