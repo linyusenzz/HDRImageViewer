@@ -77,6 +77,22 @@ try {
     Assert-ViewerText '16 bit · PQ'
     Assert-ViewerText 'ImageFilmstrip'
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'ALT+ENTER'
+    Assert-ViewerText 'InspectorSectionSelector' -Absent
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'ALT+ENTER'
+    Assert-ViewerText 'FileExpander'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+LEFT'
+    Assert-ViewerText 'FolderPositionText Text "1 / 2"'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+RIGHT'
+    Assert-ViewerText 'FolderPositionText Text "2 / 2"'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
+    Assert-ViewerText '缩放 100%'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'ALT+0'
+    Assert-ViewerText '缩放 100%'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+0'
+    Assert-ViewerText '缩放 100%'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+0'
+    Assert-ViewerText '缩放 100%' -Absent
     Invoke-ViewerInput invoke FilmstripItem1
     Assert-ViewerText 'FolderPositionText Text "1 / 2"'
     Invoke-ViewerInput invoke InspectorGamutTab

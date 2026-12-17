@@ -948,6 +948,13 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
         (VirtualKey::E, InputModifiers::CONTROL) if !info.status.was_down => {
             Some(Action::File(actions::Command::Reveal))
         }
+        (VirtualKey::ENTER, mods)
+            if !info.status.was_down
+                && mods.contains(InputModifiers::ALT)
+                && !mods.contains(InputModifiers::CONTROL) =>
+        {
+            Some(Action::File(actions::Command::Info))
+        }
         (VirtualKey::C, InputModifiers::CONTROL) if !info.status.was_down => {
             Some(Action::File(actions::Command::Copy))
         }
@@ -972,12 +979,20 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
         (VirtualKey::HOME, InputModifiers::NONE) => Some(Action::Step(i32::MIN)),
         (VirtualKey::END, InputModifiers::NONE) => Some(Action::Step(i32::MAX)),
         (VirtualKey(0x74), InputModifiers::NONE) if !info.status.was_down => Some(Action::Reload),
-        (VirtualKey::LEFT | VirtualKey::PAGE_UP, InputModifiers::NONE) => Some(Action::Step(-1)),
-        (VirtualKey::RIGHT | VirtualKey::PAGE_DOWN, InputModifiers::NONE) => Some(Action::Step(1)),
-        (VirtualKey(0xbb | 0x6b), _) => Some(Action::Zoom(1)),
-        (VirtualKey(0xbd | 0x6d), _) => Some(Action::Zoom(-1)),
+        (VirtualKey::LEFT, InputModifiers::NONE | InputModifiers::SHIFT)
+        | (VirtualKey::PAGE_UP, InputModifiers::NONE) => Some(Action::Step(-1)),
+        (VirtualKey::RIGHT, InputModifiers::NONE | InputModifiers::SHIFT)
+        | (VirtualKey::PAGE_DOWN, InputModifiers::NONE) => Some(Action::Step(1)),
+        (VirtualKey(0xbb | 0x6b), mods) if !mods.contains(InputModifiers::ALT) => {
+            Some(Action::Zoom(1))
+        }
+        (VirtualKey(0xbd | 0x6d), mods) if !mods.contains(InputModifiers::ALT) => {
+            Some(Action::Zoom(-1))
+        }
         (VirtualKey(0x31 | 0x61), InputModifiers::CONTROL) => Some(Action::Scale(Zoom::Pixels(1.))),
-        (VirtualKey(0x30 | 0x60), _) => Some(Action::Scale(Zoom::Fit)),
+        (VirtualKey(0x30 | 0x60), InputModifiers::NONE | InputModifiers::CONTROL) => {
+            Some(Action::Scale(Zoom::Fit))
+        }
         _ => None,
     }
 }
@@ -1233,6 +1248,7 @@ impl Component for Viewer {
                                 | Action::Open
                                 | Action::File(
                                     actions::Command::Delete
+                                        | actions::Command::Info
                                         | actions::Command::Save
                                         | actions::Command::Path
                                         | actions::Command::Reveal

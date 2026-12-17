@@ -3,7 +3,8 @@ HDR 图片查看器 · Rust 预览版
 这是用于本地测试的 Windows x64 构建。使用 ZIP 时请完整解压后运行 hdr-image-viewer.exe，并保留旁边的 encoders 文件夹。
 依赖已安装的 Windows App Runtime 2.x（Reactor 目标为 2.6.4）。打开 WebP 等图片还需要相应的系统解码器。
 
-按 Ctrl+O 打开，左右方向键翻图，按住 Ctrl 滚动滚轮缩放。按 G 切换显示模式，按 I 打开信息栏，F11 全屏，Esc 退出。
+按 Ctrl+O 打开，左右方向键翻图，按住 Ctrl 滚动滚轮缩放。Ctrl+1 显示实际像素，Ctrl+0 适应窗口。按 G 切换显示模式，I 或 Alt+Enter 开关信息栏，F11 全屏，Esc 退出。
+窄窗口里可从「更多选项」找到裁剪、导出等命令。裁剪时可拖动选区或八个手柄，按「完成」另存选区，Esc 取消。
 有「动态」标记的照片可按空格键播放和停止，默认静音。视频播放依赖 Windows 媒体解码器。
 点击「更多选项」进入设置或关于。配置保存在 %LOCALAPPDATA%\HDRImageViewer.Rust，不改正式版设置。
 Ctrl+S 可另存原文件副本，或转换为 SDR PNG、JPEG 和 16 位 SDR TIFF。HDR 图片可选 PQ / HLG 的 PNG、JPEG XL、AVIF 和 HEIC，或线性浮点 TIFF、OpenEXR 和 JPEG XR。HLG 峰值可设为 400 到 1000 尼特。
