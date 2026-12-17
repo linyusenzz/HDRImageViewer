@@ -13,59 +13,15 @@ use std::{
 };
 use windows::Media::Core::MediaSource;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Span {
-    pub start: u64,
-    pub len: u64,
-}
+use crate::bmff::{Span, atom};
 
 impl Span {
-    fn end(self) -> Option<u64> {
-        self.start.checked_add(self.len)
-    }
     fn from_tail(size: u64, len: u64, pad: u64) -> Option<Self> {
         Some(Self {
             start: size.checked_sub(pad)?.checked_sub(len)?,
             len,
         })
     }
-}
-
-// A zero-sized atom is valid only when a movie explicitly extends to EOF.
-// HEIF Motion Photo forbids it on mpvd.
-fn atom(
-    input: &mut (impl Read + Seek),
-    at: u64,
-    end: u64,
-    allow_zero: bool,
-) -> Option<([u8; 4], Span)> {
-    let remaining = end.checked_sub(at)?;
-    if remaining < 8 {
-        return None;
-    }
-    let mut header = [0; 8];
-    input.seek(SeekFrom::Start(at)).ok()?;
-    input.read_exact(&mut header).ok()?;
-    let kind = header[4..].try_into().ok()?;
-    let size = u32::from_be_bytes(header[..4].try_into().ok()?);
-    let (size, n) = match size {
-        0 if allow_zero => (remaining, 8),
-        1 if remaining >= 16 => {
-            input.read_exact(&mut header).ok()?;
-            (u64::from_be_bytes(header), 16)
-        }
-        n => (u64::from(n), 8),
-    };
-    if size < n || size > remaining {
-        return None;
-    }
-    Some((
-        kind,
-        Span {
-            start: at + n,
-            len: size - n,
-        },
-    ))
 }
 
 fn looks_like_movie(input: &mut (impl Read + Seek), span: Span) -> bool {

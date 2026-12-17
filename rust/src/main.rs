@@ -4,6 +4,7 @@ mod apple;
 mod batch;
 #[cfg(test)]
 mod bench;
+mod bmff;
 mod cache;
 mod color;
 mod decode;

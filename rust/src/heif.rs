@@ -8,6 +8,7 @@ use std::{
 };
 
 mod encode;
+mod properties;
 pub use encode::{avif, heic};
 
 const RGB: i32 = 1;
@@ -173,7 +174,7 @@ pub fn decode(path: &Path) -> Result<Image, String> {
         if let Pixels::Heif(base) = &primary.pixels
             && !base.pq
             && !base.hlg
-            && let Some((map, mut meta)) = decode_map(api, &context, &handle)
+            && let Some((map, mut meta)) = decode_map(api, &context, &handle, path)
         {
             meta.base_gamut = if base.bt2020 {
                 2.0
@@ -193,16 +194,22 @@ fn decode_map(
     api: &Api,
     context: &Owned,
     primary: &Owned,
+    path: &Path,
 ) -> Option<(Image, crate::gain::Metadata)> {
     // SAFETY: these handles remain live for the lifetime of all auxiliary
     // lookups. Only the independently owned decoded plane escapes.
     unsafe {
-        if let Some((id, meta)) = tmap(api, context, primary) {
+        if let Some((item, id, mut meta)) = tmap(api, context, primary) {
             let mut raw = ptr::null_mut();
             if (api.heif_context_get_image_handle)(context.0, id, &mut raw).code == 0
                 && let Ok(aux) = Owned::new(raw, api.heif_image_handle_release)
                 && let Ok(map) = decode_plane(api, &aux)
             {
+                if !meta.use_base
+                    && let Some(gamut) = properties::alternate(path, item)
+                {
+                    meta.alternate_gamut = gamut;
+                }
                 return Some((map, meta));
             }
         }
@@ -278,7 +285,7 @@ fn apple_headroom(api: &Api, handle: &Owned) -> Option<f32> {
     None
 }
 
-fn tmap(api: &Api, context: &Owned, primary: &Owned) -> Option<(u32, crate::gain::Metadata)> {
+fn tmap(api: &Api, context: &Owned, primary: &Owned) -> Option<(u32, u32, crate::gain::Metadata)> {
     let ctx = context.0;
     // SAFETY: all arrays originate from this live context. Copy just the two
     // IDs and the parsed fractions, releasing each array with its matching API.
@@ -326,7 +333,7 @@ fn tmap(api: &Api, context: &Owned, primary: &Owned) -> Option<(u32, crate::gain
                 };
                 (api.heif_release_item_data)(ctx, &mut data);
                 if let Some(meta) = metadata {
-                    return Some((map, meta));
+                    return Some((id, map, meta));
                 }
             }
         }
