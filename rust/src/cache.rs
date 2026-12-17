@@ -66,24 +66,62 @@ pub fn neighbours(album: &files::Album, direction: i32, loading: Loading) -> Vec
 }
 
 #[derive(Default)]
-pub struct Cache(Vec<(Key, Texture)>);
+pub struct Cache {
+    textures: Vec<(Key, Texture)>,
+    previous: Option<Key>,
+    sizes: Vec<(Key, u64)>,
+}
 
 impl Cache {
     pub fn remaining(&self) -> u64 {
-        BUDGET - self.0.iter().map(|(_, texture)| texture.bytes).sum::<u64>()
+        BUDGET
+            - self
+                .textures
+                .iter()
+                .map(|(_, texture)| texture.bytes)
+                .sum::<u64>()
     }
 
-    pub fn retain(&mut self, keys: &[Key]) {
-        self.0.retain(|(k, _)| keys.contains(k));
-        self.0
+    // When jumping via the filmstrip, keep the previous view within the
+    // same preload radius. The next image in the direction of travel still
+    // has first priority. Do not let a stale stamp pin a changed file.
+    pub fn leave(&mut self, key: Key, texture: Texture) {
+        self.previous = Some(key.clone());
+        self.insert(key, texture);
+    }
+
+    pub fn plan(&mut self, keys: &mut Vec<Key>) {
+        if let Some(previous) = &self.previous
+            && let Some(index) = keys.iter().position(|key| key == previous)
+            && index + 2 < keys.len()
+        {
+            let recent = keys.remove(index);
+            keys.insert(keys.len() - 1, recent);
+        }
+        self.retain(keys);
+        self.sizes.retain(|(k, _)| keys.contains(k));
+    }
+
+    fn retain(&mut self, keys: &[Key]) {
+        self.textures.retain(|(k, _)| keys.contains(k));
+        self.textures
             .sort_by_key(|(k, _)| keys.iter().position(|v| v == k));
     }
 
-    // A closer neighbour can displace a more distant one, never the reverse.
+    // Repeated navigation can encounter the same over-budget neighbour
+    // many times. Reuse the measured allocation for an unchanged file.
+    pub fn fits(&self, key: &Key, farther: &[Key]) -> bool {
+        self.sizes
+            .iter()
+            .find(|(k, _)| k == key)
+            .is_none_or(|(_, size)| *size <= self.available_for(farther))
+    }
+
+    // Only lower priority entries may be evicted.
     pub fn available_for(&self, farther: &[Key]) -> u64 {
         self.remaining()
             + self
-                .0
+                .textures
                 .iter()
                 .filter(|(k, _)| farther.contains(k))
                 .map(|(_, t)| t.bytes)
@@ -91,27 +129,37 @@ impl Cache {
     }
 
     pub fn thumbnail(&self, key: &Key) -> Option<&crate::renderer::thumbnail::Preview> {
-        self.0.iter().find(|(k, _)| k == key)?.1.thumbnail.as_ref()
+        self.textures
+            .iter()
+            .find(|(k, _)| k == key)?
+            .1
+            .thumbnail
+            .as_ref()
     }
 
     pub fn contains(&self, key: &Key) -> bool {
-        self.0.iter().any(|(k, _)| k == key)
+        self.textures.iter().any(|(k, _)| k == key)
     }
 
     pub fn take(&mut self, key: &Key) -> Option<Texture> {
-        let index = self.0.iter().position(|(k, _)| k == key)?;
-        Some(self.0.remove(index).1)
+        let index = self.textures.iter().position(|(k, _)| k == key)?;
+        Some(self.textures.remove(index).1)
     }
 
     pub fn insert(&mut self, key: Key, texture: Texture) {
+        self.sizes.retain(|(k, _)| k.path != key.path);
+        if self.sizes.len() > 2 * MAX_RADIUS {
+            self.sizes.remove(0);
+        }
+        self.sizes.push((key.clone(), texture.bytes));
         if texture.bytes > BUDGET {
             return;
         }
-        self.0.retain(|(k, _)| k.path != key.path);
-        while self.0.len() >= 2 * MAX_RADIUS || texture.bytes > self.remaining() {
-            self.0.remove(0);
+        self.textures.retain(|(k, _)| k.path != key.path);
+        while self.textures.len() >= 2 * MAX_RADIUS || texture.bytes > self.remaining() {
+            self.textures.remove(0);
         }
-        self.0.push((key, texture));
+        self.textures.push((key, texture));
     }
 }
 
@@ -216,6 +264,35 @@ mod tests {
         huge.bytes = BUDGET + 1;
         cache.insert(key(4), huge);
         assert_eq!(cache.remaining(), BUDGET);
+        assert!(!cache.fits(&key(4), &[]));
+        let mut changed = key(4);
+        changed.length += 1;
+        assert!(cache.fits(&changed, &[]));
+
+        // Repeated jumps must preserve the last view ahead of speculative
+        // work, yet still respect the total budget and configured radius.
+        for i in 1..=3 {
+            let mut t = create();
+            t.bytes = BUDGET / 2;
+            if i == 3 {
+                cache.leave(key(i), t)
+            } else {
+                cache.insert(key(i), t)
+            }
+        }
+        let mut keys = vec![key(3), key(2), key(1)];
+        cache.plan(&mut keys);
+        assert_eq!(keys, vec![key(2), key(3), key(1)]);
+        assert!(cache.fits(&key(1), &keys[..2]));
+        let mut t = create();
+        t.bytes = BUDGET / 2;
+        cache.insert(key(1), t);
+        assert!(!cache.fits(&key(2), &[]));
+        assert!(cache.contains(&key(3)));
+        assert_eq!(cache.remaining(), 0);
+        let mut next = vec![key(2), key(1)];
+        cache.plan(&mut next);
+        assert!(!cache.contains(&key(3)));
     }
 
     #[test]

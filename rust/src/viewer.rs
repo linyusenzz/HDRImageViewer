@@ -261,7 +261,7 @@ impl Viewer {
             && self.controls.prefs.loading.preload
         {
             while let Some(key) = self.queue.pop() {
-                if !self.cache.contains(&key) {
+                if !self.cache.contains(&key) && self.cache.fits(&key, &self.queue) {
                     self.upload(ctx, key, true);
                     break;
                 }
@@ -353,7 +353,7 @@ impl Viewer {
             && old.path != path
             && old.path.parent() == path.parent()
         {
-            self.cache.insert(old, previous);
+            self.cache.leave(old, previous);
         }
         self.magnification = Zoom::Fit;
         _ = self.canvas.request_focus();
@@ -655,7 +655,7 @@ impl Viewer {
                 self.strip.settle(ctx);
                 self.load_strip(ctx);
             }
-            Message::Neighbours((album, keys)) => {
+            Message::Neighbours((album, mut keys)) => {
                 self.neighbours = None;
                 if !self.loading {
                     self.navigation.update(ctx, album.available());
@@ -672,7 +672,7 @@ impl Viewer {
                     if self.strip_visible() {
                         self.strip.settle(ctx);
                     }
-                    self.cache.retain(&keys);
+                    self.cache.plan(&mut keys);
                     self.queue = keys;
                     self.prefetch(ctx);
                 }
