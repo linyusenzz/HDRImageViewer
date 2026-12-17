@@ -1,0 +1,140 @@
+// Loaded by compare-view.ps1 on an interactive test desktop.
+using System;
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class ViewerProbe
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ThreadInfo
+    {
+        public int Size, Flags;
+        public IntPtr Active, Focus, Capture, Menu, Move, Caret;
+        public Rect CaretRect;
+    }
+    [DllImport("user32")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(long point);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
+    [DllImport("user32")] static extern IntPtr GetDC(IntPtr handle);
+    [DllImport("gdi32")] static extern uint GetPixel(IntPtr dc, int x, int y);
+    [DllImport("user32")] static extern int ReleaseDC(IntPtr handle, IntPtr dc);
+    [DllImport("user32")] static extern bool GetGUIThreadInfo(uint id, ref ThreadInfo info);
+    [DllImport("user32")] static extern bool PostMessageW(IntPtr window, uint msg, int key, uint data);
+    [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
+
+    [DllImport("winmm")] static extern uint timeBeginPeriod(uint period);
+    [DllImport("winmm")] static extern uint timeEndPeriod(uint period);
+
+    // Wait for the picture on the actual desktop, not a title change, a
+    // loading indicator, or the upload returning. Only sample our test window.
+    public static double Wait(Process process, bool green, long start)
+    {
+        // Avoid a ~15.6 ms Sleep(1) quantization step in the probe process.
+        if (timeBeginPeriod(1) != 0) throw new Exception("Cannot request 1 ms polling");
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        var dc = GetDC(IntPtr.Zero);
+        try
+        {
+            IntPtr handle = IntPtr.Zero;
+            uint color = 0;
+            while (Stopwatch.GetElapsedTime(start).TotalSeconds < 8)
+            {
+                if (process.HasExited) throw new Exception("Viewer exited: " + process.ExitCode);
+                if (handle == IntPtr.Zero)
+                {
+                    process.Refresh();
+                    handle = process.MainWindowHandle;
+                }
+                if (handle != IntPtr.Zero && GetWindowRect(handle, out Rect r))
+                {
+                    int x = r.Left + (r.Right - r.Left) * 3 / 8;
+                    int y = (r.Top + r.Bottom) / 2;
+                    var hit = WindowFromPoint(((long)y << 32) | (uint)x);
+                    GetWindowThreadProcessId(hit, out int id);
+                    if (process.Id == id)
+                    {
+                        color = GetPixel(dc, x, y);
+                        int red = (int)(color & 255), g = (int)(color >> 8 & 255);
+                        if ((green ? g - red : red - g) > 75)
+                            return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    }
+                }
+                Thread.Sleep(1);
+            }
+            throw new Exception($"No visible {(green ? "green" : "red")} frame. Last COLORREF {color:x8}");
+        }
+        finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); timeEndPeriod(1); }
+    }
+
+    public static double Step(Process process, bool next, bool edges)
+    {
+        var info = new ThreadInfo { Size = Marshal.SizeOf<ThreadInfo>() };
+        var thread = GetWindowThreadProcessId(process.MainWindowHandle, out int owner);
+        if (owner != process.Id || !GetGUIThreadInfo(thread, ref info) || info.Focus == IntPtr.Zero)
+            throw new Exception("No input target for viewer");
+        GetWindowThreadProcessId(info.Focus, out int pid);
+        if (pid != process.Id) throw new Exception("Input belongs to another window");
+        int key = next ? 0x27 : 0x25;
+        uint data = next ? 0x014D0001u : 0x014B0001u;
+        if (edges)
+        {
+            key = next ? 0x23 : 0x24;
+            data = next ? 0x014F0001u : 0x01470001u;
+        }
+        long start = Stopwatch.GetTimestamp();
+        if (!PostMessageW(info.Focus, 0x100, key, data) ||
+            !PostMessageW(info.Focus, 0x101, key, data | 0xc0000000u))
+            throw new Exception("Failed to post viewer input");
+        return Wait(process, next, start);
+    }
+
+    static void Write32(Stream target, uint value)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, value);
+        target.Write(bytes);
+    }
+    static void Chunk(Stream png, string name, byte[] bytes)
+    {
+        Write32(png, (uint)bytes.Length);
+        uint crc = uint.MaxValue;
+        foreach (var part in new [] { Encoding.ASCII.GetBytes(name), bytes })
+        {
+            png.Write(part);
+            foreach (byte b in part)
+            {
+                crc ^= b;
+                for (int i = 0; i < 8; ++i) crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xEDB88320u : 0u);
+            }
+        }
+        Write32(png, ~crc);
+    }
+
+    public static void Generate(string path, bool green)
+    {
+        const int width = 4000, height = 3000;
+        using var file = new FileStream(path,FileMode.CreateNew);
+        file.Write(new byte[] {137,80,78,71,13,10,26,10});
+        using var header = new MemoryStream();
+        Write32(header, width);
+        Write32(header, height);
+        header.Write(new byte[]{16,2,0,0,0});
+        Chunk(file,"IHDR",header.ToArray());
+        Chunk(file,"cICP",new byte[]{9,16,0,1});
+        byte[] row = new byte[1 + width * 6];
+        for (int x = 0; x < width; ++x)
+            BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(1 + x*6 + (green ? 2 : 0)), (ushort)(22000 + x * 5));
+        using var data = new MemoryStream();
+        using (var z = new ZLibStream(data, CompressionLevel.Fastest, true))
+            for (int y = 0; y < height; ++y) z.Write(row);
+        Chunk(file,"IDAT",data.ToArray());
+        Chunk(file,"IEND",Array.Empty<byte>());
+    }
+}
