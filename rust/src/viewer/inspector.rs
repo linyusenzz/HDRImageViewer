@@ -187,6 +187,18 @@ impl Viewer {
                 ],
             ),
         ];
+        if let Some(clip) = &self.live.clip {
+            details.push(group(
+                "动态照片",
+                "CompanionVideoExpander",
+                true,
+                vec![
+                    caption(clip.summary())
+                        .is_text_selection_enabled(true)
+                        .into(),
+                ],
+            ));
+        }
         let mut items = Vec::new();
         if self.hdr {
             items.push(

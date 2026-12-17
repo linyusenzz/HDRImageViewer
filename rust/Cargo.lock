@@ -57,6 +57,8 @@ dependencies = [
  "roxmltree",
  "windows",
  "windows-collections",
+ "windows-core",
+ "windows-future",
  "windows-reactor",
 ]
 

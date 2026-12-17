@@ -1,0 +1,339 @@
+//! Probe only the visible image. MediaPlayer callbacks may outlive a
+//! navigation or another play of the same file, so tag each session.
+use super::*;
+use crate::motion::{Clip, find};
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::{
+    Foundation::TypedEventHandler,
+    Media::{
+        Core::MediaSource,
+        Playback::{MediaPlayer, MediaPlayerFailedEventArgs},
+    },
+    core::{IInspectable, Result as WinResult},
+};
+
+pub enum Update {
+    Found(Option<Box<Clip>>),
+    Prepared(Result<Box<(Clip, MediaSource)>, String>),
+    Frame,
+    Finished,
+    Failed(String),
+    Mute(bool),
+}
+
+#[derive(Default)]
+pub(super) struct Live {
+    generation: u64,
+    pub(super) clip: Option<Clip>,
+    job: Option<ComponentTask>,
+    player: Option<Playback>,
+    sound: bool,
+}
+
+struct Playback {
+    player: MediaPlayer,
+    source: MediaSource,
+    pending: Arc<AtomicBool>,
+    frame: i64,
+    ended: i64,
+    failed: i64,
+}
+
+impl Playback {
+    fn start(
+        source: MediaSource,
+        muted: bool,
+        generation: u64,
+        ctx: &ComponentContext<Viewer>,
+    ) -> WinResult<Self> {
+        let player = MediaPlayer::new()?;
+        player.SetAutoPlay(false)?;
+        player.SetIsMuted(muted)?;
+        player.SetIsVideoFrameServerEnabled(true)?;
+        let pending = Arc::new(AtomicBool::new(false));
+        let flag = pending.clone();
+        let sink = ctx.completion();
+        let frame = player.VideoFrameAvailable(
+            &TypedEventHandler::<MediaPlayer, IInspectable>::new(move |_, _| {
+                if !flag.swap(true, Ordering::Relaxed)
+                    && !sink
+                        .clone()
+                        .complete(Message::Live(generation, Update::Frame))
+                {
+                    flag.store(false, Ordering::Relaxed);
+                }
+                Ok(())
+            }),
+        )?;
+        let sink = ctx.completion();
+        let ended = player.MediaEnded(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
+            move |_, _| {
+                _ = sink
+                    .clone()
+                    .complete(Message::Live(generation, Update::Finished));
+                Ok(())
+            },
+        ))?;
+        let sink = ctx.completion();
+        let failed = player.MediaFailed(&TypedEventHandler::<
+            MediaPlayer,
+            MediaPlayerFailedEventArgs,
+        >::new(move |_, args| {
+            let detail = args
+                .ok()
+                .and_then(|a| a.ErrorMessage())
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            _ = sink
+                .clone()
+                .complete(Message::Live(generation, Update::Failed(detail)));
+            Ok(())
+        }))?;
+        let session = Self {
+            player,
+            source,
+            pending,
+            frame,
+            ended,
+            failed,
+        };
+        session.player.SetSource(&session.source)?;
+        session.player.Play()?;
+        Ok(session)
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        _ = self.player.RemoveVideoFrameAvailable(self.frame);
+        _ = self.player.RemoveMediaEnded(self.ended);
+        _ = self.player.RemoveMediaFailed(self.failed);
+        _ = self.player.Pause();
+        _ = self.player.Close();
+        _ = self.source.Close();
+    }
+}
+
+impl Live {
+    pub(super) fn active(&self) -> bool {
+        self.player.is_some() || self.job.is_some() && self.clip.is_some()
+    }
+    fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+        self.player = None;
+    }
+    pub(super) fn reset(&mut self) {
+        self.cancel();
+        self.clip = None;
+        self.sound = false;
+    }
+    pub(super) fn probe(&mut self, ctx: &ComponentContext<Viewer>, key: Key) {
+        let generation = self.generation;
+        self.job = Some(ctx.spawn_background(move |cancel| {
+            let clip = find(&key, || cancel.is_cancelled());
+            Message::Live(generation, Update::Found(clip.map(Box::new)))
+        }));
+    }
+}
+
+impl Viewer {
+    pub(super) fn stop_live(&mut self) -> Result<(), String> {
+        if self.live.active() {
+            self.live.cancel();
+        }
+        if self.renderer.as_mut().is_some_and(Renderer::stop_video) {
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn toggle_live(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        if self.live.active() {
+            return self.stop_live();
+        }
+        if self.loading || self.file_actions.modal() {
+            return Ok(());
+        }
+        let Some(clip) = self.live.clip.clone() else {
+            return Ok(());
+        };
+        self.error = None;
+        self.live.cancel();
+        let generation = self.live.generation;
+        self.live.job = Some(ctx.spawn_background(move |_| {
+            Message::Live(generation, Update::Prepared(clip.open().map(Box::new)))
+        }));
+        _ = self.canvas.request_focus();
+        Ok(())
+    }
+
+    pub(super) fn update_live(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        generation: u64,
+        update: Update,
+    ) -> Result<(), String> {
+        if self.live.generation != generation {
+            return Ok(());
+        }
+        match update {
+            Update::Found(clip) => {
+                self.live.job = None;
+                self.live.clip = clip.map(|v| *v);
+            }
+            Update::Prepared(result) => {
+                self.live.job = None;
+                let (clip, source) = *result.map_err(|s| format!("无法打开动态照片。{s}"))?;
+                self.live.clip = Some(clip);
+                self.live.player = Some(
+                    Playback::start(source, !self.live.sound, generation, ctx)
+                        .map_err(|e| format!("无法播放动态照片。{e}"))?,
+                );
+            }
+            Update::Mute(muted) => {
+                if let Some(session) = &self.live.player {
+                    session
+                        .player
+                        .SetIsMuted(muted)
+                        .map_err(|e| e.to_string())?;
+                }
+                self.live.sound = !muted;
+            }
+            Update::Frame => {
+                if let (Some(session), Some(r)) = (&self.live.player, &mut self.renderer) {
+                    session.pending.store(false, Ordering::Relaxed);
+                    match r.update_video(&session.player) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            // Present without scheduling still-image analysis on every video frame.
+                            let zoom = self.zoom();
+                            self.renderer.as_mut().unwrap().draw(zoom)?;
+                            self.last_draw = Some(std::time::Instant::now());
+                        }
+                        Err(e) => {
+                            self.stop_live()?;
+                            return Err(format!("无法显示动态照片。{e}"));
+                        }
+                    }
+                }
+            }
+            Update::Finished => self.stop_live()?,
+            Update::Failed(detail) => {
+                self.stop_live()?;
+                return Err(format!("无法播放动态照片。{detail}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn live_overlay(&self, ctx: &ViewContext<Self>) -> Option<View> {
+        let clip = self.live.clip.as_ref()?;
+        let label = if self.live.player.is_some() {
+            "停止动态照片"
+        } else if self.live.active() {
+            "取消加载动态照片"
+        } else {
+            "播放动态照片"
+        };
+        let circle = |d| {
+            Ellipse::new()
+                .width(d)
+                .height(d)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+        };
+        let mut dots: Vec<View> = (0..16)
+            .map(|n| {
+                let angle = std::f64::consts::TAU * n as f64 / 16.;
+                let (dy, dx) = angle.sin_cos();
+                circle(1.5)
+                    .fill(self.ink(230))
+                    .margin(Thickness::new(7.5 * dx, 7.5 * dy, -7.5 * dx, -7.5 * dy))
+                    .into()
+            })
+            .collect();
+        dots.push(
+            circle(8.)
+                .stroke(self.ink(180))
+                .stroke_thickness(1.2)
+                .into(),
+        );
+        dots.push(circle(3.).fill(self.ink(255)).into());
+        let play = Button::new()
+            .style(ButtonStyle::Subtle)
+            .height(32.)
+            .padding(Thickness::xy(8., 0.))
+            .automation_id("LivePhotoButton")
+            .automation_name(label)
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(7.)
+                    .children((
+                        Grid::new()
+                            .width(18.)
+                            .height(18.)
+                            .children(dots)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        TextBlock::new()
+                            .text("动态")
+                            .font_size(13.)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )),
+            )
+            .on_click(ctx.callback(|()| Message::Action(Action::PlayMotion)))
+            .tooltip(format!("{label} (空格)\n{}", clip.summary()));
+        let generation = self.live.generation;
+        let muted = !self.live.sound;
+        let mute_label = if muted {
+            "取消动态照片静音"
+        } else {
+            "动态照片静音"
+        };
+        let mute = ToggleButton::new()
+            .width(32.)
+            .height(32.)
+            .automation_id("LivePhotoMuteToggle")
+            .automation_name(mute_label)
+            .content(
+                FontIcon::new()
+                    .margin(Thickness::xy(-8., 0.))
+                    .font_size(14.)
+                    .glyph(if muted { "\u{e74f}" } else { "\u{e767}" }),
+            )
+            .is_checked(muted)
+            .on_is_checked_changed(ctx.callback(move |v: Option<bool>| {
+                Message::Live(generation, Update::Mute(v.unwrap_or(true)))
+            }))
+            .tooltip(mute_label);
+        Some(
+            Border::new()
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .vertical_alignment(VerticalAlignment::Top)
+                .margin(16.)
+                .padding(4.)
+                .corner_radius(4.)
+                .background(self.panel_color())
+                .border_brush(self.ink(32))
+                .border_thickness(1.)
+                .content(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(3.)
+                        .children((
+                            play,
+                            Border::new()
+                                .width(1.)
+                                .height(18.)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .background(self.ink(48)),
+                            mute,
+                        )),
+                )
+                .into(),
+        )
+    }
+}

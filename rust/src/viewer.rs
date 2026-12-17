@@ -6,6 +6,7 @@ mod filmstrip;
 mod gesture;
 use gesture::Contact;
 mod inspector;
+mod live;
 mod navigation;
 mod pages;
 use pages::Page;
@@ -28,6 +29,7 @@ pub const TITLE: &str = "HDR Image Viewer · Rust";
 pub enum Action {
     Page(Page),
     Open,
+    PlayMotion,
     Crop,
     File(actions::Command),
     Step(i32),
@@ -51,6 +53,7 @@ pub enum Action {
 }
 
 pub enum Message {
+    Live(u64, live::Update),
     Preference(pages::Change),
     Scheme(ColorScheme),
     Window(isize),
@@ -83,6 +86,7 @@ pub enum Message {
 
 #[derive(Default)]
 pub struct Viewer {
+    live: live::Live,
     renderer: Option<Renderer>,
     panel: ElementRef<SwapChainPanel>,
     canvas: ElementRef<Border>,
@@ -203,6 +207,7 @@ impl Viewer {
     }
 
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
+        _ = self.stop_live();
         self.loading = true;
         self.settle_jump = None;
         self.strip.stop();
@@ -321,6 +326,7 @@ impl Viewer {
         texture: Texture,
     ) -> Result<(), String> {
         self.loading = false;
+        self.live.reset();
         self.has_gain = texture.has_gain();
         self.hdr = texture.is_hdr();
         if !self.hdr {
@@ -369,6 +375,7 @@ impl Viewer {
         _ = self.canvas.request_focus();
         self.draw()?;
         self.schedule_neighbours(ctx, path);
+        self.live.probe(ctx, self.current.as_ref().unwrap().clone());
         if let Some(last) = self.skipped.last() {
             self.error = Some(format!(
                 "已跳过 {} 张无法打开的图片，最后一张为 {}",
@@ -417,12 +424,14 @@ impl Viewer {
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match message {
+            Message::Live(generation, update) => self.update_live(ctx, generation, update)?,
             Message::Crop(update) => {
                 if let Some(crop) = &mut self.crop {
                     crop.change(update, self.viewport);
                 }
             }
             Message::Action(Action::Crop) if !self.loading && !self.chrome.fullscreen() => {
+                self.stop_live()?;
                 self.toggle_crop(ctx)?
             }
             Message::Action(Action::Escape) if self.crop.is_some() => self.toggle_crop(ctx)?,
@@ -437,7 +446,10 @@ impl Viewer {
                     self.change_preference(change)?;
                 }
             }
-            Message::Action(Action::Page(page)) => self.go_to(ctx, page)?,
+            Message::Action(Action::Page(page)) => {
+                self.stop_live()?;
+                self.go_to(ctx, page)?
+            }
             Message::Action(Action::Escape) if self.page != Page::Image => {
                 self.go_to(ctx, Page::Image)?
             }
@@ -538,7 +550,10 @@ impl Viewer {
                     self.start(ctx, path, 0);
                 }
             }
+            Message::Action(Action::PlayMotion) => self.toggle_live(ctx)?,
+            Message::Action(Action::Escape) if self.live.active() => self.stop_live()?,
             Message::Action(Action::Open) => {
+                self.stop_live()?;
                 if !ctx
                     .run_window(|window| Message::Selected(files::pick(window.as_raw() as isize)))
                 {
@@ -883,6 +898,9 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
         (VirtualKey(0x2e), InputModifiers::NONE) if !info.status.was_down => {
             Some(Action::File(actions::Command::Delete))
         }
+        (VirtualKey(0x20), InputModifiers::NONE) if !info.status.was_down => {
+            Some(Action::PlayMotion)
+        }
         (VirtualKey::B, InputModifiers::NONE) if !info.status.was_down => Some(Action::Filmstrip),
         (VirtualKey::I, InputModifiers::NONE) if !info.status.was_down => Some(Action::Inspector),
         (VirtualKey::G, InputModifiers::NONE) if !info.status.was_down => Some(Action::GainMode),
@@ -1092,7 +1110,12 @@ impl Component for Viewer {
             content.push(crop.overlay(ctx, self.viewport));
             content.push(crop.panel(ctx, self));
         } else if loaded {
-            if let Some(position) = self.tools.split {
+            if let Some(overlay) = self.live_overlay(ctx) {
+                content.push(overlay);
+            }
+            if !self.live.active()
+                && let Some(position) = self.tools.split
+            {
                 content.push(self.divider(ctx, position));
             }
             if self.strip_visible() {

@@ -18,9 +18,9 @@ use windows::{
     core::{Interface, Result as WinResult},
 };
 
-struct Apartment;
+pub(crate) struct Apartment;
 impl Apartment {
-    fn enter() -> WinResult<Self> {
+    pub(crate) fn enter() -> WinResult<Self> {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
         Ok(Self)
     }

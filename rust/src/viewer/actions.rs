@@ -141,7 +141,10 @@ impl Viewer {
         }
         self.error = None;
         match command {
-            Command::Save | Command::Delete => self.file_actions.dialog = Some((key, command)),
+            Command::Save | Command::Delete => {
+                self.stop_live()?;
+                self.file_actions.dialog = Some((key, command));
+            }
             Command::Info => return self.handle(Message::Action(Action::Inspector), ctx),
             Command::Path => {
                 file::copy_path(&key.path).map_err(|e| format!("复制路径失败。{e}"))?;
@@ -319,6 +322,7 @@ impl Viewer {
             job.cancel();
         }
         self.queue.clear();
+        self.live.reset();
         self.current = None;
         self.strip.select(files::Album::default(), None, false);
         self.navigation.update(ctx, [false; 2]);

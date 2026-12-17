@@ -12,6 +12,7 @@ mod files;
 mod gain;
 mod heif;
 mod jxl;
+mod motion;
 mod native;
 mod renderer;
 mod settings;

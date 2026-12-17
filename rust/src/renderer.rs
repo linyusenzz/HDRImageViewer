@@ -6,6 +6,7 @@ pub mod output;
 mod samples;
 pub mod thumbnail;
 mod tone;
+mod video;
 use crate::{
     decode::{Image, Pixels},
     settings::Controls,
@@ -276,6 +277,7 @@ pub struct Renderer {
     size: (u32, u32),
     pan: (f32, f32),
     texture: Option<Texture>,
+    video: Option<video::Frame>,
 }
 
 fn created<T>(create: impl FnOnce(*mut Option<T>) -> WinResult<()>) -> WinResult<T> {
@@ -385,6 +387,7 @@ impl Renderer {
                 size: (width, height),
                 pan: (0.0, 0.0),
                 texture: None,
+                video: None,
             })
         }
     }
@@ -786,6 +789,22 @@ impl Renderer {
             self.context.ClearRenderTargetView(&target, &[0.; 4]);
             target
         };
+        if let Some(frame) = &self.video {
+            let texture = &frame.texture;
+            self.render_to(
+                &target,
+                texture,
+                Scene {
+                    size: self.size,
+                    layout: self.layout(texture, zoom),
+                    controls: self.controls,
+                    split: None,
+                    clean: false,
+                    export: None,
+                },
+            );
+            return Ok(());
+        }
         if self.heatmap && self.texture.is_some() {
             return self.render_heatmap(zoom, target);
         }
