@@ -156,6 +156,8 @@ const FORMATS: &[(&str, Option<ExportFormat>)] = &[
     ("JPEG · SDR 预览", Some(ExportFormat::Jpeg)),
     ("PNG · HDR PQ", Some(ExportFormat::Pq)),
     ("PNG · HDR HLG", Some(ExportFormat::Hlg(1000))),
+    ("TIFF · 浮点 HDR", Some(ExportFormat::FloatTiff)),
+    ("OpenEXR", Some(ExportFormat::Exr)),
     ("TIFF · 16 位 SDR", Some(ExportFormat::Tiff)),
     ("保留原格式", None),
 ];

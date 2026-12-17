@@ -81,6 +81,10 @@ try {
     Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · SDR PNG"'
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'OpenEXR (16 位浮点)' --type ListItem
+    Assert-ViewerText '输出格式 · OpenEXR (16 位浮点)'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
     Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · HDR PNG (HLG)"'
     Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
@@ -196,6 +200,16 @@ try {
     Assert-ViewerText '16 位 sRGB，保留透明度。'
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'HDR TIFF (32 位浮点)' --type ListItem
+    Assert-ViewerText '32 位浮点，线性 scRGB'
+    Assert-ViewerText 'SecondaryButton Button "导出 TIFF"'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'OpenEXR (16 位浮点)' --type ListItem
+    Assert-ViewerText '16 位半精度浮点'
+    Assert-ViewerText 'SecondaryButton Button "导出 EXR"'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
     Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
     Invoke-ViewerInput set-value ExportHlgPeakBox 725
@@ -238,6 +252,23 @@ try {
     Invoke-ViewerInput send-keys --target 'WeiboProfileLink' --via send-input 'vk=0x1b'
     Assert-ViewerText 'ViewerMoreButton'
     Close-TestViewer
+
+    # Closing the top-level HWND must dismiss the dialog before WinUI
+    # destroys its XamlRoot. Neither button action should run on shutdown.
+    foreach ($dialog in 'save','delete') {
+        Start-TestViewer $pq
+        Assert-ViewerText '16 bit · PQ'
+        if ($dialog -eq 'save') {
+            Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
+            Assert-ViewerText 'PrimaryButton Button "原文件副本"'
+        } else {
+            Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x2e'
+            Assert-ViewerText '删除“b.png”？'
+        }
+        Close-TestViewer
+        if (!(Test-Path -LiteralPath $pq)) { throw 'Dialog dismissal removed the image' }
+        Write-Output "Verified shutdown with $dialog dialog open"
+    }
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $oldSettings
     Close-TestViewer

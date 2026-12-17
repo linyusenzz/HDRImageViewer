@@ -1,5 +1,5 @@
 // Reuse the native-plane and gain-map presentation code at 1:1 in clean
-// full-HDR mode. Output to sRGB or 16-bit UNORM render targets.
+// full-HDR mode. Output to sRGB, 16-bit UNORM or linear float targets.
 #define NATIVE_GAIN_PLANES 1
 #include "Heif.hlsl"
 
@@ -73,6 +73,11 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
     }
     else
         color = SanitizeFinite3(DecodeBaseImageSample(rgba.rgb));
+
+    // Linear scRGB keeps negative wide-gamut components and highlights.
+    // SanitizeFinite3 already bounds components to the viewer's FP16 range.
+    if (ViewerTools.z > 5.5)
+        return float4(SanitizeFinite3(color * alpha), 1.0);
 
     // The 8-bit targets perform the sRGB transfer in hardware. The 16-bit
     // UNORM target requires the transfer in this shader.

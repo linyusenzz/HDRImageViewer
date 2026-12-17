@@ -158,6 +158,7 @@ fn white_level(device: &[u16; 32]) -> Option<u32> {
 }
 
 pub enum WindowEvent {
+    CloseDialog,
     Output,
     HostFocus,
 }
@@ -168,16 +169,22 @@ pub fn host_has_focus(window: isize) -> bool {
 }
 
 struct Watch {
+    modal: std::rc::Rc<std::cell::Cell<bool>>,
     monitor: std::cell::Cell<HMONITOR>,
     notify: Box<dyn Fn(WindowEvent)>,
 }
 
 /// Install once from Reactor's window callback. The HWND owns the
 /// subscription until WM_NCDESTROY on this same thread.
-pub fn observe(window: isize, notify: impl Fn(WindowEvent) + 'static) {
+pub fn observe(
+    window: isize,
+    modal: std::rc::Rc<std::cell::Cell<bool>>,
+    notify: impl Fn(WindowEvent) + 'static,
+) {
     let hwnd = HWND(window as _);
     unsafe {
         let state = Box::into_raw(Box::new(Watch {
+            modal,
             monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).into(),
             notify: Box::new(notify),
         }));
@@ -202,6 +209,11 @@ unsafe extern "system" fn watch_proc(
             drop(Box::from_raw(ptr));
         } else {
             let watch = &*ptr;
+            // A WinUI ContentDialog must be hidden before its XamlRoot is destroyed.
+            if msg == WM_CLOSE && watch.modal.get() {
+                (watch.notify)(WindowEvent::CloseDialog);
+                return LRESULT(0);
+            }
             if msg == WM_SETFOCUS {
                 (watch.notify)(WindowEvent::HostFocus);
             }

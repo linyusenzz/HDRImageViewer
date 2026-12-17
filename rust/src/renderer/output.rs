@@ -12,15 +12,19 @@ pub enum ExportFormat {
     Tiff,
     Pq,
     Hlg(u16),
+    FloatTiff,
+    Exr,
 }
 impl ExportFormat {
     pub fn choices(hdr: bool) -> &'static [Self] {
-        const ALL: [ExportFormat; 5] = [
+        const ALL: [ExportFormat; 7] = [
             ExportFormat::Png,
             ExportFormat::Jpeg,
             ExportFormat::Tiff,
             ExportFormat::Pq,
             ExportFormat::Hlg(1000),
+            ExportFormat::FloatTiff,
+            ExportFormat::Exr,
         ];
         if hdr { &ALL } else { &ALL[..3] }
     }
@@ -31,10 +35,12 @@ impl ExportFormat {
             Self::Tiff => 2,
             Self::Pq => 3,
             Self::Hlg(_) => 4,
+            Self::FloatTiff => 5,
+            Self::Exr => 6,
         }
     }
     pub fn hdr(self) -> bool {
-        matches!(self, Self::Pq | Self::Hlg(_))
+        matches!(self, Self::Pq | Self::Hlg(_) | Self::FloatTiff | Self::Exr)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -43,6 +49,8 @@ impl ExportFormat {
             Self::Tiff => "SDR TIFF (16 位)",
             Self::Pq => "HDR PNG (PQ)",
             Self::Hlg(_) => "HDR PNG (HLG)",
+            Self::FloatTiff => "HDR TIFF (32 位浮点)",
+            Self::Exr => "OpenEXR (16 位浮点)",
         }
     }
     pub fn suffix(self) -> &'static str {
@@ -50,12 +58,14 @@ impl ExportFormat {
             Self::Png | Self::Jpeg | Self::Tiff => "SDR",
             Self::Pq => "PQ",
             Self::Hlg(_) => "HLG",
+            Self::FloatTiff | Self::Exr => "HDR",
         }
     }
     pub fn extension(self) -> &'static str {
         match self {
             Self::Jpeg => "jpg",
-            Self::Tiff => "tif",
+            Self::Tiff | Self::FloatTiff => "tif",
+            Self::Exr => "exr",
             _ => "png",
         }
     }
@@ -67,6 +77,7 @@ impl ExportFormat {
             Self::Hlg(_) => 3.,
             Self::Tiff => 4.,
             Self::Jpeg => 5.,
+            Self::FloatTiff | Self::Exr => 6.,
         }
     }
 }
@@ -94,7 +105,14 @@ impl Renderer {
         let texture = self.texture.as_ref().ok_or(E_POINTER)?;
         let (w, h) = texture.dimensions();
         let hdr = format.hdr();
-        let high_depth = hdr || format == ExportFormat::Tiff;
+        let (dxgi, bytes) = match format {
+            ExportFormat::Png | ExportFormat::Jpeg => (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4),
+            ExportFormat::Pq | ExportFormat::Hlg(_) | ExportFormat::Tiff => {
+                (DXGI_FORMAT_R16G16B16A16_UNORM, 8)
+            }
+            ExportFormat::Exr => (DXGI_FORMAT_R16G16B16A16_FLOAT, 8),
+            ExportFormat::FloatTiff => (DXGI_FORMAT_R32G32B32A32_FLOAT, 16),
+        };
         let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
         if matches!(format,ExportFormat::Hlg(n) if !(400..=1000).contains(&n))
             || (hdr && !texture.is_hdr())
@@ -115,7 +133,7 @@ impl Renderer {
             -(left as f32) / width as f32,
             -(top as f32) / height as f32,
         ];
-        let stride = width as usize * if high_depth { 8 } else { 4 };
+        let stride = width as usize * bytes;
         let mut pixels = Vec::new();
         pixels
             .try_reserve_exact(stride * height as usize)
@@ -123,11 +141,7 @@ impl Renderer {
         let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
-            Format: if high_depth {
-                DXGI_FORMAT_R16G16B16A16_UNORM
-            } else {
-                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-            },
+            Format: dxgi,
             ArraySize: 1,
             MipLevels: 1,
             SampleDesc: SAMPLE,

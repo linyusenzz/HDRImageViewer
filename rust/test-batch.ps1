@@ -77,6 +77,21 @@ try {
     $data = [IO.File]::ReadAllBytes("$out\原图-export-3.png")
     if (![BitConverter]::ToString($data,0,100).Contains('63-49-43-50-09-12-00-01')) { throw 'Missing HLG cICP' }
     Write-Output 'Verified HLG transfer'
+    foreach ($type in @(@('TIFF · 浮点 HDR','tif'),@('OpenEXR','exr'))) {
+        Invoke-ViewerInput invoke ClearButton -w $batch
+        Assert-BatchText '准备就绪'
+        Select-BatchFormat $type[0]
+        Add-BatchFiles @('原图.png','a.jpg')
+        Assert-BatchText '完成 0 / 2'
+        Invoke-ViewerInput invoke StartButton -w $batch
+        Assert-BatchText '完成 2 / 2'
+        foreach ($name in '原图','a') {
+            $image = Join-Path $out "$name-export.$($type[1])"
+            & ffmpeg -nostdin -v error -xerror -i $image -frames:v 1 -f null -
+            if ($LASTEXITCODE) { throw "Could not read $image" }
+        }
+        Write-Output "Verified independent decode of both $($type[0]) exports"
+    }
     Invoke-ViewerInput invoke ClearButton -w $batch
     Assert-BatchText '准备就绪'
     Select-BatchFormat 'PNG · SDR 预览'

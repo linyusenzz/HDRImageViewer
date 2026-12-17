@@ -1,5 +1,6 @@
 //! File operations shared by the title bar, shortcuts and canvas menu.
 //! Only the pickers, Explorer and Clipboard publication run on the UI thread.
+mod tiff;
 use super::*;
 use crate::{
     cache::Key,
@@ -223,7 +224,10 @@ fn write_hdr(output: &mut impl Write, image: Bitmap) -> Result<(), png::Encoding
 }
 
 fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
-    if image.format.hdr() {
+    if image.format == ExportFormat::FloatTiff {
+        return tiff::write(output, image).map_err(|e| e.to_string());
+    }
+    if matches!(image.format, ExportFormat::Pq | ExportFormat::Hlg(_)) {
         return write_hdr(output, image).map_err(|e| e.to_string());
     }
     // The WinRT encoder owns the compressed stream. Drain it in bounded
@@ -345,13 +349,27 @@ fn save_inner(
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if dest.format == Some(ExportFormat::Exr) {
+        // The native encoder opens the path itself. Hold our new file open
+        // without sharing delete access while the bridge is writing to it.
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0);
+    }
     let mut output = CheckedOutput {
-        file: fs::File::create_new(&temp).map_err(|e| e.to_string())?,
+        file: options.open(&temp).map_err(|e| e.to_string())?,
         mode,
     };
     let result = (|| {
         if let Some(data) = image {
-            write_image(&mut output, data)?;
+            if data.format == ExportFormat::Exr {
+                output.mode.check().map_err(|e| e.to_string())?;
+                crate::exr::encode(&temp, data.width, data.height, &data.pixels)?;
+            } else {
+                write_image(&mut output, data)?;
+            }
         } else {
             let mut input = fs::File::open(&key.path).map_err(|e| e.to_string())?;
             let n = io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;

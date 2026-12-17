@@ -26,11 +26,14 @@ pub enum Update {
     Deleted(Key, Result<(), String>),
     Saved(Option<Key>, Result<(), String>),
     ClearNotice,
+    FinishClose,
 }
 
 #[derive(Default)]
 pub(super) struct FileActions {
     dialog: Option<(Key, Command)>,
+    pub(super) modal_guard: std::rc::Rc<std::cell::Cell<bool>>,
+    closing: Option<ComponentTimer>,
     busy: bool,
     stream: Option<InMemoryRandomAccessStream>,
     pub notice: Option<String>,
@@ -43,6 +46,17 @@ impl FileActions {
         self.notice = Some(text.into());
         self.timer =
             Some(ctx.set_timeout(Duration::from_secs(2), Message::File(Update::ClearNotice)));
+    }
+    pub(super) fn close_with_window(&mut self, ctx: &ComponentContext<Viewer>) {
+        if self.closing.is_some() {
+            return;
+        }
+        // Reactor suppresses on_closed when is_open changes to false.
+        // Leave the XAML root alive through the native dismissal animation.
+        self.closing = Some(ctx.set_timeout(
+            Duration::from_millis(500),
+            Message::File(Update::FinishClose),
+        ));
     }
     pub fn modal(&self) -> bool {
         self.dialog.is_some()
@@ -125,7 +139,7 @@ impl Viewer {
     }
     pub(super) fn file_dialog(&self, ctx: &ViewContext<Self>) -> ContentDialog {
         let dialog = ContentDialog::new()
-            .is_open(self.file_actions.modal())
+            .is_open(self.file_actions.modal() && self.file_actions.closing.is_none())
             .default_button(ContentDialogButton::Close)
             .close_button_text("取消")
             .on_closed(ctx.callback(|result| Message::File(Update::Closed(result))));
@@ -147,7 +161,8 @@ impl Viewer {
                 )
         } else {
             let button = match self.file_actions.format {
-                ExportFormat::Tiff => "导出 TIFF",
+                ExportFormat::Tiff | ExportFormat::FloatTiff => "导出 TIFF",
+                ExportFormat::Exr => "导出 EXR",
                 ExportFormat::Jpeg => "导出 JPEG",
                 _ => "导出 PNG",
             };
@@ -155,6 +170,8 @@ impl Viewer {
                 ExportFormat::Png => "8 位 sRGB，保留透明度。",
                 ExportFormat::Tiff => "16 位 sRGB，保留透明度。",
                 ExportFormat::Jpeg => "8 位 sRGB，透明区域合成到黑底。",
+                ExportFormat::Exr => "16 位半精度浮点，线性 scRGB，透明区域合成到黑底。",
+                ExportFormat::FloatTiff => "32 位浮点，线性 scRGB，透明区域合成到黑底。",
                 ExportFormat::Pq => "16 位 BT.2020 PQ，不保留透明度。",
                 ExportFormat::Hlg(_) => {
                     "16 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。"
@@ -193,6 +210,7 @@ impl Viewer {
             Command::Save | Command::Delete => {
                 self.stop_live()?;
                 self.file_actions.dialog = Some((key, command));
+                self.file_actions.modal_guard.set(true);
             }
             Command::Info => return self.handle(Message::Action(Action::Inspector), ctx),
             Command::Path => {
@@ -283,7 +301,14 @@ impl Viewer {
                 self.file_actions.notice = None;
                 self.file_actions.timer = None;
             }
+            Update::FinishClose => {
+                self.file_actions.dialog = None;
+                self.file_actions.modal_guard.set(false);
+                _ = ctx.close_window();
+            }
+            Update::Closed(_) if self.file_actions.closing.is_some() => {}
             Update::Closed(result) => {
+                self.file_actions.modal_guard.set(false);
                 let Some((key, command)) = self.file_actions.dialog.take() else {
                     return Ok(());
                 };

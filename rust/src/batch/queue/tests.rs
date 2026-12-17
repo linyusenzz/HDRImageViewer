@@ -198,7 +198,7 @@ fn convert_pq_with_a_reused_device_and_check_each_output() -> Result<(), String>
         encoder.export(source.clone(), &path, Some(*format), &|| false)?;
         let image = decode::load(&path)?;
         assert_eq!((image.width, image.height), (32, 8));
-        if format.hdr() {
+        if matches!(format, ExportFormat::Pq | ExportFormat::Hlg(_)) {
             let trc = if *format == ExportFormat::Pq { 16 } else { 18 };
             assert_eq!(
                 color::png(fs::File::open(&path).unwrap()),
@@ -214,5 +214,149 @@ fn convert_pq_with_a_reused_device_and_check_each_output() -> Result<(), String>
             .is_err()
     );
     assert!(!failed.exists());
+    Ok(())
+}
+
+#[test]
+fn float_crops_round_trip_negative_values_alpha_and_highlights() -> Result<(), String> {
+    let temp = Sandbox::new();
+    let key = Key::read(temp.put("seed", b"raw"))?;
+    let mut r = Renderer::new(1, 1).unwrap();
+    let expected = [
+        [-0.25, 0.125, 3.25, 1.0],
+        [10.0, 0.5, -0.375, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.25, 5.0, 2.25, 1.0],
+    ];
+    for format in [ExportFormat::FloatTiff, ExportFormat::Exr] {
+        let source = decode::Image {
+            width: 3,
+            height: 2,
+            pixels: decode::Pixels::ScRgb(vec![
+                [5.; 4],
+                expected[0],
+                [20., 1., -0.75, 0.5],
+                [4.; 4],
+                [12., 3., 7., 0.],
+                expected[3],
+            ]),
+        };
+        r.load(&source)?;
+        let image = r
+            .output_region(Some([1, 0, 2, 2]), format)
+            .map_err(|e| e.to_string())?;
+        let path = temp.out().join(format!("裁剪.{}", format.extension()));
+        save_new(
+            &key,
+            Destination {
+                path: path.clone(),
+                format: Some(format),
+            },
+            Some(image),
+            &|| false,
+        )?;
+        let decoded = decode::load(&path)?;
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        match (&decoded.pixels, format) {
+            (decode::Pixels::ScRgb(data), ExportFormat::FloatTiff) => {
+                assert_eq!(data.as_slice(), expected)
+            }
+            (decode::Pixels::Exr(_), ExportFormat::Exr) => {}
+            _ => panic!("wrong linear format for {format:?}"),
+        }
+        r.load(&decoded)?;
+        let back = r
+            .output_region(None, ExportFormat::FloatTiff)
+            .map_err(|e| e.to_string())?;
+        let channels: Vec<_> = back
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&s| f32::from_le_bytes(s))
+            .collect();
+        assert_eq!(channels.as_slice(), expected.as_flattened(), "{format:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_short_float_buffers_and_cancel_native_commit() -> Result<(), String> {
+    let temp = Sandbox::new();
+    let key = Key::read(temp.put("seed", b"raw"))?;
+    for format in [ExportFormat::Exr, ExportFormat::FloatTiff] {
+        let dest = || Destination {
+            path: temp.out().join(format!("dest.{}", format.extension())),
+            format: Some(format),
+        };
+        let image = |bytes| {
+            Some(Bitmap {
+                width: 2,
+                height: 2,
+                format,
+                pixels: vec![0; bytes],
+            })
+        };
+        assert!(save_new(&key, dest(), image(1), &|| false).is_err());
+        assert_eq!(temp.files(), 0);
+        let wrote_data = Cell::new(false);
+        let length = if format == ExportFormat::Exr { 32 } else { 64 };
+        let result = save_new(&key, dest(), image(length), &|| {
+            let wrote = fs::read_dir(temp.out())
+                .unwrap()
+                .any(|p| p.unwrap().metadata().unwrap().len() > 0);
+            wrote_data.set(wrote);
+            wrote
+        });
+        assert!(result.is_err() && wrote_data.get());
+        assert_eq!(temp.files(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs HDR_VIEWER_INTEGRATION with 1.0.50 linear-direct images"]
+fn linear_gain_exports_match_release() -> Result<(), String> {
+    let dir = PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
+    let temp = Sandbox::new();
+    let mut encoder = Encoder::default();
+    let mut r = Renderer::new(1, 1).unwrap();
+    let mut linear = |path: &Path| -> Result<Bitmap, String> {
+        r.load(&decode::load(path)?)?;
+        r.output_region(None, ExportFormat::FloatTiff)
+            .map_err(|e| e.to_string())
+    };
+    for format in [ExportFormat::FloatTiff, ExportFormat::Exr] {
+        let name = format!("linear-direct.{}", format.extension());
+        let path = temp.out().join(&name);
+        encoder.export(dir.join("ultrahdr-Rgb.jpg"), &path, Some(format), &|| false)?;
+        let got = linear(&path)?;
+        let reference = linear(&dir.join(&name))?;
+        assert_eq!((got.width, got.height), (reference.width, reference.height));
+        let mut error = 0.;
+        let mut energy = 0.;
+        for (actual, expected) in got
+            .pixels
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(reference.pixels.as_chunks::<16>().0)
+        {
+            for (a, b) in actual[..12]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected[..12].as_chunks::<4>().0)
+            {
+                let x = f64::from(f32::from_le_bytes(*a));
+                let y = f64::from(f32::from_le_bytes(*b));
+                error += (x - y).powi(2);
+                energy += y * y;
+            }
+        }
+        let rms = (error / energy).sqrt();
+        println!("{name}: relative RGB RMS {:.4}%", rms * 100.);
+        assert!(rms < 0.015, "{name}: {rms}");
+    }
     Ok(())
 }

@@ -524,6 +524,9 @@ impl Viewer {
                     self.exif_job = None;
                 }
             }
+            Message::WindowEvent(display::WindowEvent::CloseDialog) => {
+                self.file_actions.close_with_window(ctx);
+            }
             Message::WindowEvent(display::WindowEvent::HostFocus) => {
                 // If focus is still parked on the host after WinUI processes
                 // WM_SETFOCUS, XAML will not receive any navigation keys.
@@ -956,10 +959,12 @@ impl Component for Viewer {
     fn create(path: &Self::Input, ctx: &ComponentContext<Self>) -> Self {
         let visuals = window_visuals();
         let navigation = navigation::Navigation::default();
+        let file_actions = actions::FileActions::default();
+        let modal = file_actions.modal_guard.clone();
         let observer = ctx.sender();
         _ = ctx.run_window(move |window| {
             let handle = window.as_raw() as isize;
-            display::observe(handle, move |event| {
+            display::observe(handle, modal, move |event| {
                 _ = observer.send(Message::WindowEvent(event));
             });
             Message::Window(handle)
@@ -970,6 +975,7 @@ impl Component for Viewer {
             _ = sender.send(Message::Surface(event));
         });
         Self {
+            file_actions,
             panel,
             chrome: chrome::Chrome {
                 width: 1305.,

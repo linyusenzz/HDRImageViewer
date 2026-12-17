@@ -20,6 +20,7 @@ crate::native::native_api! {
     Api, "HdrImageViewer.Native.dll";
     hdriv_exr_decode_rgba16f(*const u16,*mut Raw,*mut u16,i32) -> i32;
     hdriv_exr_free(*mut c_void);
+    hdriv_exr_encode_rgba16f(*const u16, i32, i32, *const u16, *mut u16, i32) -> i32;
 }
 
 pub struct Plane {
@@ -50,6 +51,41 @@ impl Drop for Plane {
     }
 }
 
+fn check(status: i32, error: &[u16]) -> Result<(), String> {
+    if status == 0 {
+        return Ok(());
+    }
+    let end = error.iter().position(|&c| c == 0).unwrap_or(error.len());
+    Err(format!(
+        "OpenEXR ({status}) {}",
+        String::from_utf16_lossy(&error[..end])
+    ))
+}
+
+pub fn encode(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let count = pixel_count(width, height, 8)?;
+    let pixels = rgba.as_ptr().cast::<u16>();
+    if count * 8 != rgba.len() || !pixels.is_aligned() {
+        return Err("OpenEXR 像素缓冲区无效".into());
+    }
+    let api = Api::get()?;
+    let wide = HSTRING::from(path);
+    let mut error = [0u16; 512];
+    // SAFETY: contiguous little-endian RGBA16F with four aligned half
+    // components per pixel. The synchronous encoder retains no pointers.
+    let status = unsafe {
+        (api.hdriv_exr_encode_rgba16f)(
+            wide.as_ptr(),
+            width as i32,
+            height as i32,
+            pixels,
+            error.as_mut_ptr(),
+            error.len() as i32,
+        )
+    };
+    check(status, &error)
+}
+
 pub fn decode(path: &Path) -> Result<Image, String> {
     let api = Api::get()?;
     let wide = HSTRING::from(path);
@@ -68,13 +104,7 @@ pub fn decode(path: &Path) -> Result<Image, String> {
             error.len() as i32,
         )
     };
-    if status != 0 {
-        let end = error.iter().position(|&c| c == 0).unwrap_or(error.len());
-        return Err(format!(
-            "OpenEXR ({status}) {}",
-            String::from_utf16_lossy(&error[..end])
-        ));
-    }
+    check(status, &error)?;
     let (width, height) = (output.width as u32, output.height as u32);
     let mut plane = Plane {
         pixels: NonNull::new(output.rgba).ok_or("OpenEXR 返回空像素")?,
