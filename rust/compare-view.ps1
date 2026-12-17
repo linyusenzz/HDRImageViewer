@@ -5,6 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Official,
     [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
     [switch]$Edges,
+    [ValidateRange(4, 100)][int]$EdgeCount = 4,
+    [ValidateRange(25, 10000)][int]$DwellMs = 300,
     [ValidateRange(1, 20)][int]$Rounds = 4,
     [ValidateRange(2, 100)][int]$Steps = 12
 )
@@ -25,8 +27,10 @@ $red = Join-Path $folder '1.png'
 $green = Join-Path $folder '2.png'
 [ViewerProbe]::Generate($green, $true)
 if ($Edges) {
-    Copy-Item -LiteralPath $red -Destination (Join-Path $folder '3.png')
-    Copy-Item -LiteralPath $green -Destination (Join-Path $folder '4.png')
+    for ($i = 3; $i -le $EdgeCount; $i++) {
+        $source = if ($i -eq $EdgeCount -or $i % 2 -eq 0) { $green } else { $red }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $folder "$i.png")
+    }
 }
 function Measure-VisibleViewer([string]$Build, [string]$Exe) {
     $state = Join-Path $root $Build
@@ -42,9 +46,28 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
         $times = for ($i=0; $i -lt ($Steps+2); $i++) {
             $ms = [ViewerProbe]::Step($process, $i % 2 -eq 0, $Edges.IsPresent)
             if ($i -ge 2) { $ms }
-            Start-Sleep -Milliseconds 300
+            Start-Sleep -Milliseconds $DwellMs
         }
-        [PSCustomObject]@{ Build = $Build; Edges = $Edges.IsPresent; StartMs = $first; StepsMs = $times }
+        # Sample after the last visible frame to keep process queries out of the timing loop.
+        # The peak includes shared resident pages. Neither measure includes dedicated VRAM.
+        $process.Refresh()
+        $activePrivate = $process.PrivateMemorySize64 / 1MB
+        $activePeak = $process.PeakWorkingSet64 / 1MB
+        # Include deferred prefetches and allow the decoding scratch timer to run.
+        Start-Sleep -Milliseconds 3500
+        $process.Refresh()
+        [PSCustomObject]@{
+            Build = $Build
+            Edges = $Edges.IsPresent
+            PictureCount = if ($Edges) { $EdgeCount } else { 2 }
+            DwellMs = $DwellMs
+            StartMs = $first
+            StepsMs = $times
+            PeakWorkingSetMiB = $activePeak
+            FinalPrivateMiB = $activePrivate
+            SettledPeakMiB = $process.PeakWorkingSet64 / 1MB
+            SettledPrivateMiB = $process.PrivateMemorySize64 / 1MB
+        }
     } finally {
         $process.Refresh()
         if (!$process.HasExited -and (!$process.CloseMainWindow() -or !$process.WaitForExit(8000))) {
@@ -73,6 +96,9 @@ try {
         [PSCustomObject]@{
             Build = $group.Name
             FirstFrameMs = ($group.Group.StartMs | ForEach-Object { [math]::Round($_,1) }) -join ', '
+            PeakWorkingSetMiB = ($group.Group.PeakWorkingSetMiB | ForEach-Object { [math]::Round($_,1) }) -join ', '
+            FinalPrivateMiB = ($group.Group.FinalPrivateMiB | ForEach-Object { [math]::Round($_,1) }) -join ', '
+            SettledPrivateMiB = ($group.Group.SettledPrivateMiB | ForEach-Object { [math]::Round($_,1) }) -join ', '
             SwitchCount = $stepsMs.Count
             SwitchMedianMs = [math]::Round(($stepsMs[[math]::Floor($mid)] + $stepsMs[[math]::Ceiling($mid)]) / 2, 2)
             SwitchP95Ms = [math]::Round($stepsMs[[math]::Ceiling($stepsMs.Count * 0.95)-1], 2)
