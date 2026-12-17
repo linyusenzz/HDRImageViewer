@@ -1,8 +1,9 @@
-//! The active texture belongs to Renderer. The two neighbours together may
+//! The active texture belongs to Renderer. Cached neighbours together may
 //! occupy up to 256 MiB of nominal pixel data, including mips and gain maps.
 use crate::{
     decode, files,
     renderer::{Prepared, Texture, Uploader},
+    settings::{Loading, MAX_RADIUS},
 };
 use std::{path::PathBuf, time::SystemTime};
 
@@ -28,34 +29,38 @@ impl Key {
     pub fn prepare(
         &self,
         device: &Uploader,
-        limit: Option<u64>,
+        limit: Option<(u64, bool)>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<Prepared>, String> {
         if cancelled() {
             return Err("已取消加载".into());
         }
-        if limit.is_some() && !files::can_read_background(&self.path) {
+        if matches!(limit, Some((_, true))) && !files::can_read_background(&self.path) {
             return Ok(None);
         }
         let image = decode::load_with_scratch(&self.path, &device.scratch)?;
         if cancelled() || Self::read(self.path.clone())? != *self {
             return Err("图片已更改或已取消加载".into());
         }
-        if limit.is_some_and(|available| image.texture_bytes() > available) {
+        if limit.is_some_and(|(available, _)| image.texture_bytes() > available) {
             return Ok(None);
         }
         device.submit(image).map(Some)
     }
 }
 
-pub fn neighbours(album: &files::Album, direction: i32) -> Vec<Key> {
-    // Pop from the end so the current direction has priority.
-    let sides = if direction < 0 { [1, -1] } else { [-1, 1] };
-    sides
-        .into_iter()
-        .filter(|&d| album.available()[usize::from(d > 0)])
-        .filter_map(|d| album.target(d))
-        .filter(|path| files::can_read_background(path))
+pub fn neighbours(album: &files::Album, direction: i32, loading: Loading) -> Vec<Key> {
+    if !loading.preload {
+        return Vec::new();
+    }
+    // Pop nearest first, alternating sides with the travel direction first.
+    let sides: [isize; 2] = if direction < 0 { [1, -1] } else { [-1, 1] };
+    (1..=loading.radius.min(MAX_RADIUS))
+        .rev()
+        .flat_map(|distance| sides.map(|d| d * distance as isize))
+        .filter_map(|offset| album.index.checked_add_signed(offset))
+        .filter_map(|i| album.paths.get(i))
+        .filter(|path| !loading.skip_cloud || files::can_read_background(path))
         .filter_map(|p| Key::read(p.to_owned()).ok())
         .collect()
 }
@@ -70,6 +75,19 @@ impl Cache {
 
     pub fn retain(&mut self, keys: &[Key]) {
         self.0.retain(|(k, _)| keys.contains(k));
+        self.0
+            .sort_by_key(|(k, _)| keys.iter().position(|v| v == k));
+    }
+
+    // A closer neighbour can displace a more distant one, never the reverse.
+    pub fn available_for(&self, farther: &[Key]) -> u64 {
+        self.remaining()
+            + self
+                .0
+                .iter()
+                .filter(|(k, _)| farther.contains(k))
+                .map(|(_, t)| t.bytes)
+                .sum::<u64>()
     }
 
     pub fn thumbnail(&self, key: &Key) -> Option<&crate::renderer::thumbnail::Preview> {
@@ -90,7 +108,7 @@ impl Cache {
             return;
         }
         self.0.retain(|(k, _)| k.path != key.path);
-        while self.0.len() >= 2 || texture.bytes > self.remaining() {
+        while self.0.len() >= 2 * MAX_RADIUS || texture.bytes > self.remaining() {
             self.0.remove(0);
         }
         self.0.push((key, texture));
@@ -104,6 +122,58 @@ mod tests {
         decode::{Image, Pixels},
         renderer::Renderer,
     };
+    #[test]
+    fn nearest_first_without_duplicates_at_album_edges() {
+        let dir = std::env::temp_dir().join(format!("hdr-neighbours-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths: Vec<_> = (0..7)
+            .map(|i| {
+                let p = dir.join(format!("{i}.png"));
+                std::fs::write(&p, [0]).unwrap();
+                p
+            })
+            .collect();
+        let album = files::Album {
+            paths: paths.clone().into(),
+            index: 2,
+        };
+        let order = |direction, loading| {
+            neighbours(&album, direction, loading)
+                .into_iter()
+                .rev()
+                .map(|k| k.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(1, Loading::default()),
+            [3, 1, 4, 0, 5, 6].map(|i| paths[i].clone())
+        );
+        assert_eq!(
+            order(
+                -1,
+                Loading {
+                    radius: 1,
+                    ..Default::default()
+                }
+            ),
+            [paths[1].clone(), paths[3].clone()]
+        );
+        assert!(
+            order(
+                1,
+                Loading {
+                    preload: false,
+                    ..Default::default()
+                }
+            )
+            .is_empty()
+        );
+        for p in paths {
+            std::fs::remove_file(p).unwrap()
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn cache_rejects_stale_entries_and_limits_memory() {
         let renderer = Renderer::new(2, 2).unwrap();
@@ -128,7 +198,10 @@ mod tests {
         for i in 1..=3 {
             cache.insert(key(i), create());
         }
+        assert!(cache.contains(&key(1)));
+        cache.retain(&[key(3), key(2)]);
         assert!(!cache.contains(&key(1)));
+        assert_eq!(cache.available_for(&[key(3)]), BUDGET - 20);
         assert_eq!(cache.remaining(), BUDGET - 40);
         let mut changed = key(2);
         changed.length += 1;
@@ -157,7 +230,7 @@ mod tests {
         let renderer = Renderer::new(1, 1).unwrap();
         let uploader = renderer.uploader();
         assert!(
-            key.prepare(&uploader, Some(15), || false)
+            key.prepare(&uploader, Some((15, true)), || false)
                 .unwrap()
                 .is_none()
         );

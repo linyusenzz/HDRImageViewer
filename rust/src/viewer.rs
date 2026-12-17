@@ -5,6 +5,8 @@ mod crop;
 mod filmstrip;
 mod inspector;
 mod navigation;
+mod pages;
+use pages::Page;
 mod zoom;
 use crate::{
     cache::{self, Cache, Key},
@@ -22,6 +24,7 @@ pub const TITLE: &str = "HDR Image Viewer · Rust";
 
 #[derive(Clone, Copy)]
 pub enum Action {
+    Page(Page),
     Open,
     Crop,
     File(actions::Command),
@@ -46,6 +49,8 @@ pub enum Action {
 }
 
 pub enum Message {
+    Preference(pages::Change),
+    Scheme(ColorScheme),
     Window(isize),
     Crop(crop::Update),
     File(actions::Update),
@@ -81,6 +86,8 @@ pub struct Viewer {
     binding: Option<SwapChainPanelBinding>,
     _observation: Option<ElementObservation>,
     visuals: WindowVisuals,
+    scheme: ColorScheme,
+    page: Page,
     viewport: (f64, f64),
     current: Option<Key>,
     cache: Cache,
@@ -227,7 +234,16 @@ impl Viewer {
         }
         self.cancel_worker();
         let device = self.renderer.as_ref().expect("surface attached").uploader();
-        let limit = prefetch.then(|| self.cache.remaining());
+        let limit = prefetch.then(|| {
+            (
+                self.cache.available_for(&self.queue),
+                self.controls.prefs.loading.skip_cloud,
+            )
+        });
+        if matches!(limit, Some((0, _))) {
+            self.queue.clear();
+            return;
+        }
         let target = key.clone();
         let task = ctx.spawn_background(move |cancel| {
             let result = target
@@ -239,7 +255,11 @@ impl Viewer {
     }
 
     fn prefetch(&mut self, ctx: &ComponentContext<Self>) {
-        if !self.loading && self.worker.is_none() && self.cache.remaining() > 0 {
+        if self.page == Page::Image
+            && !self.loading
+            && self.worker.is_none()
+            && self.controls.prefs.loading.preload
+        {
             while let Some(key) = self.queue.pop() {
                 if !self.cache.contains(&key) {
                     self.upload(ctx, key, true);
@@ -258,12 +278,13 @@ impl Viewer {
     }
 
     fn load_strip(&mut self, ctx: &ComponentContext<Self>) {
-        if !self.loading
+        if self.page == Page::Image
+            && !self.loading
             && self.neighbours.is_none()
             && self.worker.is_none()
             && self.strip_visible()
         {
-            self.strip.load(ctx);
+            self.strip.load(ctx, self.controls.prefs.loading.skip_cloud);
         }
     }
 
@@ -328,6 +349,7 @@ impl Viewer {
         let last = renderer.select(texture);
         let path = key.path.clone();
         if let (Some(old), Some(previous)) = (self.current.replace(key), last)
+            && self.controls.prefs.loading.preload
             && old.path != path
             && old.path.parent() == path.parent()
         {
@@ -350,6 +372,7 @@ impl Viewer {
 
     fn schedule_neighbours(&mut self, ctx: &ComponentContext<Self>, path: PathBuf) {
         let direction = self.direction;
+        let loading = self.controls.prefs.loading;
         let explicit = self.explicit.clone();
         if let Some(previous) = self.neighbours.take() {
             previous.cancel();
@@ -360,7 +383,7 @@ impl Viewer {
             let album = catalog
                 .album(&path, &explicit, force, || cancel.is_cancelled())
                 .unwrap_or_default();
-            let keys = cache::neighbours(&album, direction);
+            let keys = cache::neighbours(&album, direction, loading);
             Message::Neighbours((album, keys))
         }));
         self.active_explicit = self.explicit.clone();
@@ -398,6 +421,18 @@ impl Viewer {
             }
             Message::Action(_) | Message::Drag(_) | Message::Wheel(..) | Message::Selected(_)
                 if self.crop.is_some() => {}
+            Message::Scheme(scheme) => self.scheme = scheme,
+            Message::Preference(change) => {
+                if self.page == Page::Settings {
+                    self.change_preference(change)?;
+                }
+            }
+            Message::Action(Action::Page(page)) => self.go_to(ctx, page)?,
+            Message::Action(Action::Escape) if self.page != Page::Image => {
+                self.go_to(ctx, Page::Image)?
+            }
+            Message::Action(_) | Message::Drag(_) | Message::Wheel(..) | Message::Selected(_)
+                if self.page != Page::Image => {}
             Message::File(update) => self.update_file(ctx, update)?,
             Message::Action(Action::File(command)) => self.command(ctx, command)?,
             Message::Tools(update) => self.update_analysis(ctx, update)?,
@@ -679,6 +714,10 @@ impl Viewer {
                     let texture = self.renderer.as_ref().unwrap().finish(*prepared);
                     self.show(ctx, key, texture)?;
                 } else {
+                    if matches!(result, Ok(None)) {
+                        // Stop at the first neighbour that exceeds the texture budget.
+                        self.queue.clear();
+                    }
                     if let Ok(Some(prepared)) = result {
                         let texture = self.renderer.as_ref().unwrap().finish(*prepared);
                         if self.strip_visible()
@@ -794,6 +833,9 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
             Some(Action::Fullscreen)
         }
         (VirtualKey(0x1b), InputModifiers::NONE) if !info.status.was_down => Some(Action::Escape),
+        (VirtualKey(0xbc), InputModifiers::CONTROL) if !info.status.was_down => {
+            Some(Action::Page(Page::Settings))
+        }
         (VirtualKey::S, InputModifiers::CONTROL) if !info.status.was_down => {
             Some(Action::File(actions::Command::Save))
         }
@@ -836,9 +878,7 @@ impl Component for Viewer {
     type Message = Message;
 
     fn create(path: &Self::Input, ctx: &ComponentContext<Self>) -> Self {
-        let mut visuals = WindowVisuals::new()
-            .theme(WindowTheme::Dark)
-            .backdrop(SystemBackdrop::Mica);
+        let mut visuals = WindowVisuals::new().backdrop(SystemBackdrop::Mica);
         if let Ok(exe) = std::env::current_exe() {
             let icon = exe.with_file_name("AppIcon.ico");
             if icon.is_file() {
@@ -914,14 +954,16 @@ impl Component for Viewer {
             .and_then(|p| p.path.file_name())
             .map(|name| format!("{}   —   {TITLE}", name.to_string_lossy()))
             .unwrap_or_else(|| TITLE.into());
-        ctx.window_visuals(self.visuals.clone());
+        ctx.window_visuals(self.visuals.clone().theme(self.controls.prefs.theme));
+        ctx.on_color_scheme(ctx.callback(Message::Scheme));
         ctx.window_title(title);
         ctx.on_window_size(ctx.callback(Message::Size));
         let action = |a| ctx.callback(move |()| Message::Action(a));
 
         let loaded = self.current.is_some();
         let mut surface = vec![View::from(SwapChainPanel::new().element_ref(&self.panel))];
-        if !loaded && !self.loading {
+        let viewing = self.page == Page::Image;
+        if viewing && !loaded && !self.loading {
             let intro = StackPanel::new()
                 .spacing(14.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
@@ -958,7 +1000,7 @@ impl Component for Viewer {
             surface.push(
                 Border::new()
                     .corner_radius(7.0)
-                    .background(Color::argb(235, 43, 43, 45))
+                    .background(self.panel_color())
                     .padding(Thickness::xy(16.0, 9.0))
                     .margin(16.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
@@ -982,7 +1024,8 @@ impl Component for Viewer {
                 shortcut(key).is_some_and(|action| nav.send(Message::Action(action)))
             }))
             .element_ref(&self.canvas)
-            .is_tab_stop(true)
+            .is_tab_stop(viewing)
+            .is_hit_test_visible(viewing)
             .focus_on_pointer_release(true)
             .automation_name("图片查看区")
             .content(Grid::new().children(surface))
@@ -1001,13 +1044,17 @@ impl Component for Viewer {
             .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(None)))
             .on_double_tapped(action(Action::Scale(Zoom::Fit)));
 
-        let scene = self.navigation.overlay(canvas, ctx, self.crop.is_none());
-        let mut content = vec![if loaded && self.crop.is_none() {
+        let scene = self
+            .navigation
+            .overlay(canvas, ctx, viewing && self.crop.is_none());
+        let mut content = vec![if viewing && loaded && self.crop.is_none() {
             scene.menu(self.context_menu(ctx))
         } else {
             scene
         }];
-        if let Some(crop) = &self.crop {
+        if !viewing {
+            content.push(self.page_view(ctx));
+        } else if let Some(crop) = &self.crop {
             content.push(crop.overlay(ctx, self.viewport));
             content.push(crop.panel(ctx, self));
         } else if loaded {
@@ -1034,6 +1081,7 @@ impl Component for Viewer {
                             matches!(
                                 a,
                                 Action::Inspector
+                                    | Action::Page(_)
                                     | Action::Fullscreen
                                     | Action::Escape
                                     | Action::Filmstrip
@@ -1075,7 +1123,11 @@ impl Component for Viewer {
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
             .children((
-                self.title_bar(ctx),
+                if viewing {
+                    self.title_bar(ctx)
+                } else {
+                    self.page_title(ctx)
+                },
                 Border::new()
                     .grid_row(1)
                     .content(body.content_dialog(self.file_dialog(ctx))),

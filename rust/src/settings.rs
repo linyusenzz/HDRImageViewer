@@ -1,4 +1,23 @@
 use crate::display::Display;
+use windows_reactor::WindowTheme;
+
+pub const THEMES: [WindowTheme; 3] = [WindowTheme::System, WindowTheme::Light, WindowTheme::Dark];
+pub const MAX_RADIUS: usize = 12;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loading {
+    pub preload: bool,
+    pub radius: usize,
+    pub skip_cloud: bool,
+}
+impl Default for Loading {
+    fn default() -> Self {
+        Self {
+            preload: true,
+            radius: 5,
+            skip_cloud: true,
+        }
+    }
+}
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -61,6 +80,8 @@ pub enum Headroom {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preferences {
+    pub theme: WindowTheme,
+    pub loading: Loading,
     pub mode: Mode,
     pub clip: bool,
     pub inspector: bool,
@@ -97,6 +118,8 @@ impl Controls {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            theme: WindowTheme::System,
+            loading: Loading::default(),
             mode: Mode::Adaptive,
             inspector: true,
             clip: false,
@@ -126,6 +149,20 @@ impl Preferences {
         let mut result = Self::default();
         for (key, value) in s.lines().filter_map(|line| line.split_once('=')) {
             match key {
+                "theme" => {
+                    result.theme = match value {
+                        "light" => WindowTheme::Light,
+                        "dark" => WindowTheme::Dark,
+                        _ => WindowTheme::System,
+                    }
+                }
+                "preload" => result.loading.preload = value != "false",
+                "radius" => {
+                    if let Ok(n) = value.parse::<usize>() {
+                        result.loading.radius = n.clamp(1, MAX_RADIUS);
+                    }
+                }
+                "skip_cloud" => result.loading.skip_cloud = value != "false",
                 "mode" => {
                     result.mode = value
                         .parse::<usize>()
@@ -153,10 +190,20 @@ impl Preferences {
             fs::create_dir_all(parent)?;
         }
         let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let theme = match self.theme {
+            WindowTheme::Light => "light",
+            WindowTheme::Dark => "dark",
+            WindowTheme::System => "system",
+        };
+        let Loading {
+            preload,
+            radius,
+            skip_cloud,
+        } = self.loading;
         fs::write(
             &temp,
             format!(
-                "mode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\n",
+                "theme={theme}\npreload={preload}\nradius={radius}\nskip_cloud={skip_cloud}\nmode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\n",
                 self.mode as u8, self.clip, self.inspector, self.wheel_zoom, self.filmstrip
             ),
         )?;
@@ -179,12 +226,21 @@ mod tests {
     fn settings_round_trip_and_corrupt_values() {
         let path = std::env::temp_dir().join(format!("hdr-viewer-{}-test.ini", std::process::id()));
         let prefs = Preferences {
+            theme: WindowTheme::Light,
+            loading: Loading {
+                preload: false,
+                radius: 12,
+                skip_cloud: false,
+            },
             mode: Mode::Alternate,
             clip: true,
             inspector: true,
             filmstrip: false,
             wheel_zoom: true,
         };
+        assert_eq!(Preferences::parse("radius=999").loading.radius, MAX_RADIUS);
+        assert_eq!(Preferences::parse("radius=0").loading.radius, 1);
+        assert!(Preferences::parse("skip_cloud=corrupt").loading.skip_cloud);
         Preferences::default().write(&path).unwrap();
         prefs.write(&path).unwrap();
         assert_eq!(

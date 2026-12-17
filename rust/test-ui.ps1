@@ -165,6 +165,25 @@ try {
     Assert-ViewerText '缩放 106%'
     Invoke-ViewerInput set-value ZoomSlider 325
     Assert-ViewerText '缩放 325%'
+    Invoke-ViewerInput invoke ViewerMoreButton
+    Assert-ViewerText 'MenuItem "设置"'
+    Invoke-ViewerInput invoke '设置' --type MenuItem
+    Assert-ViewerText 'ThemeSelector ComboBox'
+    Assert-ViewerText 'SkipCloudPlaceholdersToggle Button "避免下载云端文件" [on]'
+    Assert-ViewerText 'PreloadAdjacentImagesToggle Button "预加载相邻图片" [on]'
+    Invoke-ViewerInput invoke ThemeSelector
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke '亮色' --type ListItem
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput set-value AdjacentPreloadRadiusBox 2
+    Invoke-ViewerInput invoke PreloadAdjacentImagesToggle
+    Assert-ViewerText 'PreloadAdjacentImagesToggle Button "预加载相邻图片" [off]'
+    $prefs = Get-Content -LiteralPath (Join-Path $root 'viewer.ini')
+    foreach ($setting in @('theme=light','preload=false','radius=2','skip_cloud=true')) {
+        if ($setting -notin $prefs) { throw "Missing setting $setting" }
+    }
+    Invoke-ViewerInput invoke SettingsBackButton
+    Assert-ViewerText '缩放 325%'
     Invoke-ViewerInput invoke '切换 HDR 模式'
     Assert-ViewerText '峰值亮度来源' -Absent
     Invoke-ViewerInput invoke '切换 HDR 模式'
@@ -211,6 +230,18 @@ try {
     Invoke-ViewerInput invoke ExifExpander
     Assert-ViewerText 'ExifExpander Button "拍摄参数 (EXIF)" [expanded]'
     Assert-ViewerText '正在读取…' -Absent
+    Invoke-ViewerInput invoke ViewerMoreButton
+    Assert-ViewerText 'MenuItem "设置"'
+    Invoke-ViewerInput invoke '设置' --type MenuItem
+    Assert-ViewerText 'PreloadAdjacentImagesToggle Button "预加载相邻图片" [off]'
+    Invoke-ViewerInput invoke SettingsBackButton
+    Assert-ViewerText 'ViewerMoreButton'
+    Invoke-ViewerInput invoke ViewerMoreButton
+    Assert-ViewerText 'MenuItem "关于"'
+    Invoke-ViewerInput invoke '关于' --type MenuItem
+    Assert-ViewerText 'WeiboProfileLink'
+    Invoke-ViewerInput send-keys --target 'WeiboProfileLink' --via send-input 'vk=0x1b'
+    Assert-ViewerText 'ViewerMoreButton'
     Close-TestViewer
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $oldSettings

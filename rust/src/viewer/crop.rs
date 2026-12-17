@@ -283,8 +283,8 @@ impl Crop {
             .padding(16.)
             .corner_radius(8.)
             .border_thickness(1.)
-            .border_brush(Color::argb(32, 255, 255, 255))
-            .background(Color::argb(253, 41, 43, 46))
+            .border_brush(viewer.ink(32))
+            .background(viewer.panel_color())
             .content(
                 Grid::new()
                     .rows([GridLength::STAR, GridLength::Auto])

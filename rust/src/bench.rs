@@ -101,7 +101,7 @@ fn adjacent_texture_switch() -> Result<(), String> {
     renderer.draw(1.0)?;
     cache.insert(
         next.clone(),
-        renderer.finish(upload(&next, Some(cache.remaining()))?),
+        renderer.finish(upload(&next, Some((cache.remaining(), true)))?),
     );
     let catalog = files::Catalog::default();
     let mut lookup = Vec::new();

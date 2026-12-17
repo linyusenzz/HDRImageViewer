@@ -24,7 +24,7 @@ fn main() {
     let paths = files::selection(std::env::args_os().skip(1).map(std::path::PathBuf::from));
     let policy = WindowPolicy::new()
         .title(viewer::TITLE)
-        .theme(WindowTheme::Dark)
+        .theme(WindowTheme::System)
         .client_size(1305.0, 832.0)
         .minimum_client_size(420.0, 320.0);
     if let Err(error) = App::run_component_with_policy::<viewer::Viewer>(paths, policy) {

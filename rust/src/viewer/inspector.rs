@@ -90,9 +90,9 @@ impl Viewer {
             })
             .margin(Thickness::new(8., 8., 12., 8.))
             .padding(16.)
-            .background(Color::argb(253, 41, 43, 46))
+            .background(self.panel_color())
             .corner_radius(8.)
-            .border_brush(Color::argb(32, 255, 255, 255))
+            .border_brush(self.ink(32))
             .border_thickness(1.)
             .content(
                 Grid::new()
@@ -128,7 +128,11 @@ impl Viewer {
                     .text(kind)
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1)
-                    .foreground(Color::argb(255, 145, 231, 255)),
+                    .foreground(if self.light() {
+                        Color::argb(255, 0, 91, 146)
+                    } else {
+                        Color::argb(255, 145, 231, 255)
+                    }),
             ));
         let group = |label: &'static str, id: &'static str, expanded, children: Vec<View>| {
             View::from(
@@ -344,7 +348,7 @@ impl Viewer {
         items.push(
             Border::new()
                 .corner_radius(8.)
-                .background(Color::argb(16, 255, 255, 255))
+                .background(self.ink(16))
                 .padding(14.)
                 .content(StackPanel::new().spacing(9.).children(facts))
                 .into(),

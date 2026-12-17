@@ -146,7 +146,12 @@ impl Navigation {
                 .background(Color::argb(205, 38, 38, 40))
                 .automation_id(id)
                 .automation_name(label)
-                .content(FontIcon::new().glyph(icon).font_size(16.))
+                .content(
+                    FontIcon::new()
+                        .glyph(icon)
+                        .foreground(Color::argb(255, 255, 255, 255))
+                        .font_size(16.),
+                )
                 .on_click(ctx.callback(move |()| Message::Action(Action::Step(step))))
                 .tooltip(label);
             content.push(

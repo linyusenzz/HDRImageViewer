@@ -108,7 +108,8 @@ impl Strip {
 
     pub fn seed(&mut self, path: &std::path::Path, preview: &Preview) {
         let i = self.album.index;
-        for index in i.saturating_sub(1)..=(i + 1) {
+        let radius = crate::settings::MAX_RADIUS;
+        for index in i.saturating_sub(radius)..=(i + radius) {
             if self.album.paths.get(index).is_some_and(|p| p == path) {
                 self.widths.record(index, width(Some(preview)));
                 self.previews.insert(index, Some(preview.clone()));
@@ -215,7 +216,7 @@ impl Strip {
         self.trim();
     }
 
-    pub fn load(&mut self, ctx: &ComponentContext<Viewer>) {
+    pub fn load(&mut self, ctx: &ComponentContext<Viewer>, skip_cloud: bool) {
         if self.job.is_some() || self.album.paths.len() < 2 {
             return;
         }
@@ -241,7 +242,7 @@ impl Strip {
                 if cancel.is_cancelled() {
                     break;
                 }
-                batch.push((index, Preview::load(&paths[index])));
+                batch.push((index, Preview::load(&paths[index], skip_cloud)));
                 if start.elapsed().as_millis() >= 25 {
                     break;
                 }

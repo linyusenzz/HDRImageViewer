@@ -197,7 +197,12 @@ impl Viewer {
                         .height(36.)
                         .corner_radius(9.)
                         .background(Color::argb(205, 38, 38, 40))
-                        .content(FontIcon::new().glyph("\u{e7f2}").font_size(14.)),
+                        .content(
+                            FontIcon::new()
+                                .foreground(Color::argb(255, 255, 255, 255))
+                                .glyph("\u{e7f2}")
+                                .font_size(14.),
+                        ),
                 )),
             );
         let badge = |x: f64, label: &'static str| {
@@ -209,7 +214,12 @@ impl Viewer {
                 .padding(Thickness::xy(8., 4.))
                 .corner_radius(4.)
                 .is_hit_test_visible(false)
-                .content(TextBlock::new().text(label).font_size(12.))
+                .content(
+                    TextBlock::new()
+                        .foreground(Color::argb(255, 255, 255, 255))
+                        .text(label)
+                        .font_size(12.),
+                )
         };
         let mut items = vec![View::from(marker)];
         if center >= 60. {
@@ -391,7 +401,7 @@ impl Viewer {
         items.push(
             Border::new()
                 .padding(12.)
-                .background(Color::argb(14, 255, 255, 255))
+                .background(self.ink(14))
                 .corner_radius(4.)
                 .content(
                     caption(if t.probe.is_empty() {

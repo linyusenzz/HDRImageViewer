@@ -97,7 +97,8 @@ pub(super) fn icon(glyph: &'static str, label: &'static str, id: &'static str) -
 
 impl Viewer {
     pub(super) fn inspector_visible(&self) -> bool {
-        self.current.is_some()
+        self.page == Page::Image
+            && self.current.is_some()
             && self.crop.is_none()
             && !self.chrome.fullscreen()
             && if self.chrome.wide() {
@@ -201,7 +202,7 @@ impl Viewer {
                     .width(1.)
                     .height(22.)
                     .margin(Thickness::xy(3., 0.))
-                    .background(Color::argb(42, 255, 255, 255))
+                    .background(self.ink(42))
                     .into(),
             );
         }
@@ -235,20 +236,29 @@ impl Viewer {
         } else if loaded {
             overflow.push(MenuItem::item("analysis", "亮度分析"));
         }
+        if loaded {
+            overflow.extend([
+                MenuItem::item("reload", "刷新 (F5)"),
+                MenuItem::item("filmstrip", "胶片栏 (B)"),
+                MenuItem::item("mode", "切换显示模式 (G)"),
+                MenuItem::item("fullscreen", "全屏 (F11)"),
+                MenuItem::separator("before-settings"),
+            ]);
+        }
         overflow.extend([
-            MenuItem::item("reload", "刷新 (F5)"),
-            MenuItem::item("filmstrip", "胶片栏 (B)"),
-            MenuItem::item("mode", "切换显示模式 (G)"),
-            MenuItem::item("fullscreen", "全屏 (F11)"),
+            MenuItem::item("settings", "设置"),
+            MenuItem::item("about", "关于"),
         ]);
         if !compact || !cropping {
             primary.push(
                 icon("\u{e712}", "更多选项", "ViewerMoreButton")
-                    .is_enabled(loaded && !cropping)
+                    .is_enabled(!cropping)
                     .menu(Menu::new(
                         overflow,
                         ctx.callback(|key: windows_reactor::Key| {
                             Message::Action(match key.as_str().unwrap_or_default() {
+                                "settings" => Action::Page(Page::Settings),
+                                "about" => Action::Page(Page::About),
                                 "crop" => Action::Crop,
                                 "save" => Action::File(actions::Command::Save),
                                 "analysis" => Action::Analysis,
@@ -370,11 +380,11 @@ impl Viewer {
             .vertical_alignment(VerticalAlignment::Bottom)
             .min_height(44.)
             .background(if self.chrome.fullscreen() {
-                Color::argb(235, 38, 39, 41)
+                self.panel_color()
             } else {
-                Color::argb(12, 255, 255, 255)
+                self.ink(12)
             })
-            .border_brush(Color::argb(25, 255, 255, 255))
+            .border_brush(self.ink(25))
             .border_thickness(Thickness::new(0., 1., 0., 0.))
             .padding(Thickness::xy(12., 4.))
             .content(

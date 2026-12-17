@@ -29,8 +29,8 @@ const WIDTH: u32 = 224;
 const HEIGHT: u32 = 100;
 
 impl Preview {
-    pub fn load(path: &Path) -> Option<Self> {
-        if !files::can_read_background(path) {
+    pub fn load(path: &Path, skip_cloud: bool) -> Option<Self> {
+        if skip_cloud && !files::can_read_background(path) {
             // Never open a cloud-only stream, even on a Shell cache miss.
             return cached(path).ok();
         }
