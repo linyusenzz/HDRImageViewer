@@ -194,6 +194,54 @@ impl Pass {
     }
 }
 
+// Only batch workers keep this pair across calls. The renderer owns its
+// device, so targets cannot accidentally migrate to a different context.
+pub(super) struct Targets {
+    size: (u32, u32, DXGI_FORMAT),
+    shader: ID3D11PixelShader,
+    buffer: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    staging: ID3D11Texture2D,
+}
+
+impl Targets {
+    fn new(device: &ID3D11Device, width: u32, height: u32, dxgi: DXGI_FORMAT) -> WinResult<Self> {
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            Format: dxgi,
+            ArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: SAMPLE,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: all resources use the same device and matching descriptors.
+        unsafe {
+            let shader = created(|out| {
+                device.CreatePixelShader(
+                    include_bytes!("../../shaders/Export.PS.cso"),
+                    None,
+                    Some(out),
+                )
+            })?;
+            let buffer = created(|out| device.CreateTexture2D(&desc, None, Some(out)))?;
+            let target = created(|out| device.CreateRenderTargetView(&buffer, None, Some(out)))?;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let staging = created(|out| device.CreateTexture2D(&desc, None, Some(out)))?;
+            Ok(Self {
+                size: (width, height, dxgi),
+                shader,
+                buffer,
+                target,
+                staging,
+            })
+        }
+    }
+}
+
 pub struct Bitmap {
     pub format: ExportFormat,
     pub width: u32,
@@ -301,6 +349,32 @@ impl Renderer {
         format: ExportFormat,
         gain: Option<Reconstruction>,
     ) -> WinResult<Bitmap> {
+        self.render_output(area, format, gain, &mut None)
+    }
+
+    pub fn batch_output(&mut self, format: ExportFormat) -> WinResult<Bitmap> {
+        let mut targets = self.batch_targets.take();
+        let result = self.render_output(None, format, None, &mut targets);
+        // PNG is our fast batch path. Do not keep both GPU allocations
+        // resident during memory-heavy AV1/HEVC or gain-map encoding.
+        if matches!(
+            format,
+            ExportFormat::Png | ExportFormat::Pq(Codec::Png) | ExportFormat::Hlg(Codec::Png, _)
+        ) && let Ok(image) = &result
+            && image.pixels.len() <= 128 * 1024 * 1024
+        {
+            self.batch_targets = targets;
+        }
+        result
+    }
+
+    fn render_output(
+        &self,
+        area: Option<[u32; 4]>,
+        format: ExportFormat,
+        gain: Option<Reconstruction>,
+        targets: &mut Option<Targets>,
+    ) -> WinResult<Bitmap> {
         let texture = self.texture.as_ref().ok_or(E_POINTER)?;
         let (w, h) = texture.dimensions();
         let hdr = format.hdr();
@@ -340,39 +414,25 @@ impl Renderer {
         pixels
             .try_reserve_exact(stride * height as usize)
             .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
-        let mut desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            Format: dxgi,
-            ArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: SAMPLE,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-            ..Default::default()
-        };
+        if targets
+            .as_ref()
+            .is_none_or(|t| t.size != (width, height, dxgi))
+        {
+            *targets = None;
+            *targets = Some(Targets::new(&self.device, width, height, dxgi)?);
+        }
+        let targets = targets.as_ref().unwrap();
         let mut controls = Controls::default();
         controls.prefs.mode = if hdr { Mode::Alternate } else { Mode::Sdr };
         controls.prefs.clip = !hdr && self.controls.prefs.clip;
         unsafe {
-            let export = {
-                let shader = created(|out| {
-                    self.device.CreatePixelShader(
-                        include_bytes!("../../shaders/Export.PS.cso"),
-                        None,
-                        Some(out),
-                    )
-                })?;
-                Some(Pass {
-                    shader,
-                    format,
-                    gain,
-                })
-            };
-            let buffer = created(|out| self.device.CreateTexture2D(&desc, None, Some(out)))?;
-            let target =
-                created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
+            let export = Some(Pass {
+                shader: targets.shader.clone(),
+                format,
+                gain,
+            });
             self.render_to(
-                &target,
+                &targets.target,
                 texture,
                 Scene {
                     size: (width, height),
@@ -383,19 +443,16 @@ impl Renderer {
                     export,
                 },
             );
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            let staging = created(|out| self.device.CreateTexture2D(&desc, None, Some(out)))?;
-            self.context.CopyResource(&staging, &buffer);
+            let staging = &targets.staging;
+            self.context.CopyResource(staging, &targets.buffer);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             for y in 0..height as usize {
                 let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
                 pixels.extend_from_slice(std::slice::from_raw_parts(row, stride));
             }
-            self.context.Unmap(&staging, 0);
+            self.context.Unmap(staging, 0);
         }
         Ok(Bitmap {
             width,
@@ -409,6 +466,39 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_reuses_only_compatible_targets_and_overwrites_all_pixels() {
+        let image = |width, value| Image {
+            width,
+            height: 3,
+            pixels: Pixels::ScRgb(vec![[value, 0., 0., 1.]; width as usize * 3]),
+        };
+        let mut r = Renderer::new(1, 1).unwrap();
+        let t = ExportFormat::Hlg(Codec::Png, 1000);
+        r.load(&image(27, 1.)).unwrap();
+        let a = r.batch_output(t).unwrap();
+        let first = r.batch_targets.as_ref().unwrap().staging.clone();
+        r.clear();
+        r.load(&image(27, 6.)).unwrap();
+        let b = r.batch_output(t).unwrap();
+        assert_ne!(a.pixels, b.pixels);
+        assert_eq!(b.pixels, r.output_region(None, t).unwrap().pixels);
+        assert_eq!(first, r.batch_targets.as_ref().unwrap().staging);
+        r.load(&image(33, 4.)).unwrap();
+        let c = r.batch_output(t).unwrap();
+        assert_eq!(c.pixels, r.output_region(None, t).unwrap().pixels);
+        let second = r.batch_targets.as_ref().unwrap().staging.clone();
+        assert_ne!(first, second);
+        r.batch_output(ExportFormat::Png).unwrap();
+        assert_ne!(second, r.batch_targets.as_ref().unwrap().staging);
+        r.batch_output(ExportFormat::Pq(Codec::Avif)).unwrap();
+        assert!(r.batch_targets.is_none());
+        r.batch_output(t).unwrap();
+        r.clear();
+        assert!(r.batch_output(t).is_err());
+        assert!(r.batch_targets.is_none());
+    }
+
     #[test]
     fn jpeg_reconstruction_uses_preview_or_explicit_percent() {
         use crate::gain::{Metadata, Pair};

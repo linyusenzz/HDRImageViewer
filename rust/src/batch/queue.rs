@@ -285,8 +285,11 @@ impl Encoder {
                 return Err("已取消".into());
             }
             r.select(texture);
-            let result = r.output_region(None, format);
+            let result = r.batch_output(format);
             r.clear();
+            // Offscreen contexts never Present. Submit after releasing the
+            // source so D3D11 can retire old allocations during encoding.
+            r.flush();
             Some(result.map_err(|e| e.to_string())?)
         } else {
             None
