@@ -405,6 +405,11 @@ fn hdr_exports_match_release() -> Result<(), String> {
 }
 
 fn check_relative_rgb(name: &str, got: Bitmap, reference: Bitmap) {
+    let rms = relative_rgb(name, got, reference);
+    assert!(rms < 0.015, "{name}: {rms}");
+}
+
+fn relative_rgb(name: &str, got: Bitmap, reference: Bitmap) -> f64 {
     let mut error = 0.;
     let mut energy = 0.;
     for (actual, expected) in got
@@ -428,7 +433,7 @@ fn check_relative_rgb(name: &str, got: Bitmap, reference: Bitmap) {
     }
     let rms = (error / energy).sqrt();
     println!("{name}: relative RGB RMS {:.4}%", rms * 100.);
-    assert!(rms < 0.015, "{name}: {rms}");
+    rms
 }
 
 #[test]
@@ -557,5 +562,124 @@ fn gain_map_encoders_match_release() -> Result<(), String> {
             check_relative_rgb(&name, got, reference);
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs HDR_VIEWER_INTEGRATION with original JPEG and C# preserved crops"]
+fn preserve_jpeg_crops() -> Result<(), String> {
+    use crate::files::actions::{SaveData, save};
+    let dir = PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
+    let temp = Sandbox::new();
+    let original = fs::read(dir.join("ultrahdr-Rgb.jpg")).unwrap();
+    let mut r = Renderer::new(1, 1).unwrap();
+    let mut errors = Vec::new();
+    for i in 0..=8 {
+        let (input, area, reference) = if i == 0 {
+            (
+                dir.join("alternate.jpg"),
+                [8, 8, 128, 64],
+                dir.join("alternate-crop.jpg"),
+            )
+        } else {
+            let mut jpeg =
+                b"\xff\xd8\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0"
+                    .to_vec();
+            jpeg.extend([i, 0, 0, 0, 0, 0, 0, 0]);
+            jpeg.extend(&original[2..]);
+            (
+                temp.put(&format!("方向 {i}.jpg"), &jpeg),
+                [17, 23, 131, 79],
+                dir.join(format!("orientation-{i}-preserved.jpg")),
+            )
+        };
+        let key = Key::read(input)?;
+        let image = decode::load(&key.path)?;
+        r.load(&image)?;
+        assert!(r.can_keep_gain());
+        let crop = r.jpeg_crop(area).map_err(|e| e.to_string())?;
+        let out = temp.out().join(format!("保留 {i}.jpg"));
+        save(
+            &key,
+            Destination {
+                path: out.clone(),
+                format: Some(ExportFormat::Preserve),
+            },
+            SaveData::Crop(crop),
+        )?;
+        assert_eq!(Key::read(key.path.clone())?, key);
+        let (before, profiles) = crate::gain::jpeg_profiles(&key.path).unwrap();
+        let (after, icc) = crate::gain::jpeg_profiles(&out).unwrap();
+        assert_eq!(profiles, icc);
+        assert_eq!(before.use_base, after.use_base);
+        let decoded = decode::load(&out)?;
+        let decode::Pixels::Gain(pair) = &decoded.pixels else {
+            panic!("lost gain data")
+        };
+        assert_eq!((pair.base.width, pair.base.height), (area[2], area[3]));
+        assert_eq!((pair.map.width, pair.map.height), (area[2], area[3]));
+        let t = ExportFormat::FloatTiff;
+        let initial = r.output_region(Some(area), t).unwrap();
+        r.load(&decoded)?;
+        let actual = r.output_region(None, t).unwrap();
+        let target = if i == 1 {
+            initial
+        } else {
+            r.load(&decode::load(&reference)?)?;
+            r.output_region(None, t).unwrap()
+        };
+        assert_eq!((actual.width, actual.height), (target.width, target.height));
+        errors.push(relative_rgb(&format!("preserve-{i}"), actual, target));
+    }
+    assert!(errors.into_iter().all(|v| v < 0.025));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs HDR_VIEWER_INTEGRATION and libuhdr"]
+fn preserve_smaller_monochrome_map() -> Result<(), String> {
+    use crate::files::actions::{SaveData, save};
+    let dir = PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
+    let source = Key::read(dir.join("ultrahdr-Monochrome.jpg"))?;
+    let temp = Sandbox::new();
+    let mut renderer = Renderer::new(1, 1).unwrap();
+    renderer.load(&decode::load(&source.path)?)?;
+    let region = |rect| renderer.jpeg_crop(rect).map_err(|e| e.to_string());
+    assert!(region([640, 0, 1, 1]).is_err());
+    assert!(region([1, 0, u32::MAX, 1]).is_err());
+    assert!(region([0, 0, 1, 0]).is_err());
+    // Construct an actual JPEG with a 4:1 size ratio from the two
+    // differently sized regions. This also exercises monochrome input.
+    let mut planes = region([0, 0, 640, 320])?;
+    planes.gain = region([0, 0, 160, 80])?.gain;
+    let write = |name: &str, key: &Key, crop| {
+        let path = temp.out().join(name);
+        save(
+            key,
+            Destination {
+                path: path.clone(),
+                format: Some(ExportFormat::Preserve),
+            },
+            SaveData::Crop(crop),
+        )?;
+        Key::read(path)
+    };
+    let small = write("small.jpg", &source, planes)?;
+    let image = decode::load(&small.path)?;
+    renderer.load(&image)?;
+    let area = [17, 23, 131, 79];
+    let planes = renderer.jpeg_crop(area).map_err(|e| e.to_string())?;
+    // x spans [4.25,37), y spans [5.75,25.5).
+    assert_eq!((planes.gain.width, planes.gain.height), (33, 21));
+    let output = write("crop.jpg", &small, planes)?;
+    let decode::Pixels::Gain(pair) = decode::load(&output.path)?.pixels else {
+        panic!("lost smaller recovery map");
+    };
+    assert_eq!((pair.base.width, pair.base.height), (131, 79));
+    assert_eq!((pair.map.width, pair.map.height), (33, 21));
+    assert_eq!(
+        crate::gain::jpeg_profiles(&source.path).unwrap().1,
+        crate::gain::jpeg_profiles(&output.path).unwrap().1
+    );
     Ok(())
 }

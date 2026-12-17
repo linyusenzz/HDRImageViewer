@@ -19,6 +19,8 @@
 
 在图片上右键或按 Shift+F10 可打开文件菜单。Ctrl+C 复制图像，Ctrl+Shift+C 复制路径，Ctrl+E 在资源管理器显示文件。Delete 需要确认后才调用系统删除，是否进入回收站取决于存储位置。Ctrl+S 可另存原文件副本，或转换格式并按原始尺寸导出。SDR 可选 8 位 sRGB PNG、JPEG 或 16 位 sRGB TIFF。PNG 和 TIFF 保留透明度，JPEG 将透明区域合成到黑底。HDR 图片可输出 BT.2020 PQ 或 HLG 的 16 位 PNG、JPEG XL、10 位 AVIF 或 HEIC。HLG 参考峰值可在 400 到 1000 尼特之间调节，默认 1000 尼特。线性 scRGB 可选 32 位浮点 TIFF、16 位半精度 OpenEXR 或 JPEG XR。HDR 导出将透明区域合成到黑底。整图和裁剪共用输出选项。选择 JPEG、HEIC 或 AVIF 增益图格式时，程序会从完整 HDR 重新生成 Display P3 基础图和单色或 RGB 增益图。转换格式后不保留原增益图及原始元数据，也不包含热图、分隔线和当前视图的缩放效果。
 
+含增益图的 JPEG 另存为单层 HDR 时，默认自动匹配当前预览。关闭「自动计算 Gain-map 重建强度」可以输入 0% 到 100%。该设置只影响这次整图导出。选择「JPEG · 保留原增益图」时，整图会原样复制。裁剪会分别重新压缩基础图和增益图，保留原增益参数和两层 ICC，移除 EXIF 和动态片段。Apple 和反向增益图不提供这种裁剪方式。
+
 在「更多选项」中打开「批量导出」。可以多选图片，或把图片和文件夹拖入独立窗口。选好格式和输出目录，点击「开始导出」。支持 SDR PNG、JPEG、16 位 SDR TIFF、HDR PQ 和 HLG PNG（批量 HLG 固定 1000 尼特）、PQ 的 JPEG XL、AVIF 和 HEIC，线性浮点 TIFF、OpenEXR 和 JPEG XR，以及原文件副本。JPEG、HEIC 和 AVIF 的增益图选项默认使用单色。导出为 HDR 需要源图有 HDR 数据。同名文件自动编号，失败不影响后续文件。取消或关闭批量窗口时保留已完成的文件，窗口仍打开时可点「重试未完成」。Ctrl 或 Shift 配合点击可多选，Ctrl+A 全选，Delete 只从队列中移除。
 
 点击标题栏的「裁剪」后，拖动选区或八个手柄可移动和调整裁剪框。按 Esc 取消，选择「另存为」导出选区，原图不变。窄窗口下部分命令收进「更多选项」，裁剪控件显示在图片下方。
@@ -59,10 +61,11 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml
 cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Cargo.toml -- -D warnings
 ```
 
-默认测试包括 D3D11 纹理回读、四种显示模式、PQ 和 HLG 亮度、线性光缩小、缩放、滚轮、文件导航、缓存预算和解码边界。桌面交互回归另需 Windows App Development CLI、PowerShell 7 和正式版集成测试样片。运行时脚本会启动两个先后打开的测试窗口并发送鼠标和键盘输入。测试样片与偏好使用独立临时目录。
+默认测试包括 D3D11 纹理回读、四种显示模式、PQ 和 HLG 亮度、线性光缩小、缩放、滚轮、文件导航、缓存预算和解码边界。桌面交互回归另需 Windows App Development CLI、PowerShell 7 和正式版集成测试样片。请在简体中文桌面依次运行，脚本会启动测试窗口并发送鼠标和键盘输入。测试样片与偏好使用独立临时目录。单图导出测试通过系统保存对话框输出文件，检查整图哈希、裁剪后的增益图和三个重建强度的 PQ 亮度。裁剪验证需要仓库里的 ultrahdr_app.exe。
 
 ```powershell
 .\rust\test-ui.ps1 -Integration .\artifacts\integration-1.0.50
+.\rust\test-export.ps1 -Integration .\artifacts\integration-1.0.50
 ```
 
 下列可选测试需要本地样图。缓存测试用两张按文件名自然排序时相邻的 BT.2020 10 位不透明测试图。单独运行 `bench::decode_and_upload` 时可以将 `HDR_VIEWER_BENCH_INPUT` 设为分号分隔的其他图片路径。

@@ -100,6 +100,10 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
         // The clean gain-map shader composites over black. Recover straight
         // color for the alpha-preserving targets with the original coverage.
         color = PSMain(input).rgb;
+        // Automatic JPEG export matches the current display's per-channel
+        // scRGB limit. Manual weight and full-source exports use zero.
+        if (GainMapControl.w > 0.0)
+            color = min(color, GainMapControl.w);
         if (alpha < 0.999 && alpha > 0.0)
             color /= alpha;
     }

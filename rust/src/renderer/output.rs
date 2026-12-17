@@ -1,7 +1,9 @@
 //! Full-resolution output. Do not capture the window or inherit the
 //! current zoom, comparison split, heatmap, desktop white point or overlays.
 use super::*;
-use crate::settings::Mode;
+mod preserve;
+use crate::settings::{Headroom, Mode};
+pub use preserve::JpegCrop;
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,9 +33,13 @@ pub enum ExportFormat {
     Exr,
     Jxr,
     Gain(GainCodec, bool),
+    Preserve,
 }
 impl ExportFormat {
     pub fn choices(hdr: bool) -> &'static [Self] {
+        Self::available(hdr, false)
+    }
+    pub fn available(hdr: bool, preserve: bool) -> &'static [Self] {
         use ExportFormat::*;
         const ALL: &[ExportFormat] = &[
             Png,
@@ -53,8 +59,15 @@ impl ExportFormat {
             Gain(GainCodec::Jpeg, false),
             Gain(GainCodec::Heic, false),
             Gain(GainCodec::Avif, false),
+            Preserve,
         ];
-        if hdr { ALL } else { &ALL[..3] }
+        if !hdr {
+            &ALL[..3]
+        } else if preserve {
+            ALL
+        } else {
+            &ALL[..ALL.len() - 1]
+        }
     }
     pub fn index(self) -> usize {
         let key = match self {
@@ -62,13 +75,16 @@ impl ExportFormat {
             Self::Gain(codec, _) => Self::Gain(codec, false),
             other => other,
         };
-        Self::choices(true)
+        Self::available(true, true)
             .iter()
             .position(|&t| t == key)
             .expect("missing export choice")
     }
     pub fn hdr(self) -> bool {
         !matches!(self, Self::Png | Self::Jpeg | Self::Tiff)
+    }
+    pub fn single_hdr(self) -> bool {
+        self.hdr() && !matches!(self, Self::Gain(..) | Self::Preserve)
     }
     pub fn coded(self) -> Option<(Codec, u8)> {
         match self {
@@ -79,6 +95,7 @@ impl ExportFormat {
     }
     pub fn label(self) -> &'static str {
         match self {
+            Self::Preserve => "JPEG · 保留原增益图",
             Self::Png => "SDR PNG",
             Self::Jpeg => "SDR JPEG",
             Self::Tiff => "SDR TIFF (16 位)",
@@ -101,6 +118,7 @@ impl ExportFormat {
     pub fn suffix(self) -> &'static str {
         match self {
             Self::Png | Self::Jpeg | Self::Tiff => "SDR",
+            Self::Preserve => "GainMap-Crop",
             Self::Gain(..) => "GainMap",
             Self::Pq(_) => "PQ",
             Self::Hlg(..) => "HLG",
@@ -109,7 +127,7 @@ impl ExportFormat {
     }
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Jpeg | Self::Gain(GainCodec::Jpeg, _) => "jpg",
+            Self::Preserve | Self::Jpeg | Self::Gain(GainCodec::Jpeg, _) => "jpg",
             Self::Gain(GainCodec::Heic, _) => "heic",
             Self::Gain(GainCodec::Avif, _) => "avif",
             Self::Tiff | Self::FloatTiff => "tif",
@@ -127,6 +145,7 @@ impl ExportFormat {
     // Matches ViewerTools.z in Export.hlsl. The fraction requests YUV packing.
     pub(super) fn flag(self) -> f32 {
         match self {
+            Self::Preserve => unreachable!("separate JPEG planes bypass the export shader"),
             Self::Gain(..) => 7.,
             Self::Png => 1.,
             Self::Pq(Codec::Avif | Codec::Heic) => 2.25,
@@ -136,6 +155,41 @@ impl ExportFormat {
             Self::Tiff => 4.,
             Self::Jpeg => 5.,
             Self::FloatTiff | Self::Exr | Self::Jxr => 6.,
+        }
+    }
+}
+
+/// A save dialog can match display headroom or use an explicit fraction.
+/// Crop, batch and gain-map re-encoding retain full source headroom.
+#[derive(Debug, Clone, Copy)]
+pub struct Reconstruction {
+    pub weight: f32,
+    white: f32,
+    ceiling: f32,
+}
+
+pub(super) struct Pass {
+    pub shader: ID3D11PixelShader,
+    pub format: ExportFormat,
+    gain: Option<Reconstruction>,
+}
+
+impl Pass {
+    pub(super) fn configure(&self, c: &mut Constants) {
+        if let ExportFormat::Hlg(_, nits) = self.format {
+            let peak = f32::from(nits) / 80.;
+            c.hdr_capacity[2..].copy_from_slice(&[peak, samples::hlg_gamma(peak)]);
+        }
+        if let Some(g) = self.gain {
+            // The shader interprets DisplayMapping.z relative to capacity.
+            // Normalize forward maps after computing the actual fraction.
+            // Preserve the separate inverse-map path for HDR base images.
+            if c.hdr_capacity[0] <= c.hdr_capacity[1] {
+                c.hdr_capacity[..2].copy_from_slice(&[0., 1.]);
+                c.display_mapping[2] = g.weight;
+            }
+            c.display_mapping[0] = g.white;
+            c.gain_map[5][3] = g.ceiling;
         }
     }
 }
@@ -159,11 +213,99 @@ impl Renderer {
     pub fn image_size(&self) -> Option<(u32, u32)> {
         self.texture.as_ref().map(Texture::dimensions)
     }
+    pub fn save_reconstruction(
+        &self,
+        format: ExportFormat,
+        controls: Controls,
+        jpeg: bool,
+        percent: Option<f32>,
+    ) -> Option<Reconstruction> {
+        if !format.single_hdr() {
+            return None;
+        }
+        let meta = self.texture.as_ref()?.gain.as_ref()?.meta;
+        // An inverse map has an HDR base. Export uses the base directly,
+        // so do not offer a strength that cannot change the result.
+        if meta.headroom[0] > meta.headroom[1] {
+            return None;
+        }
+        let full = Reconstruction {
+            weight: 1.,
+            white: 1.,
+            ceiling: 0.,
+        };
+        if jpeg && let Some(value) = percent.filter(|v| v.is_finite()) {
+            return Some(Reconstruction {
+                weight: (value / 100.).clamp(0., 1.),
+                ..full
+            });
+        }
+        let [lo, hi] = meta.headroom;
+        let fraction = |stops: f32, fallback: f32| {
+            if (hi - lo).abs() <= 0.0001 {
+                fallback
+            } else {
+                ((stops - lo) / (hi - lo)).clamp(0., 1.)
+            }
+        };
+        if !jpeg {
+            // HEIF and JXL use the output peak, independent of the desktop.
+            let peak = match format {
+                ExportFormat::Hlg(_, n) => f32::from(n),
+                _ => 1000.,
+            };
+            let stops = (peak / if meta.apple { 80. } else { 203. }).log2();
+            let max = if meta.apple {
+                meta.params[1][0].max(1.).log2()
+            } else {
+                meta.params[1][..3].iter().copied().fold(0., f32::max)
+            };
+            let fallback = if max > 0.0001 {
+                (stops / max).clamp(0., 1.)
+            } else {
+                1.
+            };
+            return Some(Reconstruction {
+                weight: fraction(stops, fallback),
+                ..full
+            });
+        }
+        let display = controls.display;
+        let white = display.white.max(1.);
+        let manual = controls.headroom == Headroom::Manual;
+        let stops = match controls.prefs.mode {
+            Mode::Sdr => 0.,
+            Mode::Alternate => 16.,
+            _ if manual => (controls.target() / (80. * white)).max(1.).log2(),
+            _ => display.stops(),
+        };
+        let ceiling = match controls.prefs.mode {
+            Mode::Sdr => white,
+            _ if manual => 0.,
+            _ => display.peak,
+        };
+        Some(Reconstruction {
+            weight: fraction(stops, 1.),
+            white,
+            ceiling,
+        })
+    }
+
     pub fn output_region(&self, area: Option<[u32; 4]>, format: ExportFormat) -> WinResult<Bitmap> {
+        self.output_with_gain(area, format, None)
+    }
+
+    pub fn output_with_gain(
+        &self,
+        area: Option<[u32; 4]>,
+        format: ExportFormat,
+        gain: Option<Reconstruction>,
+    ) -> WinResult<Bitmap> {
         let texture = self.texture.as_ref().ok_or(E_POINTER)?;
         let (w, h) = texture.dimensions();
         let hdr = format.hdr();
         let (dxgi, bytes) = match format {
+            ExportFormat::Preserve => return Err(windows::Win32::Foundation::E_INVALIDARG.into()),
             ExportFormat::Png | ExportFormat::Jpeg => (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4),
             ExportFormat::Pq(_) | ExportFormat::Hlg(..) | ExportFormat::Tiff => {
                 (DXGI_FORMAT_R16G16B16A16_UNORM, 8)
@@ -220,7 +362,11 @@ impl Renderer {
                         Some(out),
                     )
                 })?;
-                Some((shader, format))
+                Some(Pass {
+                    shader,
+                    format,
+                    gain,
+                })
             };
             let buffer = created(|out| self.device.CreateTexture2D(&desc, None, Some(out)))?;
             let target =
@@ -263,6 +409,104 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn jpeg_reconstruction_uses_preview_or_explicit_percent() {
+        use crate::gain::{Metadata, Pair};
+        let pixel = || Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba8(vec![255; 4]),
+        };
+        let mut renderer = Renderer::new(1, 1).unwrap();
+        let meta = Metadata {
+            params: [[0.; 4], [4.; 4], [1.; 4], [0.; 4], [0.; 4]],
+            headroom: [0., 4.],
+            apple: false,
+            use_base: true,
+            base_gamut: 0.,
+            alternate_gamut: 0.,
+            rec709: false,
+        };
+        renderer
+            .load(&Pair::combine(pixel(), pixel(), meta))
+            .unwrap();
+        let mut controls = Controls::default();
+        controls.display.white = 2.;
+        controls.display.peak = 8.;
+        let t = ExportFormat::FloatTiff;
+        let read = |r: &Renderer, controls, percent| {
+            let gain = r.save_reconstruction(t, controls, true, percent).unwrap();
+            let b = r.output_with_gain(None, t, Some(gain)).unwrap();
+            (
+                gain.weight,
+                f32::from_le_bytes(b.pixels[..4].try_into().unwrap()),
+            )
+        };
+        for percent in [0., 25., 37.5, 50., 100.] {
+            let (strength, value) = read(&renderer, controls, Some(percent));
+            let expected = (203. / 80.) * 2f32.powf(percent / 25.);
+            assert_eq!(strength, percent / 100.);
+            assert!(
+                (value - expected).abs() < 0.001,
+                "{percent}%: {value} vs {expected}"
+            );
+        }
+        // 640 nit display and 160 nit paper white give two stops. The
+        // automatic result is limited to the peak, the manual one is not.
+        assert_eq!(read(&renderer, controls, None), (0.5, 8.));
+        controls.prefs.mode = Mode::Sdr;
+        assert_eq!(read(&renderer, controls, None), (0., 2.));
+        controls.prefs.mode = Mode::Alternate;
+        assert_eq!(read(&renderer, controls, None), (1., 8.));
+        controls.prefs.mode = Mode::Adaptive;
+        controls.headroom = Headroom::Manual;
+        controls.peak_nits = Some(1280.);
+        let (weight, value) = read(&renderer, controls, None);
+        assert_eq!(weight, 0.75);
+        assert!((value - 20.3).abs() < 0.001);
+        let hlg = ExportFormat::Hlg(Codec::Png, 406);
+        assert_eq!(
+            renderer
+                .save_reconstruction(hlg, controls, false, None)
+                .unwrap()
+                .weight,
+            0.25
+        );
+        for format in [
+            ExportFormat::Jpeg,
+            ExportFormat::Gain(GainCodec::Jpeg, false),
+        ] {
+            assert!(
+                renderer
+                    .save_reconstruction(format, controls, true, None)
+                    .is_none()
+            );
+        }
+        let inverse = Metadata {
+            headroom: [4., 0.],
+            ..meta
+        };
+        renderer
+            .load(&Pair::combine(pixel(), pixel(), inverse))
+            .unwrap();
+        assert!(
+            renderer
+                .save_reconstruction(t, controls, true, Some(25.))
+                .is_none()
+        );
+        assert!(!renderer.can_keep_gain());
+        assert!(renderer.jpeg_crop([0, 0, 1, 1]).is_err());
+
+        // Apple uses the desktop white only when matching the preview.
+        renderer
+            .load(&Pair::combine(pixel(), pixel(), crate::apple::metadata(4.)))
+            .unwrap();
+        controls.peak_nits = Some(320.);
+        let (_, value) = read(&renderer, controls, None);
+        assert!((value - 4.).abs() < 0.001, "Apple: {value}");
+        assert!((read(&renderer, controls, Some(50.)).1 - 2.).abs() < 0.001);
+    }
+
     #[test]
     fn bt2020_primary_exports_preserve_black_channels() {
         let mut r = Renderer::new(3, 1).unwrap();

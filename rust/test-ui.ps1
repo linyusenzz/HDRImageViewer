@@ -202,6 +202,13 @@ try {
     Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HDR TIFF (32 位浮点)' --type ListItem
     Assert-ViewerText '32 位浮点，线性 scRGB'
+    Assert-ViewerText 'ExportAutoGainWeight CheckBox "自动计算 Gain-map 重建强度" [on]'
+    Assert-ViewerText '匹配当前预览'
+    Assert-ViewerText 'ExportGainWeightBox' -Absent
+    Invoke-ViewerInput invoke ExportAutoGainWeight
+    Assert-ViewerText 'ExportGainWeightBox Spinner'
+    Invoke-ViewerInput set-value ExportGainWeightBox 37.5
+    Assert-ViewerText '最大100" value="37.5"'
     Assert-ViewerText 'SecondaryButton Button "导出 TIFF"'
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
@@ -220,6 +227,8 @@ try {
     Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'JPEG · Ultra HDR 增益图' --type ListItem
     Assert-ViewerText 'ExportGainMapMode ComboBox'
+    Assert-ViewerText 'ExportAutoGainWeight' -Absent
+    Assert-ViewerText 'ExportGainWeightBox' -Absent
     Assert-ViewerText 'SecondaryButton Button "导出 JPEG"'
     Invoke-ViewerInput invoke ExportGainMapMode
     Start-Sleep -Milliseconds 250
@@ -228,8 +237,21 @@ try {
     Assert-ViewerText 'Display P3（自动色调映射）'
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'JPEG · 保留原增益图' --type ListItem
+    Assert-ViewerText '完整复制原 JPEG 和增益图'
+    Assert-ViewerText 'SecondaryButton Button "保真另存为"'
+    Assert-ViewerText 'PrimaryButton Button "原文件副本"' -Absent
+    Assert-ViewerText 'ExportGainMapMode' -Absent
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
     Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
+    Assert-ViewerText 'PrimaryButton Button "原文件副本"'
+    Assert-ViewerText '最大100" value="37.5"'
+    Invoke-ViewerInput invoke ExportAutoGainWeight
+    Assert-ViewerText 'ExportGainWeightBox' -Absent
+    Invoke-ViewerInput invoke ExportAutoGainWeight
+    Assert-ViewerText '最大100" value="37.5"'
     Invoke-ViewerInput set-value ExportHlgPeakBox 725
     Assert-ViewerText '最大1000" value="725"'
     Invoke-ViewerInput invoke CloseButton
@@ -250,6 +272,11 @@ try {
     Invoke-ViewerInput invoke '裁剪' --type MenuItem
     Assert-ViewerText 'ApplyCropButton'
     Assert-ViewerText 'ExportFormatSelector'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'JPEG · 保留原增益图' --type ListItem
+    Assert-ViewerText '保留原映射参数和色彩配置'
+    Assert-ViewerText 'ExportGainWeightBox' -Absent
     Invoke-ViewerInput invoke CancelCropButton
     Assert-ViewerText 'CropFrame' -Absent
     Invoke-ViewerInput invoke TopInspectorToggleButton

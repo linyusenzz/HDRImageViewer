@@ -2,7 +2,7 @@
 mod encode;
 use crate::apple;
 use crate::decode::{Image, Pixels};
-pub use encode::encode;
+pub use encode::{encode, pack_jpeg};
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
@@ -192,7 +192,7 @@ fn read_byte(input: &mut impl Read) -> Option<u8> {
 }
 
 // Parse markers up to the first scan, so embedded EXIF thumbnails are skipped.
-fn header(input: &mut impl Read) -> Option<Header> {
+fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<Header> {
     let mut h = Header::default();
     if read_byte(input)? != 0xff || read_byte(input)? != 0xd8 {
         return None;
@@ -231,6 +231,15 @@ fn header(input: &mut impl Read) -> Option<Header> {
                 }
             }
             0xe2 if data.starts_with(b"ICC_PROFILE\0") => {
+                if let Some(out) = profile.as_deref_mut() {
+                    // Preserve ICC APP2 segments including their sequence numbers.
+                    if out.len() + data.len() + 4 > 16 * 1024 * 1024 {
+                        return None;
+                    }
+                    out.extend_from_slice(&[0xff, 0xe2]);
+                    out.extend_from_slice(&(len + 2).to_be_bytes());
+                    out.extend_from_slice(&data);
+                }
                 if data.get(12) == Some(&1)
                     && let Some(color) = crate::color::icc(data.get(14..)?)
                 {
@@ -281,8 +290,16 @@ pub fn jpeg(path: &Path) -> Option<(Metadata, Vec<u8>)> {
 }
 
 fn jpeg_pair(mut file: impl BufRead + Seek) -> Option<(Metadata, Vec<u8>)> {
+    let (meta, start, size) = jpeg_layout(&mut file)?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut data = vec![0; size as usize];
+    file.read_exact(&mut data).ok()?;
+    Some((meta, data))
+}
+
+fn jpeg_layout(mut file: impl BufRead + Seek) -> Option<(Metadata, u64, u64)> {
     const MAX: u64 = 128 * 1024 * 1024;
-    let base = header(&mut file)?;
+    let base = header(&mut file, None)?;
     let origin = file.stream_position().ok()?;
     let mut input = (&mut file).take(MAX);
     scan_end(&mut input)?;
@@ -303,7 +320,7 @@ fn jpeg_pair(mut file: impl BufRead + Seek) -> Option<(Metadata, Vec<u8>)> {
         }
         let start = MAX - input.limit() - 2;
         let mut stream = std::io::Cursor::new([0xff, 0xd8]).chain(&mut input);
-        let gain = header(&mut stream)?;
+        let gain = header(&mut stream, None)?;
         scan_end(&mut stream)?;
         let span = (start, MAX - input.limit() - start, gain.gamut);
         if let Some(meta) = gain.iso.or(gain.xmp).or_else(|| {
@@ -332,10 +349,21 @@ fn jpeg_pair(mut file: impl BufRead + Seek) -> Option<(Metadata, Vec<u8>)> {
     meta.base_gamut = base.gamut.unwrap_or(0.0);
     meta.rec709 = base.rec709;
     meta.alternate_gamut = gamut.unwrap_or(1.0);
-    file.seek(SeekFrom::Start(origin + start)).ok()?;
-    let mut data = vec![0; size as usize];
-    file.read_exact(&mut data).ok()?;
-    Some((meta, data))
+    Some((meta, origin + start, size))
+}
+
+pub fn jpeg_profiles(path: &Path) -> Option<(Metadata, [Vec<u8>; 2])> {
+    let mut file = BufReader::new(File::open(path).ok()?);
+    let (meta, start, size) = jpeg_layout(&mut file)?;
+    if meta.apple || meta.headroom[0] > meta.headroom[1] {
+        return None;
+    }
+    let mut profiles = [Vec::new(), Vec::new()];
+    file.rewind().ok()?;
+    header(&mut file, Some(&mut profiles[0]))?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    header(&mut file.take(size), Some(&mut profiles[1]))?;
+    Some((meta, profiles))
 }
 
 #[cfg(test)]

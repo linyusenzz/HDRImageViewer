@@ -258,7 +258,7 @@ struct Scene {
     controls: Controls,
     split: Option<f32>,
     clean: bool,
-    export: Option<(ID3D11PixelShader, output::ExportFormat)>,
+    export: Option<output::Pass>,
 }
 
 pub struct Renderer {
@@ -837,8 +837,8 @@ impl Renderer {
 
     fn render_to(&self, target: &ID3D11RenderTargetView, texture: &Texture, scene: Scene) {
         let (width, height) = (scene.size.0 as f32, scene.size.1 as f32);
-        let shader = if let Some((shader, _)) = &scene.export {
-            shader
+        let shader = if let Some(pass) = &scene.export {
+            &pass.shader
         } else if texture.has_gain() {
             &self.gain_shader
         } else if matches!(
@@ -856,10 +856,8 @@ impl Renderer {
             let mut controls = scene.controls;
             controls.prefs.mode = mode;
             let mut constants = texture.constants(controls, scene.layout);
-            if let Some((_, output::ExportFormat::Hlg(_, nits))) = &scene.export {
-                // HdrCapacity.xy remains available for gain-map reconstruction.
-                let peak = f32::from(*nits) / 80.;
-                constants.hdr_capacity[2..].copy_from_slice(&[peak, samples::hlg_gamma(peak)]);
+            if let Some(pass) = &scene.export {
+                pass.configure(&mut constants);
             }
             constants.viewer_tools[..3].copy_from_slice(&[
                 start,
@@ -867,7 +865,7 @@ impl Renderer {
                 scene
                     .export
                     .as_ref()
-                    .map_or(u8::from(scene.clean) as f32, |(_, t)| t.flag()),
+                    .map_or(u8::from(scene.clean) as f32, |pass| pass.format.flag()),
             ]);
             // The constant buffer is exactly size_of::<Constants>() bytes.
             unsafe {

@@ -1,11 +1,12 @@
 //! File operations shared by the title bar, shortcuts and canvas menu.
 //! Only the pickers, Explorer and Clipboard publication run on the UI thread.
 mod jxr;
+mod preserve;
 mod tiff;
 use super::*;
 use crate::{
     cache::Key,
-    renderer::output::{Bitmap, Codec, ExportFormat},
+    renderer::output::{Bitmap, Codec, ExportFormat, JpegCrop},
 };
 use std::{
     fs,
@@ -281,8 +282,20 @@ fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
 
 // A failed encode leaves the destination and source untouched. The save
 // dialog already confirmed replacement of an existing destination.
-pub fn save(key: &Key, dest: Destination, image: Option<Bitmap>) -> Result<(), String> {
-    save_inner(key, dest, image, Commit::Replace)
+pub enum SaveData {
+    Original,
+    Rendered(Bitmap),
+    Crop(JpegCrop),
+}
+
+impl From<Option<Bitmap>> for SaveData {
+    fn from(value: Option<Bitmap>) -> Self {
+        value.map_or(Self::Original, Self::Rendered)
+    }
+}
+
+pub fn save(key: &Key, dest: Destination, image: impl Into<SaveData>) -> Result<(), String> {
+    save_inner(key, dest, image.into(), Commit::Replace)
 }
 
 // The ordinary save picker confirms replacement. Batch files may never
@@ -322,19 +335,25 @@ pub fn save_new(
     image: Option<Bitmap>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    save_inner(key, dest, image, Commit::New(cancelled))
+    save_inner(key, dest, image.into(), Commit::New(cancelled))
 }
 
 fn save_inner(
     key: &Key,
     dest: Destination,
-    image: Option<Bitmap>,
+    image: SaveData,
     mode: Commit<'_>,
 ) -> Result<(), String> {
     mode.check().map_err(|e| e.to_string())?;
     unchanged(key)?;
     let path = dest.path;
-    if dest.format != image.as_ref().map(|b| b.format) {
+    let actual = match &image {
+        SaveData::Original => None,
+        SaveData::Rendered(b) if b.format != ExportFormat::Preserve => Some(b.format),
+        SaveData::Crop(_) => Some(ExportFormat::Preserve),
+        _ => return Err("保留增益图需要两个 JPEG 图层".into()),
+    };
+    if dest.format != actual {
         return Err("输出格式与像素数据不匹配".into());
     }
     let expected = if let Some(format) = dest.format {
@@ -381,18 +400,22 @@ fn save_inner(
         mode,
     };
     let result = (|| {
-        if let Some(data) = image {
-            if data.format == ExportFormat::Exr {
-                output.mode.check().map_err(|e| e.to_string())?;
-                crate::exr::encode(&temp, data.width, data.height, &data.pixels)?;
-            } else {
-                write_image(&mut output, data)?;
+        match image {
+            SaveData::Crop(crop) => preserve::write(&mut output, &key.path, crop)?,
+            SaveData::Rendered(data) => {
+                if data.format == ExportFormat::Exr {
+                    output.mode.check().map_err(|e| e.to_string())?;
+                    crate::exr::encode(&temp, data.width, data.height, &data.pixels)?;
+                } else {
+                    write_image(&mut output, data)?;
+                }
             }
-        } else {
-            let mut input = fs::File::open(&key.path).map_err(|e| e.to_string())?;
-            let n = io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
-            if n != key.length {
-                return Err("复制期间源文件大小发生变化".into());
+            SaveData::Original => {
+                let mut input = fs::File::open(&key.path).map_err(|e| e.to_string())?;
+                let n = io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
+                if n != key.length {
+                    return Err("复制期间源文件大小发生变化".into());
+                }
             }
         }
         output.mode.check().map_err(|e| e.to_string())?;

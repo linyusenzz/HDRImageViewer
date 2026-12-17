@@ -53,6 +53,8 @@ crate::native::native_api! {
     Api,"libuhdr.dll";
     uhdr_create_encoder()->Handle;
     uhdr_release_encoder(Handle);
+    uhdr_enc_set_compressed_image(Handle,*mut Compressed,i32)->Status;
+    uhdr_enc_set_gainmap_image(Handle,*mut Compressed,*mut Parameters)->Status;
     uhdr_enc_set_raw_image(Handle,*mut Raw,i32)->Status;
     uhdr_enc_set_output_format(Handle,i32)->Status;
     uhdr_enc_set_quality(Handle,i32,i32)->Status;
@@ -84,7 +86,8 @@ pub fn encode(
     {
         return Err("无效的增益图尺寸".into());
     }
-    let api = Api::get()?;
+    let mut owner = Encoder::new()?;
+    let (enc, api) = (owner.0, owner.1);
     let mut raw = Raw {
         format: 4,
         gamut: 2,
@@ -98,11 +101,6 @@ pub fn encode(
     // SAFETY: the packed input remains alive until set_raw_image copies it.
     // The output is owned by the encoder and borrowed only for write_all.
     unsafe {
-        let enc = (api.uhdr_create_encoder)();
-        if enc.is_null() {
-            return Err("无法创建增益图编码器".into());
-        }
-        let _owner = Encoder(enc, api);
         (api.uhdr_enc_set_raw_image)(enc, &mut raw, 0).check()?;
         drop(image);
         let output = match codec {
@@ -118,18 +116,113 @@ pub fn encode(
         (api.uhdr_enc_set_gainmap_gamma)(enc, 1.).check()?;
         (api.uhdr_enc_set_preset)(enc, 1).check()?;
         (api.uhdr_enc_set_target_display_peak_brightness)(enc, 1000.).check()?;
-        (api.uhdr_encode)(enc).check()?;
-        let result = (api.uhdr_get_encoded_stream)(enc)
-            .as_ref()
-            .ok_or("增益图编码器没有返回文件")?;
-        if result.data.is_null()
-            || result.size == 0
-            || result.size > result.capacity
-            || result.size > isize::MAX as usize
-        {
-            return Err("无效的增益图编码数据".into());
-        }
-        out.write_all(std::slice::from_raw_parts(result.data, result.size))
-            .map_err(|e| e.to_string())
+        out.write_all(owner.finish()?).map_err(|e| e.to_string())
     }
+}
+
+impl Encoder {
+    fn new() -> Result<Self, String> {
+        let api = Api::get()?;
+        let enc = unsafe { (api.uhdr_create_encoder)() };
+        if enc.is_null() {
+            return Err("无法创建增益图编码器".into());
+        }
+        Ok(Self(enc, api))
+    }
+    fn finish(&mut self) -> Result<&[u8], String> {
+        let Self(enc, api) = *self;
+        // SAFETY: the encoder owns the compressed buffer until release.
+        unsafe {
+            (api.uhdr_encode)(enc).check()?;
+            let result = (api.uhdr_get_encoded_stream)(enc)
+                .as_ref()
+                .ok_or("增益图编码器没有返回文件")?;
+            if result.data.is_null()
+                || result.size == 0
+                || result.size > result.capacity
+                || result.size > isize::MAX as usize
+            {
+                return Err("无效的增益图编码数据".into());
+            }
+            Ok(std::slice::from_raw_parts(result.data, result.size))
+        }
+    }
+}
+
+#[repr(C)]
+struct Parameters {
+    max: [f32; 3],
+    min: [f32; 3],
+    gamma: [f32; 3],
+    sdr: [f32; 3],
+    hdr: [f32; 3],
+    capacity: [f32; 2],
+    use_base: i32,
+}
+
+pub fn pack_jpeg(
+    out: &mut impl Write,
+    base: &[u8],
+    map: &[u8],
+    meta: super::Metadata,
+) -> Result<(), String> {
+    if meta.apple || meta.headroom[0] > meta.headroom[1] {
+        return Err("此增益图不支持保真裁剪".into());
+    }
+    let mut owner = Encoder::new()?;
+    let (enc, api) = (owner.0, owner.1);
+    let [min, max, gamma, sdr, hdr] = meta.params.map(|[r, g, b, _]| [r, g, b]);
+    // ISO and XMP store log2 stops. The encoder's metadata API expects
+    // linear ratios, including both capacity endpoints.
+    let mut params = Parameters {
+        max: max.map(f32::exp2),
+        min: min.map(f32::exp2),
+        gamma,
+        sdr,
+        hdr,
+        capacity: meta.headroom.map(f32::exp2),
+        use_base: meta.use_base.into(),
+    };
+    let compressed = |bytes: &[u8], gamut: f32| Compressed {
+        data: bytes.as_ptr(),
+        size: bytes.len(),
+        capacity: bytes.len(),
+        gamut: match gamut as i32 {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => -1,
+        },
+        transfer: -1,
+        range: -1,
+    };
+    let mut first = compressed(base, meta.base_gamut);
+    let mut second = compressed(map, meta.alternate_gamut);
+    // SAFETY: both JPEGs and metadata are live for the entire encode.
+    unsafe {
+        (api.uhdr_enc_set_compressed_image)(enc, &mut first, 2).check()?;
+        (api.uhdr_enc_set_gainmap_image)(enc, &mut second, &mut params).check()?;
+    }
+    let bytes = owner.finish()?;
+    let (actual, _, _) =
+        super::jpeg_layout(std::io::Cursor::new(bytes)).ok_or("封装后的 JPEG 缺少可用的增益图")?;
+    let same = |a: f32, b: f32| (a - b).abs() < 0.0005;
+    if actual.apple
+        || actual.use_base != meta.use_base
+        || actual.base_gamut != meta.base_gamut
+        || (!meta.use_base && actual.alternate_gamut != meta.alternate_gamut)
+        || !actual
+            .headroom
+            .into_iter()
+            .zip(meta.headroom)
+            .all(|(a, b)| same(a, b))
+        || !actual
+            .params
+            .into_iter()
+            .zip(meta.params)
+            .all(|(a, b)| (0..3).all(|i| same(a[i], b[i])))
+    {
+        return Err("封装后的增益图参数或色域与原图不符".into());
+    }
+    out.write_all(bytes).map_err(|e| e.to_string())
 }

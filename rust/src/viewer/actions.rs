@@ -20,6 +20,8 @@ pub enum Update {
     ExportFormat(Option<usize>),
     HlgPeak(Option<f64>),
     GainMode(Option<usize>),
+    AutoWeight(bool),
+    Weight(Option<f64>),
     Closed(ContentDialogResult),
     Picked(
         Key,
@@ -42,10 +44,15 @@ pub(super) struct FileActions {
     stream: Option<InMemoryRandomAccessStream>,
     pub notice: Option<String>,
     pub format: ExportFormat,
+    manual_weight: bool,
+    weight_percent: f32,
     timer: Option<ComponentTimer>,
 }
 
 impl FileActions {
+    fn weight(&self) -> Option<f32> {
+        self.manual_weight.then_some(self.weight_percent)
+    }
     fn notify(&mut self, ctx: &ComponentContext<Viewer>, text: &str) {
         self.notice = Some(text.into());
         self.timer =
@@ -101,20 +108,99 @@ impl Viewer {
             }),
         )
     }
+    fn jpeg_gain(&self) -> bool {
+        self.has_gain
+            && self
+                .current
+                .as_ref()
+                .and_then(|key| key.path.extension())
+                .is_some_and(|ext| {
+                    ["jpeg", "jpg", "jpe"]
+                        .iter()
+                        .any(|e| ext.eq_ignore_ascii_case(e))
+                })
+    }
+
+    fn formats(&self) -> &'static [ExportFormat] {
+        if self.jpeg_gain() && self.renderer.as_ref().is_some_and(Renderer::can_keep_gain) {
+            ExportFormat::available(self.hdr, true)
+        } else {
+            ExportFormat::choices(self.hdr)
+        }
+    }
+    fn strength_selector(&self, ctx: &ViewContext<Self>) -> Option<View> {
+        if !self.jpeg_gain() {
+            return None;
+        }
+        let value = self.renderer.as_ref()?.save_reconstruction(
+            self.file_actions.format,
+            self.controls,
+            true,
+            self.file_actions.weight(),
+        )?;
+        let auto = !self.file_actions.manual_weight;
+        let check =
+            CheckBox::new()
+                .automation_id("ExportAutoGainWeight")
+                .content("自动计算 Gain-map 重建强度")
+                .is_checked(auto)
+                .on_is_checked_changed(ctx.callback(|v: Option<bool>| {
+                    Message::File(Update::AutoWeight(v.unwrap_or(false)))
+                }));
+        let detail: View = if auto {
+            inspector::caption(format!(
+                "自动参考 {:.0}%（匹配当前预览）",
+                value.weight * 100.
+            ))
+            .into()
+        } else {
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((
+                    inspector::caption("Gain-map 重建强度 (%)")
+                        .vertical_alignment(VerticalAlignment::Center),
+                    NumberBox::new()
+                        .grid_column(1)
+                        .automation_id("ExportGainWeightBox")
+                        .automation_name("Gain-map 重建强度 (%)")
+                        .minimum(0.)
+                        .maximum(100.)
+                        .small_change(5.)
+                        .value(f64::from(self.file_actions.weight_percent))
+                        .width(150.)
+                        .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
+                        .on_value_changed(ctx.callback(|v| Message::File(Update::Weight(v)))),
+                ))
+                .into()
+        };
+        Some(
+            StackPanel::new()
+                .spacing(4.)
+                .children((check, detail))
+                .into(),
+        )
+    }
+
     pub(super) fn output_selector(&self, ctx: &ViewContext<Self>) -> View {
         let t = self.file_actions.format;
         let selector = ComboBox::new()
             .automation_id("ExportFormatSelector")
             .automation_name(format!("输出格式 · {}", t.label()))
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .items_source(
-                ExportFormat::choices(self.hdr)
-                    .iter()
-                    .copied()
-                    .map(ExportFormat::label),
-            )
+            .items_source(self.formats().iter().copied().map(ExportFormat::label))
             .selected_index(t.index())
             .on_selection_changed(ctx.callback(|i| Message::File(Update::ExportFormat(i))));
+        if t == ExportFormat::Preserve && self.crop.is_some() {
+            return StackPanel::new()
+                .spacing(6.)
+                .children((
+                    selector,
+                    inspector::caption(
+                        "基础图与增益图分别裁剪，重新压缩 JPEG，保留原映射参数和色彩配置。",
+                    ),
+                ))
+                .into();
+        }
         if let ExportFormat::Gain(_, rgb) = t {
             let mode = ComboBox::new()
                 .automation_id("ExportGainMapMode")
@@ -190,10 +276,12 @@ impl Viewer {
                 ExportFormat::Pq(Codec::Heic) | ExportFormat::Hlg(Codec::Heic, _) => "导出 HEIC",
                 ExportFormat::Gain(GainCodec::Avif, _) => "导出 AVIF",
                 ExportFormat::Gain(GainCodec::Heic, _) => "导出 HEIC",
+                ExportFormat::Preserve => "保真另存为",
                 ExportFormat::Jpeg | ExportFormat::Gain(GainCodec::Jpeg, _) => "导出 JPEG",
                 _ => "导出 PNG",
             };
             let note = match self.file_actions.format {
+                ExportFormat::Preserve => "完整复制原 JPEG 和增益图，不重新编码。",
                 ExportFormat::Gain(..) => {
                     "Display P3（自动色调映射）。将根据当前 HDR 图像重新生成增益图。"
                 }
@@ -213,20 +301,25 @@ impl Viewer {
                     "16 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。"
                 }
             };
-            let description = TextBlock::new()
-                .text(format!(
+            let preserve = self.file_actions.format == ExportFormat::Preserve;
+            let message = if preserve {
+                name.to_string()
+            } else {
+                format!(
                     "{name}\n\n原文件副本保留图像和元数据。转换格式使用原图尺寸，不保留原始元数据。"
-                ))
+                )
+            };
+            let description = TextBlock::new()
+                .text(message)
                 .text_wrapping(TextWrapping::Wrap);
+            let mut fields: Vec<View> = vec![description.into(), self.output_selector(ctx)];
+            fields.extend(self.strength_selector(ctx));
+            fields.push(inspector::caption(note).into());
             dialog
                 .title("导出图片")
-                .primary_button_text("原文件副本")
+                .primary_button_text(if preserve { "" } else { "原文件副本" })
                 .secondary_button_text(button)
-                .content(StackPanel::new().spacing(12.).children((
-                    description,
-                    self.output_selector(ctx),
-                    inspector::caption(note),
-                )))
+                .content(StackPanel::new().spacing(12.).children(fields))
         }
     }
 
@@ -245,6 +338,8 @@ impl Viewer {
         match command {
             Command::Save | Command::Delete => {
                 self.stop_live()?;
+                self.file_actions.manual_weight = false;
+                self.file_actions.weight_percent = 100.;
                 self.file_actions.dialog = Some((key, command));
                 self.file_actions.modal_guard.set(true);
             }
@@ -302,7 +397,9 @@ impl Viewer {
         convert: bool,
         rect: Option<[u32; 4]>,
     ) {
-        let format = convert.then_some(self.file_actions.format);
+        let format = convert
+            .then_some(self.file_actions.format)
+            .filter(|t| *t != ExportFormat::Preserve || rect.is_some());
         self.file_actions.busy = ctx.run_window(move |window| {
             let result = file::choose_destination(window.as_raw() as isize, &key.path, format)
                 .map_err(|e| format!("无法选择保存位置。{e}"));
@@ -317,7 +414,7 @@ impl Viewer {
     ) -> Result<(), String> {
         match update {
             Update::ExportFormat(index) => {
-                if let Some(&t) = index.and_then(|i| ExportFormat::choices(self.hdr).get(i))
+                if let Some(&t) = index.and_then(|i| self.formats().get(i))
                     && t.index() != self.file_actions.format.index()
                 {
                     self.file_actions.format = t;
@@ -328,6 +425,16 @@ impl Viewer {
                     (self.file_actions.format, index)
                 {
                     self.file_actions.format = ExportFormat::Gain(c, i == 1);
+                }
+            }
+            Update::AutoWeight(auto) => self.file_actions.manual_weight = !auto,
+            Update::Weight(value) => {
+                if self.file_actions.manual_weight {
+                    self.file_actions.weight_percent = value
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(100.)
+                        .clamp(0., 100.)
+                        as f32;
                 }
             }
             Update::HlgPeak(value) => {
@@ -388,16 +495,33 @@ impl Viewer {
                 {
                     return Err("当前图片已更改，已取消导出".into());
                 }
-                let image = if let Some(format) = dest.format {
-                    Some(
-                        self.renderer
-                            .as_ref()
-                            .unwrap()
-                            .output_region(rect, format)
+                let image = if let (Some(ExportFormat::Preserve), Some(area)) = (dest.format, rect)
+                {
+                    let crop = self
+                        .renderer
+                        .as_ref()
+                        .unwrap()
+                        .jpeg_crop(area)
+                        .map_err(|e| e.to_string())?;
+                    file::SaveData::Crop(crop)
+                } else if let Some(format) = dest.format {
+                    let r = self.renderer.as_ref().unwrap();
+                    let strength = if rect.is_none() {
+                        r.save_reconstruction(
+                            format,
+                            self.controls,
+                            self.jpeg_gain(),
+                            self.file_actions.weight(),
+                        )
+                    } else {
+                        None
+                    };
+                    file::SaveData::Rendered(
+                        r.output_with_gain(rect, format, strength)
                             .map_err(|e| e.to_string())?,
                     )
                 } else {
-                    None
+                    file::SaveData::Original
                 };
                 self.file_actions.busy = true;
                 ctx.spawn_background(move |_| {
