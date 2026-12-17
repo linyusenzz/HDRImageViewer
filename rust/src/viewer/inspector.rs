@@ -1,6 +1,6 @@
 use super::*;
 
-fn caption(s: impl AsRef<str>) -> TextBlock {
+pub(super) fn caption(s: impl AsRef<str>) -> TextBlock {
     TextBlock::new()
         .text(s)
         .font_size(12.)
@@ -8,7 +8,7 @@ fn caption(s: impl AsRef<str>) -> TextBlock {
         .text_wrapping(TextWrapping::Wrap)
 }
 
-fn row(name: &'static str, value: String) -> Grid {
+pub(super) fn row(name: &'static str, value: String) -> Grid {
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .children((
@@ -22,31 +22,173 @@ fn row(name: &'static str, value: String) -> Grid {
 
 impl Viewer {
     pub(super) fn inspector(&self, ctx: &ViewContext<Self>) -> View {
-        let c = self.controls;
-        let screen = c.display;
-        let mode = self.mode();
+        let tabs = ["详情", "分析", "色域"];
+        let ids = [
+            "InspectorDetailsTab",
+            "InspectorAnalysisTab",
+            "InspectorGamutTab",
+        ];
+        let selected = self.tab;
         let header = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .children((
-                TextBlock::new()
-                    .text("显示与 HDR")
-                    .font_size(19.)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .vertical_alignment(VerticalAlignment::Center),
-                Button::new()
+                SelectorBar::new()
+                    .automation_id("InspectorSectionSelector")
+                    .automation_name("详情与分析面板")
+                    .items(
+                        tabs.into_iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                View::from(
+                                    SelectorBarItem::new()
+                                        .text(name)
+                                        .is_selected(i == selected)
+                                        .automation_id(ids[i]),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .on_selected_text_changed(ctx.callback(
+                        move |name: Option<std::rc::Rc<str>>| {
+                            Message::Action(Action::Tab(
+                                tabs.iter()
+                                    .position(|&s| Some(s) == name.as_deref())
+                                    .unwrap_or(selected),
+                            ))
+                        },
+                    )),
+                chrome::icon("\u{e711}", "关闭信息面板", "CloseInspectorButton")
                     .grid_column(1)
-                    .style(ButtonStyle::Subtle)
-                    .content(FontIcon::new().glyph("\u{e711}").font_size(14.))
-                    .automation_name("关闭面板")
+                    .vertical_alignment(VerticalAlignment::Center)
                     .on_click(ctx.callback(|()| Message::Action(Action::Inspector)))
-                    .tooltip("关闭面板 (I)"),
+                    .tooltip("关闭信息面板 (I)"),
             ));
-        let mut items = vec![View::from(header)];
+        let items = if self.tab == 0 {
+            self.details(ctx)
+        } else {
+            self.analysis_panel(ctx)
+        };
+        let scroll = ScrollViewer::new()
+            .grid_row(1)
+            .margin(Thickness::new(0., 16., 0., 0.))
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+            .content(
+                StackPanel::new()
+                    .margin(Thickness::new(0., 0., 8., 4.))
+                    .spacing(12.)
+                    .children(items),
+            );
+        Border::new()
+            .grid_column(usize::from(self.chrome.wide()) as _)
+            .grid_row_span(2)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .width(if self.chrome.wide() {
+                chrome::INSPECTOR_WIDTH - 20.
+            } else {
+                324.
+            })
+            .margin(Thickness::new(8., 8., 12., 8.))
+            .padding(16.)
+            .background(Color::argb(253, 41, 43, 46))
+            .corner_radius(8.)
+            .border_brush(Color::argb(32, 255, 255, 255))
+            .border_thickness(1.)
+            .content(
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::STAR])
+                    .children((header, scroll)),
+            )
+            .into()
+    }
+
+    fn details(&self, ctx: &ViewContext<Self>) -> Vec<View> {
+        let c = self.controls;
+        let screen = c.display;
+        let mode = self.mode();
+        let kind = if self.has_gain {
+            "GainMap"
+        } else if self.hdr {
+            "SingleLayerHdr"
+        } else {
+            "SDR"
+        };
+        let file = self.current.as_ref().unwrap();
+        let filename = file.path.file_name().unwrap_or_default().to_string_lossy();
+        let summary = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .min_height(46.)
+            .children((
+                TextBlock::new()
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .text(&self.format)
+                    .opacity(0.8)
+                    .text_trimming(TextTrimming::CharacterEllipsis),
+                TextBlock::new()
+                    .text(kind)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .grid_column(1)
+                    .foreground(Color::argb(255, 145, 231, 255)),
+            ));
+        let group = |label: &'static str, id: &'static str, expanded, children: Vec<View>| {
+            View::from(
+                Expander::new()
+                    .header(label)
+                    .automation_id(id)
+                    .automation_name(label)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                    .is_expanded(expanded)
+                    .content(StackPanel::new().spacing(9.).children(children)),
+            )
+        };
+        let mut details = vec![
+            View::from(summary),
+            group(
+                "文件",
+                "FileExpander",
+                true,
+                vec![
+                    TextBlock::new()
+                        .text(&filename)
+                        .font_size(20.)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .tooltip(file.path.to_string_lossy()),
+                    row("格式", self.format.clone()).into(),
+                    row("解码", self.decoder.clone()).into(),
+                ],
+            ),
+            Expander::new()
+                .header("拍摄参数 (EXIF)")
+                .automation_id("ExifExpander")
+                .automation_name("拍摄参数 (EXIF)")
+                .is_expanded(self.exif_open)
+                .on_is_expanded_changed(ctx.callback(Message::ExifExpanded))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                .content(
+                    caption(self.exif.as_deref().unwrap_or("正在读取…"))
+                        .is_text_selection_enabled(true),
+                )
+                .into(),
+            group(
+                "HDR 信息",
+                "HdrInfoExpander",
+                true,
+                vec![
+                    row("类型", kind.into()).into(),
+                    caption(&self.info).is_text_selection_enabled(true).into(),
+                    caption(&self.signal).into(),
+                ],
+            ),
+        ];
+        let mut items = Vec::new();
         if self.hdr {
             items.push(
                 ComboBox::new()
-                    .header("显示模式")
-                    .automation_name("显示模式")
+                    .automation_id("DisplayModeSelector")
+                    .automation_name(format!("显示模式 · {}", mode.label()))
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .items_source(
                         Mode::ALL
@@ -139,6 +281,26 @@ impl Viewer {
                 }
             }
         }
+        if self.hdr {
+            let label = if self.has_gain {
+                "切换增益图模式"
+            } else {
+                "切换 HDR 模式"
+            };
+            items.push(
+                Button::new()
+                    .content("切换显示模式 (G)")
+                    .automation_name(label)
+                    .on_click(ctx.callback(|()| Message::Action(Action::GainMode)))
+                    .into(),
+            );
+            details.push(group(
+                "显示模式",
+                "DisplayModeExpander",
+                true,
+                std::mem::take(&mut items),
+            ));
+        }
         items.push(
             ToggleSwitch::new()
                 .header("色域映射")
@@ -198,14 +360,7 @@ impl Viewer {
                 .on_toggled(ctx.callback(|zoom| Message::Action(Action::WheelZoom(zoom))))
                 .into(),
         );
-        items.push(caption(&self.info).into());
-        ScrollViewer::new()
-            .width(304.)
-            .grid_column(1)
-            .grid_row_span(2)
-            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-            .content(StackPanel::new().margin(20.).spacing(16.).children(items))
-            .into()
+        details.push(group("显示设置", "DisplaySettingsExpander", true, items));
+        details
     }
 }

@@ -98,10 +98,7 @@ impl Preview {
         let inv = 1. / (taps * taps) as f32;
         // EXR and linear JXL use the same 16-bit representation. Images
         // tend to use a small subset of the possible exponents.
-        let half = matches!(encoding, Encoding::Half { .. }).then(|| {
-            static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
-            TABLE.get_or_init(|| (0..=u16::MAX).map(samples::half).collect())
-        });
+        let half = matches!(encoding, Encoding::Half { .. }).then(samples::half_table);
         let read = |x: usize, y: usize| {
             // plane_data checked pitch, bit depth, buffer length and both
             // dimensions. The coordinates are strictly within the source.
@@ -215,7 +212,7 @@ fn map_color(rgb: [f32; 3], transfer: f32, gamut: f32, white: f32, table: &[u8])
 
 // A top-down sRGB BITMAPV5HEADER lets WinUI consume the BGRA pixels
 // losslessly with transparency and no extra JPEG/PNG encoding pass.
-fn header(w: u32, h: u32) -> Vec<u8> {
+pub(super) fn header(w: u32, h: u32) -> Vec<u8> {
     let size = w * h * 4;
     let mut bmp = Vec::with_capacity(HEADER + size as usize);
     bmp.resize(HEADER, 0);

@@ -25,8 +25,8 @@ fn main() {
     let policy = WindowPolicy::new()
         .title(viewer::TITLE)
         .theme(WindowTheme::Dark)
-        .client_size(1120.0, 740.0)
-        .minimum_client_size(520.0, 360.0);
+        .client_size(1305.0, 832.0)
+        .minimum_client_size(420.0, 320.0);
     if let Err(error) = App::run_component_with_policy::<viewer::Viewer>(paths, policy) {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
         use windows::core::HSTRING;

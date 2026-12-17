@@ -11,7 +11,7 @@ pub const BUDGET: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     pub path: PathBuf,
-    length: u64,
+    pub length: u64,
     modified: SystemTime,
 }
 

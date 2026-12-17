@@ -20,6 +20,24 @@ $pq = Join-Path $root 'b.png'
 $broken = Join-Path $root 'aa.jpg'
 $process = $null
 
+if(!('ProbeSize' -as [type])){ Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ProbeSize {
+ [DllImport("user32")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr z, int x,int y,int w,int h,uint flags);
+ [DllImport("user32")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+ [DllImport("user32")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
+ public static bool Resize(IntPtr hwnd, double width, double height) {
+   var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+   try {
+      var scale = GetDpiForWindow(hwnd) / 96.0;
+      return SetWindowPos(hwnd, IntPtr.Zero, 0, 0, (int)(width*scale), (int)(height*scale), 0x16);
+   } finally { SetThreadDpiAwarenessContext(old); }
+ }
+}
+'@
+};
+
 function Start-TestViewer([string]$Image, [string]$Also) {
     $arguments = @('"' + $Image + '"')
     if ($Also) { $arguments += '"' + $Also + '"' }
@@ -44,7 +62,7 @@ function Assert-ViewerText([string]$Expected, [switch]$Absent) {
     do {
         Start-Sleep -Milliseconds 200
         if ($process.HasExited) { throw "Viewer exited with $($process.ExitCode)." }
-        $tree = winapp ui inspect -a $process.Id --depth 9 2>&1 | Out-String -Width 500
+        $tree = winapp ui inspect -a $process.Id --depth 15 2>&1 | Out-String -Width 500
         if ($LASTEXITCODE -eq 0 -and $tree.Contains('图片查看区') -and $tree.Contains($Expected) -ne $Absent.IsPresent) {
             Write-Output "Verified $Expected (absent = $($Absent.IsPresent))"
             return
@@ -90,7 +108,36 @@ try {
     Invoke-ViewerInput scroll '图片查看区' --wheel -1
     Assert-ViewerText '已跳过 1 张'
     Assert-ViewerText 'FolderPositionText Text "3 / 3"'
-    Invoke-ViewerInput invoke '显示与 HDR (I)'
+    Assert-ViewerText 'ViewerFileName Text "b.png"'
+    Assert-ViewerText 'ImageStatusText Text "PNG PQ'
+    Invoke-ViewerInput invoke TopInspectorToggleButton
+    Assert-ViewerText 'InspectorSectionSelector' -Absent
+    Invoke-ViewerInput invoke ViewerToolsButton
+    Assert-ViewerText 'AnalysisSummary Text "已分析'
+    Invoke-ViewerInput invoke ComparisonToggle
+    Assert-ViewerText 'ComparisonDivider'
+    Invoke-ViewerInput set-value ComparisonSlider 31
+    Assert-ViewerText 'SDR 31%'
+    Invoke-ViewerInput invoke LuminanceHeatmapToggle
+    Assert-ViewerText '亮度范围（尼特）'
+    Invoke-ViewerInput invoke CenterComparisonButton
+    Assert-ViewerText 'SDR 50%'
+    Invoke-ViewerInput invoke LuminanceHeatmapToggle
+    Invoke-ViewerInput invoke ComparisonToggle
+    Assert-ViewerText 'ComparisonDivider' -Absent
+    Invoke-ViewerInput invoke InspectorGamutTab
+    Assert-ViewerText 'CIE 1931 xy 色度图'
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    Assert-ViewerText 'AnalysisSummary'
+    Invoke-ViewerInput hover '图片查看区'
+    Assert-ViewerText '预览像素 ('
+    Invoke-ViewerInput invoke FullScreenButton
+    Assert-ViewerText '退出全屏 (Esc)'
+    Assert-ViewerText 'InspectorSectionSelector' -Absent
+    Assert-ViewerText 'FullScreenButton' -Absent
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x1b'
+    Assert-ViewerText '全屏 (F11)'
+    Invoke-ViewerInput invoke InspectorDetailsTab
     Assert-ViewerText '峰值亮度来源'
     Invoke-ViewerInput invoke '滚轮缩放'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
@@ -113,9 +160,19 @@ try {
     Invoke-ViewerInput invoke FilmstripItem2
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
     Assert-ViewerText '完整 HDR'
-    Assert-ViewerText '关闭面板'
+    Assert-ViewerText '关闭信息面板'
     Invoke-ViewerInput invoke '切换增益图模式'
     Assert-ViewerText '自适应 HDR'
+    $process.Refresh()
+    if (![ProbeSize]::Resize($process.MainWindowHandle, 460, 570)) { throw 'Could not resize test window.' }
+    Assert-ViewerText 'InspectorSectionSelector' -Absent
+    Assert-ViewerText 'ZoomSlider' -Absent
+    Assert-ViewerText 'ZoomOutButton' -Absent
+    Invoke-ViewerInput invoke TopInspectorToggleButton
+    Assert-ViewerText 'InspectorSectionSelector'
+    Invoke-ViewerInput invoke ExifExpander
+    Assert-ViewerText 'ExifExpander Button "拍摄参数 (EXIF)" [expanded]'
+    Assert-ViewerText '正在读取…' -Absent
     Close-TestViewer
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $oldSettings

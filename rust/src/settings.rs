@@ -98,7 +98,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             mode: Mode::Adaptive,
-            inspector: false,
+            inspector: true,
             clip: false,
             wheel_zoom: false,
             filmstrip: true,

@@ -1,3 +1,5 @@
+mod analysis;
+mod chrome;
 mod filmstrip;
 mod inspector;
 mod navigation;
@@ -25,6 +27,10 @@ pub enum Action {
     Scale(Zoom),
     GainMode,
     Inspector,
+    Analysis,
+    Tab(usize),
+    Fullscreen,
+    Escape,
     Filmstrip,
     Mode(Option<usize>),
     Headroom(Option<usize>),
@@ -37,7 +43,10 @@ pub enum Action {
 
 pub enum Message {
     Window(isize),
+    Size(WindowSize),
     OutputChanged,
+    ExifExpanded(bool),
+    Exif(Key, String),
     Wheel(i32, bool, windows::Foundation::Point),
     Display(Option<Display>),
     Surface(SwapChainPanelEvent),
@@ -47,9 +56,12 @@ pub enum Message {
     Located(Result<Key, String>),
     Neighbours((files::Album, Vec<Key>)),
     Strip(filmstrip::Update),
+    Tools(analysis::Update),
     ShowArrows,
     HideArrows,
     ArrowFocus(bool),
+    ChromeHover(bool),
+    ChromeFocus(bool),
     ReleaseScratch,
     Ready(Key, Result<Option<Box<Prepared>>, String>),
     Drag(Option<(f64, f64)>),
@@ -90,6 +102,16 @@ pub struct Viewer {
     hdr: bool,
     apple: bool,
     info: String,
+    status: String,
+    format: String,
+    decoder: String,
+    signal: String,
+    exif_open: bool,
+    exif: Option<String>,
+    exif_job: Option<ComponentTask>,
+    tab: usize,
+    tools: analysis::Tools,
+    chrome: chrome::Chrome,
     error: Option<String>,
     loading: bool,
     pending: Option<PathBuf>,
@@ -103,7 +125,10 @@ impl Viewer {
         let zoom = self.zoom();
         if let Some(renderer) = &mut self.renderer {
             renderer.controls = self.controls;
+            renderer.set_heatmap(self.tools.heatmap);
+            renderer.split = self.tools.split;
             renderer.draw(zoom)?;
+            self.tools.dirty = true;
         }
         Ok(())
     }
@@ -214,7 +239,9 @@ impl Viewer {
     }
 
     fn strip_visible(&self) -> bool {
-        self.controls.prefs.filmstrip && self.strip.album.paths.len() > 1
+        !self.chrome.fullscreen()
+            && self.controls.prefs.filmstrip
+            && self.strip.album.paths.len() > 1
     }
 
     fn load_strip(&mut self, ctx: &ComponentContext<Self>) {
@@ -255,6 +282,32 @@ impl Viewer {
         self.hdr = texture.is_hdr();
         self.apple = texture.apple();
         self.info = texture.info();
+        self.signal = texture.signal();
+        if let Some(job) = self.exif_job.take() {
+            job.cancel();
+        }
+        self.exif = None;
+        let ext = key
+            .path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_uppercase();
+        self.decoder = match ext.as_str() {
+            "HEIC" | "HEIF" | "AVIF" => "libheif".into(),
+            "JXL" => "libjxl".into(),
+            "EXR" => "OpenEXR".into(),
+            "HDR" | "RGBE" => "Radiance".into(),
+            _ => format!("WIC {ext}"),
+        };
+        self.format = texture.format_name(&ext);
+        let size = if key.length >= 1048576 {
+            format!("{:.1} MB", key.length as f64 / 1048576.)
+        } else {
+            format!("{:.1} KB", key.length as f64 / 1024.)
+        };
+        let (width, height) = texture.dimensions();
+        self.status = format!("{} · {width} × {height} · {size}", self.format);
         let renderer = self.renderer.as_mut().ok_or("显示表面尚未就绪")?;
         let last = renderer.select(texture);
         let path = key.path.clone();
@@ -315,6 +368,15 @@ impl Viewer {
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match message {
+            Message::Tools(update) => self.update_analysis(ctx, update)?,
+            Message::Size(size) => {
+                if size.width > 0. {
+                    self.chrome.width = size.width;
+                    if self.chrome.wide() {
+                        self.chrome.overlay = false;
+                    }
+                }
+            }
             Message::Window(window) => {
                 self.window = window;
                 let completion = ctx.completion();
@@ -327,6 +389,12 @@ impl Viewer {
                 self.refresh(ctx);
             }
             Message::Wheel(delta, ctrl, position) => {
+                if self.inspector_visible()
+                    && !self.chrome.wide()
+                    && f64::from(position.X) >= self.viewport.0 - 352.
+                {
+                    return Ok(());
+                }
                 if self.strip_visible()
                     && let Some((_, y)) = self.navigation.local_point(
                         position,
@@ -353,6 +421,13 @@ impl Viewer {
                         self.handle(Message::Action(Action::Step(steps)), ctx)?
                     }
                     navigation::Wheel::Pending => {}
+                }
+            }
+            Message::ExifExpanded(open) => self.exif_open = open,
+            Message::Exif(key, text) => {
+                if self.current.as_ref() == Some(&key) {
+                    self.exif = Some(text);
+                    self.exif_job = None;
                 }
             }
             Message::OutputChanged => {
@@ -403,6 +478,29 @@ impl Viewer {
                     }
                 }
             }
+            Message::Action(Action::Fullscreen | Action::Escape)
+                if self.current.is_some()
+                    && (self.chrome.fullscreen()
+                        || matches!(message, Message::Action(Action::Fullscreen))) =>
+            {
+                self.chrome
+                    .toggle(self.window)
+                    .map_err(|e| format!("无法切换全屏：{e}"))?;
+                self.navigation.immersive = self.chrome.fullscreen();
+                self.navigation.hover = false;
+                self.navigation.focused = false;
+                self.navigation
+                    .set_top(if self.chrome.fullscreen() { 0. } else { 48. });
+                self.navigation.show(ctx);
+                if self.strip_visible() {
+                    let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
+                    self.strip.select(self.strip.album.clone(), preview, true);
+                    self.load_strip(ctx);
+                } else {
+                    self.strip.hide();
+                }
+                _ = self.canvas.request_focus();
+            }
             Message::Action(Action::Reload) => {
                 if !self.loading && self.current.is_some() {
                     self.cancel_worker();
@@ -450,6 +548,18 @@ impl Viewer {
                 } else {
                     self.requested = Some(key.clone());
                     self.upload(ctx, key, false);
+                }
+            }
+            Message::ChromeHover(v) => {
+                self.navigation.hover = v;
+                if self.chrome.fullscreen() {
+                    self.navigation.show(ctx);
+                }
+            }
+            Message::ChromeFocus(v) => {
+                self.navigation.focused = v;
+                if self.chrome.fullscreen() {
+                    self.navigation.show(ctx);
                 }
             }
             Message::ShowArrows => self.navigation.show(ctx),
@@ -564,12 +674,21 @@ impl Viewer {
                         }
                         _ = self.canvas.request_focus();
                     }
-                    Action::Inspector if self.current.is_some() => {
-                        self.controls.prefs.inspector = !previous.prefs.inspector;
-                        if !self.controls.prefs.inspector {
+                    Action::Inspector | Action::Analysis
+                        if self.current.is_some() && !self.chrome.fullscreen() =>
+                    {
+                        let show = matches!(action, Action::Analysis) || !self.inspector_visible();
+                        self.tab = usize::from(matches!(action, Action::Analysis));
+                        if self.chrome.wide() {
+                            self.controls.prefs.inspector = show;
+                        } else {
+                            self.chrome.overlay = show;
+                        }
+                        if !show {
                             _ = self.canvas.request_focus();
                         }
                     }
+                    Action::Tab(tab) if self.inspector_visible() => self.tab = tab,
                     Action::GainMode if self.hdr => {
                         self.controls.prefs.mode = mode.next(self.has_gain)
                     }
@@ -636,6 +755,10 @@ impl Viewer {
 
 fn shortcut(info: KeyEventInfo) -> Option<Action> {
     match (info.key, info.modifiers) {
+        (VirtualKey::F | VirtualKey(0x7a), InputModifiers::NONE) if !info.status.was_down => {
+            Some(Action::Fullscreen)
+        }
+        (VirtualKey(0x1b), InputModifiers::NONE) if !info.status.was_down => Some(Action::Escape),
         (VirtualKey::B, InputModifiers::NONE) if !info.status.was_down => Some(Action::Filmstrip),
         (VirtualKey::I, InputModifiers::NONE) if !info.status.was_down => Some(Action::Inspector),
         (VirtualKey::G, InputModifiers::NONE) if !info.status.was_down => Some(Action::GainMode),
@@ -683,6 +806,10 @@ impl Component for Viewer {
         });
         Self {
             panel,
+            chrome: chrome::Chrome {
+                width: 1305.,
+                ..Default::default()
+            },
             navigation,
             strip: filmstrip::Strip::new(ctx),
             controls: Controls {
@@ -706,6 +833,23 @@ impl Component for Viewer {
             }
             self.error = Some(message);
         }
+        self.sync_analysis(ctx);
+        if self.inspector_visible()
+            && self.tab == 0
+            && self.exif_open
+            && !self.loading
+            && self.exif.is_none()
+            && self.exif_job.is_none()
+            && let Some(key) = self.current.clone()
+        {
+            self.exif_job = Some(ctx.spawn_background(move |_| {
+                let text = files::exif(&key.path)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "未读到拍摄参数".into());
+                Message::Exif(key, text)
+            }));
+        }
     }
 
     fn view(&self, _: &Self::Input, ctx: &mut ViewContext<Self>) -> View {
@@ -716,6 +860,8 @@ impl Component for Viewer {
             .map(|name| format!("{}   —   {TITLE}", name.to_string_lossy()))
             .unwrap_or_else(|| TITLE.into());
         ctx.window_visuals(self.visuals.clone());
+        ctx.window_title(title);
+        ctx.on_window_size(ctx.callback(Message::Size));
         let action = |a| ctx.callback(move |()| Message::Action(a));
 
         let loaded = self.current.is_some();
@@ -765,6 +911,9 @@ impl Component for Viewer {
         }
 
         let move_sender = ctx.sender();
+        let sampler = self
+            .tools
+            .sampler(self.inspector_visible() && self.tab == 1, ctx);
         let nav = ctx.sender();
         let canvas = Border::new()
             .on_preview_key_down(RoutedCallback::new(move |key| {
@@ -782,6 +931,8 @@ impl Component for Viewer {
             .on_pointer_moved(move |p: PointerEventInfo| {
                 if p.is_left_button_pressed {
                     _ = move_sender.send(Message::Drag(Some((p.x, p.y))));
+                } else if let Some(sample) = &sampler {
+                    sample(p.x, p.y);
                 }
             })
             .on_pointer_released(ctx.callback(|_: PointerEventInfo| Message::Drag(None)))
@@ -790,107 +941,18 @@ impl Component for Viewer {
 
         let mut content = vec![self.navigation.overlay(canvas, ctx)];
         if loaded {
+            if let Some(position) = self.tools.split {
+                content.push(self.divider(ctx, position));
+            }
             if self.strip_visible() {
                 content.push(self.strip.view(ctx));
             }
-            if self.controls.prefs.inspector {
+            if self.inspector_visible() {
                 content.push(self.inspector(ctx));
             }
-            let button = |glyph: &'static str, label: &'static str, command| {
-                Button::new()
-                    .style(ButtonStyle::Subtle)
-                    .is_enabled(match command {
-                        Action::Step(-1) => self.navigation.available[0],
-                        Action::Step(1) => self.navigation.available[1],
-                        _ => true,
-                    })
-                    .width(38.0)
-                    .height(34.0)
-                    .content(FontIcon::new().font_size(16.0).glyph(glyph))
-                    .on_click(action(command))
-                    .automation_name(label)
-                    .tooltip(label)
-            };
-            let count = self.strip.album.paths.len();
-            let position = if count > 0 {
-                format!("{} / {count}", self.strip.album.index + 1)
-            } else {
-                String::new()
-            };
-            let left = StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(4.0)
-                .children((
-                    button("\u{e8e5}", "打开图片 (Ctrl+O)", Action::Open),
-                    Button::new()
-                        .style(ButtonStyle::Subtle)
-                        .width(38.)
-                        .height(34.)
-                        .content(FontIcon::new().font_size(16.).glyph("\u{e7aa}").opacity(
-                            if self.controls.prefs.filmstrip {
-                                1.
-                            } else {
-                                0.55
-                            },
-                        ))
-                        .automation_id("FilmstripToggleButton")
-                        .automation_name("胶片栏 (B)")
-                        .on_click(action(Action::Filmstrip))
-                        .tooltip("胶片栏 (B)"),
-                    button("\u{e76b}", "上一张 (←)", Action::Step(-1)),
-                    TextBlock::new()
-                        .text(position)
-                        .automation_id("FolderPositionText")
-                        .font_size(12.)
-                        .opacity(0.85)
-                        .vertical_alignment(VerticalAlignment::Center),
-                    button("\u{e76c}", "下一张 (→)", Action::Step(1)),
-                ));
-            let right = self.zoom_controls(ctx);
-            let narrow = self.viewport.0
-                + if self.controls.prefs.inspector {
-                    304.
-                } else {
-                    0.
-                }
-                < 700.;
-            let info = TextBlock::new()
-                .text(if narrow && self.hdr { "" } else { &self.info })
-                .font_size(13.0)
-                .opacity(0.85)
-                .vertical_alignment(VerticalAlignment::Center)
-                .text_alignment(TextAlignment::Center)
-                .text_trimming(TextTrimming::CharacterEllipsis);
-            let middle = if self.hdr {
-                let label = if self.has_gain {
-                    "切换增益图模式"
-                } else {
-                    "切换 HDR 模式"
-                };
-                let toggle = Button::new()
-                    .grid_column(1)
-                    .content(TextBlock::new().text(self.mode().label()))
-                    .on_click(action(Action::GainMode))
-                    .automation_name(label)
-                    .tooltip("切换显示模式 (G)");
-                View::from(
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .horizontal_alignment(HorizontalAlignment::Center)
-                        .children((info.margin(Thickness::xy(8., 0.)), toggle)),
-                )
-            } else {
-                View::from(info)
-            };
-            content.push(
-                Grid::new()
-                    .grid_row(2)
-                    .grid_column_span(2)
-                    .margin(Thickness::xy(12.0, 9.0))
-                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                    .children((left, Border::new().grid_column(1).content(middle), right))
-                    .into(),
-            );
+            if !self.chrome.fullscreen() || self.navigation.visible {
+                content.push(self.toolbar(ctx));
+            }
         }
         let key_sender = ctx.sender();
         let body =
@@ -900,6 +962,8 @@ impl Component for Viewer {
                         matches!(
                             a,
                             Action::Inspector
+                                | Action::Fullscreen
+                                | Action::Escape
                                 | Action::Filmstrip
                                 | Action::Reload
                                 | Action::GainMode
@@ -930,6 +994,9 @@ impl Component for Viewer {
                         .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
                         .children(content),
                 );
-        ctx.window_frame(title, body)
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::STAR])
+            .children((self.title_bar(ctx), Border::new().grid_row(1).content(body)))
+            .into()
     }
 }

@@ -1,6 +1,7 @@
 //! D3D11 presentation for the Reactor SwapChainPanel. The shaders are shared
 //! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
 
+pub mod analysis;
 mod samples;
 pub mod thumbnail;
 mod tone;
@@ -136,6 +137,20 @@ impl Texture {
         constants
     }
 
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width as u32, self.height as u32)
+    }
+
+    pub fn format_name(&self, extension: &str) -> String {
+        let suffix = match self.encoding {
+            _ if self.has_gain() => " 增益图",
+            Encoding::Unorm { transfer: 3., .. } => " PQ",
+            Encoding::Unorm { transfer: 2., .. } => " HLG",
+            _ => "",
+        };
+        format!("{extension}{suffix}")
+    }
+
     pub fn info(&self) -> String {
         let format = if self.gain.is_some() {
             "增益图".into()
@@ -159,6 +174,45 @@ impl Texture {
             }
         };
         format!("{} × {}   ·   {format}", self.width, self.height)
+    }
+
+    pub fn signal(&self) -> String {
+        let (space, curve) = if let Some(gain) = &self.gain {
+            (
+                gain.meta.base_gamut,
+                if gain.meta.apple {
+                    "Apple 增益图"
+                } else {
+                    "增益图"
+                },
+            )
+        } else {
+            match self.encoding {
+                Encoding::Half { gamut, .. } => (gamut, "线性"),
+                Encoding::Unorm {
+                    gamut, transfer, ..
+                } => (
+                    gamut,
+                    match transfer as u8 {
+                        1 => "BT.709",
+                        2 => "HLG",
+                        3 => "PQ",
+                        4 | 5 => "线性",
+                        _ => "SDR",
+                    },
+                ),
+                Encoding::ScRgb => (0., "线性 scRGB"),
+                _ => (0., "sRGB"),
+            }
+        };
+        let gamut = match space as u8 {
+            1 => "Display P3",
+            2 => "BT.2020",
+            3 => "ProPhoto RGB",
+            4 => "Adobe RGB",
+            _ => "BT.709",
+        };
+        format!("{gamut} / {curve}")
     }
 
     pub fn is_hdr(&self) -> bool {
@@ -200,6 +254,9 @@ pub struct Renderer {
     heif_shader: ID3D11PixelShader,
     gain_shader: ID3D11PixelShader,
     pub controls: Controls,
+    pub split: Option<f32>,
+    pub heatmap: bool,
+    heat: std::cell::RefCell<Option<analysis::Heatmap>>,
     size: (u32, u32),
     pan: (f32, f32),
     texture: Option<Texture>,
@@ -257,7 +314,7 @@ impl Renderer {
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             ..Default::default()
         };
         let buffer = D3D11_BUFFER_DESC {
@@ -305,6 +362,9 @@ impl Renderer {
                 base_shader,
                 heif_shader,
                 gain_shader,
+                split: None,
+                heatmap: false,
+                heat: Default::default(),
                 controls: Controls::default(),
                 size: (width, height),
                 pan: (0.0, 0.0),
@@ -336,6 +396,7 @@ impl Renderer {
                 .ResizeBuffers(2, width, height, SURFACE, DXGI_SWAP_CHAIN_FLAG(0))
                 .map_err(describe)?;
             self.size = (width, height);
+            self.heat.get_mut().take();
             self.chain
                 .SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
                 .map_err(describe)
@@ -659,6 +720,13 @@ impl Renderer {
         self.pan.1 += dy;
     }
 
+    pub fn set_heatmap(&mut self, enabled: bool) {
+        self.heatmap = enabled;
+        if !enabled {
+            self.heat.get_mut().take();
+        }
+    }
+
     pub fn draw(&mut self, zoom: f32) -> Result<(), String> {
         if let Some(texture) = &self.texture {
             let (w, h) = self.extents(texture, zoom);
@@ -680,20 +748,31 @@ impl Renderer {
     }
 
     fn render_frame(&self, zoom: f32) -> WinResult<()> {
-        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
         // Get a short-lived view so resizing never holds the previous buffer.
         let target = unsafe {
             let buffer: ID3D11Texture2D = self.chain.GetBuffer(0)?;
             let target =
                 created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
-            self.context
-                .ClearRenderTargetView(&target, &[0.006, 0.006, 0.006, 1.0]);
+            self.context.ClearRenderTargetView(&target, &[0.; 4]);
             target
         };
-        let Some(texture) = &self.texture else {
-            return Ok(());
-        };
+        if self.heatmap && self.texture.is_some() {
+            return self.render_heatmap(zoom, target);
+        }
+        self.draw_scene(zoom, &target, false);
+        Ok(())
+    }
+
+    fn layout(&self, texture: &Texture, zoom: f32) -> [f32; 4] {
         let (w, h) = self.extents(texture, zoom);
+        [w, h, offset(w, self.pan.0), offset(h, self.pan.1)]
+    }
+
+    fn draw_scene(&self, zoom: f32, target: &ID3D11RenderTargetView, clean: bool) {
+        let Some(texture) = &self.texture else {
+            return;
+        };
+        let (width, height) = (self.size.0 as f32, self.size.1 as f32);
         let shader = if texture.has_gain() {
             &self.gain_shader
         } else if matches!(
@@ -704,22 +783,31 @@ impl Renderer {
         } else {
             &self.base_shader
         };
-        let constants = texture.constants(
-            self.controls,
-            [w, h, offset(w, self.pan.0), offset(h, self.pan.1)],
-        );
-        // The constant buffer is exactly size_of::<Constants>() bytes.
+        let draw = |mode, start: f32, end: f32| {
+            if end <= start {
+                return;
+            }
+            let mut controls = self.controls;
+            controls.prefs.mode = mode;
+            let mut constants = texture.constants(controls, self.layout(texture, zoom));
+            constants.viewer_tools[..3].copy_from_slice(&[start, end, u8::from(clean) as f32]);
+            // The constant buffer is exactly size_of::<Constants>() bytes.
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.constants,
+                    0,
+                    None,
+                    (&raw const constants).cast(),
+                    0,
+                    0,
+                );
+                self.context.Draw(3, 0);
+            }
+        };
         unsafe {
             self.context.PSSetShader(shader, None);
-            self.context.UpdateSubresource(
-                &self.constants,
-                0,
-                None,
-                (&raw const constants).cast(),
-                0,
-                0,
-            );
-            self.context.OMSetRenderTargets(Some(&[Some(target)]), None);
+            self.context
+                .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: width,
                 Height: height,
@@ -733,11 +821,15 @@ impl Renderer {
                     texture.gain.as_ref().map(|g| g.view.clone()),
                 ]),
             );
-            self.context.Draw(3, 0);
+            if let Some(split) = self.split {
+                draw(crate::settings::Mode::Adaptive, split, 1.);
+                draw(crate::settings::Mode::Sdr, 0., split);
+            } else {
+                draw(self.controls.prefs.mode, 0., 1.);
+            }
             self.context.PSSetShaderResources(0, Some(&[None, None]));
             self.context.OMSetRenderTargets(None, None);
         }
-        Ok(())
     }
 }
 
@@ -851,6 +943,52 @@ mod tests {
         r.controls.headroom = crate::settings::Headroom::Abl;
         let abl = red(&r);
         assert!(abl > 0. && abl < 11.99, "ABL {abl}");
+    }
+
+    #[test]
+    fn gpu_comparison_heatmap_and_clean_statistics_share_geometry() {
+        let mut r = Renderer::new(8, 8).unwrap();
+        r.controls.display = test_display();
+        r.load(&Image {
+            width: 2,
+            height: 1,
+            pixels: Pixels::Half([0x4c00, 0x4c00, 0x4c00, 0x3c00].repeat(2), 0.),
+        })
+        .unwrap();
+        assert!(r.heat.borrow().is_none());
+        r.split = Some(0.5);
+        let pixels = readback(&r).unwrap();
+        assert!((half(pixels[4 * 8 + 2][0]) - 2.).abs() < 0.02);
+        assert!((half(pixels[4 * 8 + 6][0]) - 8.).abs() < 0.02);
+        r.set_heatmap(true);
+        let heat = readback(&r).unwrap();
+        for (x, band) in [(2, 3), (6, 5)] {
+            for (i, expected) in analysis::BANDS[band].1.into_iter().enumerate() {
+                let actual = half(heat[4 * 8 + x][i]);
+                assert!(
+                    (actual - samples::srgb(expected as f32 / 255.) * 2.).abs() < 0.006,
+                    "x={x} channel={i} value={actual}"
+                );
+            }
+        }
+        let pending = r.capture(1.).unwrap();
+        let start = std::time::Instant::now();
+        let frame = loop {
+            if let Some(f) = r.poll_analysis(&pending).unwrap() {
+                break f;
+            }
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let snap = frame.measure(|| false).unwrap();
+        assert_eq!(snap.count, 32);
+        assert!((snap.peak - 640.).abs() < 1.);
+        assert!((snap.mean - 400.).abs() < 1.);
+        assert!(snap.sample(0.5, 0.).is_none());
+        assert!((snap.sample(0.25, 0.5).unwrap().2 - 160.).abs() < 1.);
+        assert!((snap.sample(0.75, 0.5).unwrap().2 - 640.).abs() < 1.);
+        r.set_heatmap(false);
+        assert!(r.heat.borrow().is_none());
     }
 
     #[test]

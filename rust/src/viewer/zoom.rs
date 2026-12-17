@@ -104,33 +104,38 @@ impl Viewer {
                 Message::Action(Action::Scale(mode))
             }),
         );
-        let button = |glyph: &'static str, label: &'static str, action, enabled| {
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .width(36.)
-                .height(34.)
-                .content(FontIcon::new().font_size(16.).glyph(glyph))
+        let button = |glyph, label, id, action, enabled| {
+            chrome::icon(glyph, label, id)
                 .is_enabled(enabled)
                 .on_click(ctx.callback(move |()| Message::Action(action)))
-                .automation_name(label)
                 .tooltip(label)
         };
         let mut tools = vec![
-            button("\u{e9a6}", "适应窗口", Action::Scale(Zoom::Fit), true),
+            button(
+                "\u{e9a6}",
+                "适应窗口",
+                "ZoomFitButton",
+                Action::Scale(Zoom::Fit),
+                self.magnification != Zoom::Fit,
+            ),
             DropDownButton::new()
-                .width(98.)
+                .width(104.)
+                .height(32.)
                 .automation_name(format!("缩放 {label}"))
                 .automation_id("ZoomMenuButton")
-                .content(TextBlock::new().text(label).font_size(13.))
+                .content(TextBlock::new().text(label).font_size(12.))
                 .menu(menu),
-            button("\u{e71f}", "缩小 (-)", Action::Zoom(-1), percentage > 1.01),
         ];
-        let width = self.viewport.0
-            + if self.controls.prefs.inspector {
-                304.
-            } else {
-                0.
-            };
+        let width = self.chrome.width;
+        if width >= 560. {
+            tools.push(button(
+                "\u{e71f}",
+                "缩小 (-)",
+                "ZoomOutButton",
+                Action::Zoom(-1),
+                percentage > 1.01,
+            ));
+        }
         if width >= 760. {
             tools.push(
                 Slider::new()
@@ -148,19 +153,29 @@ impl Viewer {
                     .into(),
             );
         }
+        if width >= 560. {
+            tools.push(button(
+                "\u{e8a3}",
+                "放大 (+)",
+                "ZoomInButton",
+                Action::Zoom(1),
+                percentage < 799.99,
+            ));
+        }
+        let (glyph, label) = if self.chrome.fullscreen() {
+            ("\u{e73f}", "退出全屏 (Esc)")
+        } else {
+            ("\u{e740}", "全屏 (F11)")
+        };
         tools.push(button(
-            "\u{e8a3}",
-            "放大 (+)",
-            Action::Zoom(1),
-            percentage < 799.99,
-        ));
-        tools.push(button(
-            "\u{e946}",
-            "显示与 HDR (I)",
-            Action::Inspector,
+            glyph,
+            label,
+            "FullScreenButton",
+            Action::Fullscreen,
             true,
         ));
         StackPanel::new()
+            .spacing(4.)
             .grid_column(2)
             .orientation(Orientation::Horizontal)
             .children(tools)

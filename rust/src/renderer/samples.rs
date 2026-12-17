@@ -27,6 +27,11 @@ pub(super) struct Stats {
     pub average: f32,
 }
 
+pub(super) fn half_table() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| (0..=u16::MAX).map(half).collect())
+}
+
 pub(super) fn half(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
     let exponent = (bits >> 10) & 31;

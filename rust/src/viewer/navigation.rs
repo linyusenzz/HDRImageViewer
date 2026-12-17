@@ -20,7 +20,10 @@ pub(super) struct Navigation {
     wheel_delta: i32,
     origin: Rc<Cell<Option<(f64, f64)>>>,
     pub available: [bool; 2],
-    visible: bool,
+    pub visible: bool,
+    pub immersive: bool,
+    pub hover: bool,
+    pub focused: bool,
     fading: bool,
     keyboard: bool,
     timer: Option<ComponentTimer>,
@@ -46,14 +49,17 @@ impl Navigation {
             Wheel::Step(steps)
         }
     }
+    pub fn set_top(&self, top: f64) {
+        self.origin.set(Some((0., top)));
+    }
     pub fn local_point(
         &self,
         position: windows::Foundation::Point,
         viewport: (f64, f64),
     ) -> Option<(f64, f64)> {
         // Wheel positions refer to the XAML island, including the title
-        // bar. Until the first move use Reactor's 32 DIP title bar.
-        let (x, y) = self.origin.get().unwrap_or((0., 32.));
+        // bar. Until the first move use Reactor's 48 DIP title bar.
+        let (x, y) = self.origin.get().unwrap_or((0., 48.));
         let point = (f64::from(position.X) - x, f64::from(position.Y) - y);
         ((0.0..viewport.0).contains(&point.0) && (0.0..viewport.1).contains(&point.1))
             .then_some(point)
@@ -62,7 +68,7 @@ impl Navigation {
     pub fn update(&mut self, ctx: &ComponentContext<Viewer>, available: [bool; 2]) {
         let had_neighbour = self.available.iter().any(|&v| v);
         self.available = available;
-        if available == [false; 2] {
+        if available == [false; 2] && !self.immersive {
             self.visible = false;
             self.keyboard = false;
             self.fading = false;
@@ -73,7 +79,7 @@ impl Navigation {
     }
 
     pub fn show(&mut self, ctx: &ComponentContext<Viewer>) {
-        if self.available == [false; 2] {
+        if self.available == [false; 2] && !self.immersive {
             return;
         }
         self.visible = true;
@@ -92,7 +98,7 @@ impl Navigation {
     }
 
     pub fn expire(&mut self, ctx: &ComponentContext<Viewer>) {
-        if self.keyboard {
+        if self.keyboard || (self.immersive && (self.hover || self.focused)) {
             return;
         }
         if self.fading {
@@ -165,7 +171,7 @@ impl Navigation {
         let origin = self.origin.clone();
         let pointer = self.pointer.clone();
         let last = self.last_move.clone();
-        let wake = !self.visible && self.available != [false; 2];
+        let wake = !self.visible && (self.immersive || self.available != [false; 2]);
         let sender = ctx.sender();
         Border::new()
             .on_pointer_moved(move |p: PointerEventInfo| {
@@ -202,9 +208,9 @@ mod tests {
     fn wheel_excludes_inspector_toolbar_and_title() {
         let nav = Navigation::default();
         let local = |x, y| nav.local_point(Point { X: x, Y: y }, (816., 655.));
-        assert_eq!(local(408., 359.), Some((408., 327.)));
+        assert_eq!(local(408., 359.), Some((408., 311.)));
         assert_eq!(local(968., 201.), None);
-        assert_eq!(local(398., 692.), None);
+        assert_eq!(local(398., 707.), None);
         assert_eq!(local(408., 24.), None);
         nav.origin.set(Some((20., 0.)));
         assert_eq!(local(408., 24.), Some((388., 24.)));
