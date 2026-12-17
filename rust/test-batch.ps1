@@ -1,0 +1,125 @@
+#Requires -Version 7.0
+# Interactive zh-CN desktop. Use disposable copies and a separate export folder.
+param(
+    [Parameter(Mandatory)][string]$Integration,
+    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe')
+)
+
+$ErrorActionPreference = 'Stop'
+$null = Get-Command winapp,ffmpeg -ErrorAction Stop
+$exe = (Get-Item -LiteralPath $Viewer).FullName
+. (Join-Path $PSScriptRoot 'bench/BatchUi.ps1')
+
+$oldSettings = $env:HDR_VIEWER_SETTINGS_DIR
+$root = Join-Path ([IO.Path]::GetTempPath()) ("hdr-batch 测试-" + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $root
+$process = $batch = $null
+try {
+    $env:HDR_VIEWER_SETTINGS_DIR = $root
+    $out = (New-Item -ItemType Directory -Path (Join-Path $root '输出')).FullName
+    $pq = Join-Path $root '原图.png'
+    $gain = Join-Path $root 'a.jpg'
+    $bad = Join-Path $root 'bad.png'
+    $occupied = Join-Path $out '原图-export.png'
+    Copy-Item -LiteralPath (Join-Path $Integration 'synthetic-hdr-pq-640x320.png') -Destination $pq
+    Copy-Item -LiteralPath (Join-Path $Integration 'codecs\ultrahdr-Monochrome.jpg') -Destination $gain
+    $before = (Get-FileHash -LiteralPath $pq,$gain).Hash
+    [IO.File]::WriteAllText($bad,'corrupt')
+    [IO.File]::WriteAllText($occupied,'existing')
+    Start-TestViewer $pq
+    Assert-ViewerText 'ViewerMoreButton'
+    $main = $process.MainWindowHandle
+    Open-Batch
+    Invoke-ViewerInput invoke BatchExportHelpButton -w $batch
+    Assert-BatchText '关闭窗口会取消剩余任务'
+    Invoke-ViewerInput send-keys --via send-input 'vk=0x1b' -w $batch
+    Add-BatchFiles @('原图.png','bad.png','a.jpg')
+    Assert-BatchText '完成 0 / 3'
+    Invoke-BatchMenu
+    Start-Sleep -Milliseconds 300
+    if ((Get-BatchWindow) -ne $batch) { throw 'Opened a second batch window' }
+    Assert-BatchText '完成 0 / 3'
+    Select-OutputDirectory $out
+    Invoke-ViewerInput invoke StartButton -w $batch
+    Assert-BatchText '完成 2 / 3 · 1 项失败'
+    Assert-BatchText 'bad.png · 失败'
+    Assert-BatchText '原图-export-2.png'
+    if ([IO.File]::ReadAllText($occupied) -ne 'existing') { throw 'Destination overwritten' }
+    Copy-Item -LiteralPath $pq -Destination $bad
+    Invoke-ViewerInput invoke RetryButton -w $batch
+    Assert-BatchText '完成 3 / 3'
+    if ((Get-ChildItem -LiteralPath $out -File).Count -ne 4) { throw 'Retry duplicated successful outputs' }
+    if ((Get-FileHash -LiteralPath "$out\bad-export.png").Hash -ne (Get-FileHash -LiteralPath "$out\原图-export-2.png").Hash) {
+        throw 'Retried output differs from equivalent input'
+    }
+    Write-Output 'Verified no replacement and retry of failed files only'
+    Invoke-ViewerInput invoke QueueItem1 -w $batch
+    Invoke-ViewerInput invoke RemoveButton -w $batch
+    Assert-BatchText '完成 2 / 2'
+    Invoke-ViewerInput send-keys --target QueueItem1 --via send-input 'ctrl+a' -w $batch
+    Assert-BatchText '已选择'
+    Invoke-ViewerInput send-keys --target QueueItem1 --via send-input 'vk=0x2e' -w $batch
+    Assert-BatchText '准备就绪'
+    Select-BatchFormat '保留原格式'
+    Add-BatchFiles @('a.jpg')
+    Assert-BatchText '完成 0 / 1'
+    Invoke-ViewerInput invoke StartButton -w $batch
+    Assert-BatchText '完成 1 / 1'
+    if ((Get-FileHash -LiteralPath "$out\a-export.jpg").Hash -ne $before[1]) { throw 'Changed original format' }
+    Write-Output 'Verified byte-identical original copy'
+    Invoke-ViewerInput invoke ClearButton -w $batch
+    Assert-BatchText '准备就绪'
+    Select-BatchFormat 'PNG · HDR HLG'
+    Add-BatchFiles @('原图.png')
+    Assert-BatchText '完成 0 / 1'
+    Invoke-ViewerInput invoke StartButton -w $batch
+    Assert-BatchText '完成 1 / 1'
+    $data = [IO.File]::ReadAllBytes("$out\原图-export-3.png")
+    if (![BitConverter]::ToString($data,0,100).Contains('63-49-43-50-09-12-00-01')) { throw 'Missing HLG cICP' }
+    Write-Output 'Verified HLG transfer'
+    Invoke-ViewerInput invoke ClearButton -w $batch
+    Assert-BatchText '准备就绪'
+    Select-BatchFormat 'PNG · SDR 预览'
+    $large = Join-Path $root 'large.png'
+    & ffmpeg -nostdin -v error -n -f lavfi -i 'smptebars=s=4000x3000' -frames:v 1 $large
+    if ($LASTEXITCODE) { throw 'Could not create test image' }
+    $names = 1..32 | ForEach-Object {
+        $null = New-Item -ItemType HardLink -Path (Join-Path $root "large$_.png") -Target $large
+        "large$_.png"
+    }
+    Add-BatchFiles $names
+    Assert-BatchText '完成 0 / 32'
+    Invoke-ViewerInput scroll QueueList --wheel -16 -w $batch
+    Assert-BatchText 'QueueItem16'
+    Invoke-ViewerInput invoke StartButton -w $batch
+    Invoke-ViewerInput invoke CancelButton -w $batch
+    Assert-BatchText '项取消'
+    Assert-BatchText '重试未完成'
+    Invoke-ViewerInput invoke RetryButton -w $batch
+    Start-Sleep -Milliseconds 100
+    Close-Batch
+    Assert-ViewerText 'ViewerFileName Text "原图.png"'
+    Open-Batch
+    Assert-BatchText '尚未添加图片'
+    if (![BatchProbe]::Close($main,$process.Id) -or !$process.WaitForExit(8000)) {
+        throw 'Viewer shutdown left the batch window open'
+    }
+    Close-TestViewer
+    Write-Output 'Verified closing the main window also closed the batch window'
+    if (Get-ChildItem -LiteralPath $out -Force -Filter '*.tmp') { throw 'Temporary file left behind' }
+    if ((Get-ChildItem -LiteralPath $out -Filter 'large*.png').Count -ge 32) { throw 'Close failed to cancel' }
+    if (Compare-Object $before (Get-FileHash -LiteralPath $pq,$gain).Hash) { throw 'Source changed' }
+    Write-Output 'Verified cancellation, cleanup and unchanged sources'
+} finally {
+    $env:HDR_VIEWER_SETTINGS_DIR = $oldSettings
+    if ($process -and !$process.HasExited) {
+        $batch = Get-BatchWindow
+        Close-Batch
+        Close-TestViewer
+    }
+    $full = [IO.Path]::GetFullPath($root)
+    if ([IO.Path]::GetDirectoryName($full) -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
+        [IO.Path]::GetFileName($full) -match '^hdr-batch 测试-[0-9a-f]{32}$') {
+        Remove-Item -LiteralPath $full -Recurse -Force
+    }
+}

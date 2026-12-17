@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apple;
+mod batch;
 #[cfg(test)]
 mod bench;
 mod cache;
@@ -28,7 +29,9 @@ fn main() {
         .theme(WindowTheme::System)
         .client_size(1305.0, 832.0)
         .minimum_client_size(420.0, 320.0);
-    if let Err(error) = App::run_component_with_policy::<viewer::Viewer>(paths, policy) {
+    let result = App::run_component_with_policy::<viewer::Viewer>(paths, policy);
+    batch::shutdown();
+    if let Err(error) = result {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
         use windows::core::HSTRING;
         let message =

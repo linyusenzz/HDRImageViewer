@@ -33,6 +33,33 @@ pub fn pick(owner: isize) -> Result<Vec<PathBuf>, String> {
     pick_image(HWND(owner as *mut _)).map_err(|error| format!("无法选择图片：{error}"))
 }
 
+pub fn pick_directory(owner: isize) -> windows::core::Result<Option<PathBuf>> {
+    use windows::Win32::UI::Shell::{FOS_PATHMUSTEXIST, FOS_PICKFOLDERS};
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(
+            dialog.GetOptions()?
+                | FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_NOCHANGEDIR,
+        )?;
+        dialog.SetTitle(w!("选择输出文件夹"))?;
+        if let Err(error) = dialog.Show(Some(HWND(owner as _))) {
+            return if error.code() == ERROR_CANCELLED.to_hresult() {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.as_ptr().cast()));
+        Ok(Some(path))
+    }
+}
+
 fn pick_image(owner: HWND) -> windows::core::Result<Vec<PathBuf>> {
     let pattern = HSTRING::from(format!("*.{}", EXTENSIONS.join(";*.")));
     // The filter strings live through Show. The shell owns the dialog and

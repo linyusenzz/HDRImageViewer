@@ -1,0 +1,365 @@
+//! Queue state lives on the UI thread. A run takes only the pending paths
+//! and reports index-based changes while adding/removing rows is disabled.
+use crate::{
+    cache::Key,
+    files::{
+        self,
+        actions::{Destination, save_new},
+    },
+    renderer::{Renderer, output::ExportFormat},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    thread,
+};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum State {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Canceled,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "等待",
+            Self::Running => "导出中",
+            Self::Completed => "已完成",
+            Self::Failed => "失败",
+            Self::Canceled => "已取消",
+        }
+    }
+}
+
+pub struct Item {
+    pub source: PathBuf,
+    pub state: State,
+    pub detail: String,
+}
+
+pub struct Change {
+    pub index: usize,
+    pub state: State,
+    pub detail: String,
+}
+
+#[derive(Default)]
+pub struct Counts {
+    pub completed: usize,
+    pub failed: usize,
+    pub canceled: usize,
+    pub pending: usize,
+}
+impl Counts {
+    pub fn finished(&self) -> usize {
+        self.completed + self.failed + self.canceled
+    }
+    pub fn retryable(&self) -> bool {
+        self.failed + self.canceled > 0
+    }
+    fn adjust(&mut self, state: State, delta: isize) {
+        let counter = match state {
+            State::Pending => &mut self.pending,
+            State::Running => return,
+            State::Completed => &mut self.completed,
+            State::Failed => &mut self.failed,
+            State::Canceled => &mut self.canceled,
+        };
+        *counter = counter.saturating_add_signed(delta);
+    }
+}
+#[derive(Default)]
+pub struct Queue {
+    pub items: Vec<Item>,
+    pub counts: Counts,
+}
+
+impl Queue {
+    pub fn add(&mut self, paths: Vec<PathBuf>) {
+        let mut seen: HashSet<_> = self
+            .items
+            .iter()
+            .map(|item| item.source.to_string_lossy().to_lowercase())
+            .collect();
+        for source in files::selection(paths) {
+            if seen.insert(source.to_string_lossy().to_lowercase()) {
+                self.items.push(Item {
+                    source,
+                    state: State::Pending,
+                    detail: "等待导出".into(),
+                });
+                self.counts.pending += 1;
+            }
+        }
+    }
+    pub fn remove(&mut self, indices: &HashSet<usize>) {
+        let mut index = 0;
+        self.items.retain(|item| {
+            let keep = !indices.contains(&index);
+            if !keep {
+                self.counts.adjust(item.state, -1);
+            }
+            index += 1;
+            keep
+        });
+    }
+    pub fn retry(&mut self) {
+        for item in &mut self.items {
+            if matches!(item.state, State::Failed | State::Canceled) {
+                self.counts.adjust(item.state, -1);
+                self.counts.pending += 1;
+                item.state = State::Pending;
+                item.detail = "等待重试".into();
+            }
+        }
+    }
+    pub fn jobs(&self) -> Vec<(usize, PathBuf)> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.state == State::Pending)
+            .map(|(i, v)| (i, v.source.clone()))
+            .collect()
+    }
+    pub fn change(&mut self, value: Change) {
+        let item = &mut self.items[value.index];
+        self.counts.adjust(item.state, -1);
+        self.counts.adjust(value.state, 1);
+        item.state = value.state;
+        item.detail = value.detail;
+    }
+    pub fn finish(&mut self, canceled: bool) {
+        for item in &mut self.items {
+            if matches!(item.state, State::Pending | State::Running) {
+                self.counts.adjust(item.state, -1);
+                item.state = if canceled {
+                    State::Canceled
+                } else {
+                    State::Failed
+                };
+                item.detail = if canceled {
+                    "已取消，未写入文件"
+                } else {
+                    "处理意外中止"
+                }
+                .into();
+                self.counts.adjust(item.state, 1);
+            }
+        }
+    }
+}
+
+/// Walk dropped folders off the UI thread. Skip nested directory reparse
+/// points, hidden and system entries so a junction cannot create a cycle.
+pub fn collect(paths: Vec<PathBuf>, canceled: impl Fn() -> bool) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+    };
+    let mut found = Vec::new();
+    let mut dirs = Vec::new();
+    for path in paths {
+        if canceled() {
+            return Vec::new();
+        }
+        if path.is_dir() {
+            dirs.push(path);
+        } else if files::supported(&path) {
+            found.push(path);
+        }
+    }
+    let mut seen = HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        if canceled() {
+            return Vec::new();
+        }
+        if !seen.insert(dir.to_string_lossy().to_lowercase()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if canceled() {
+                return Vec::new();
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let attr = meta.file_attributes();
+            if attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0 != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+                    dirs.push(entry.path());
+                }
+            } else if meta.is_file() && files::supported(&entry.path()) {
+                found.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+// One reservation cursor per stem/extension, shared by all workers of
+// this run. The final commit still refuses a file created by another app.
+#[derive(Default)]
+struct Names(HashMap<String, u64>);
+impl Names {
+    fn choose(
+        &mut self,
+        dir: &Path,
+        source: &Path,
+        format: Option<ExportFormat>,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<PathBuf, String> {
+        let stem = source
+            .file_stem()
+            .ok_or("源文件缺少名称")?
+            .to_string_lossy();
+        let ext = match format {
+            Some(kind) => kind.extension(),
+            None => source
+                .extension()
+                .and_then(|s| s.to_str())
+                .ok_or("源文件缺少扩展名")?,
+        };
+        let next = self
+            .0
+            .entry(format!("{stem}.{ext}").to_lowercase())
+            .or_default();
+        loop {
+            if canceled() {
+                return Err("已取消".into());
+            }
+            *next += 1;
+            let suffix = if *next == 1 {
+                String::new()
+            } else {
+                format!("-{next}")
+            };
+            let path = dir.join(format!("{stem}-export{suffix}.{ext}"));
+            match fs::symlink_metadata(&path) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Encoder(Option<Renderer>);
+
+impl Encoder {
+    fn export(
+        &mut self,
+        source: PathBuf,
+        path: &Path,
+        format: Option<ExportFormat>,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let key = Key::read(source)?;
+        let bitmap = if let Some(format) = format {
+            if self.0.is_none() {
+                let mut renderer = Renderer::new(1, 1)?;
+                renderer.controls.prefs.filmstrip = false;
+                self.0 = Some(renderer);
+            }
+            let r = self.0.as_mut().unwrap();
+            let prepared = key
+                .prepare(&r.uploader(), None, canceled)?
+                .ok_or("无法加载图片")?;
+            let texture = r.finish(prepared);
+            if format.hdr() && !texture.is_hdr() {
+                return Err("这张图片没有可导出的 HDR 数据".into());
+            }
+            if canceled() {
+                return Err("已取消".into());
+            }
+            r.select(texture);
+            let result = r.output_region(None, format);
+            r.clear();
+            Some(result.map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        save_new(
+            &key,
+            Destination {
+                path: path.to_owned(),
+                format,
+            },
+            bitmap,
+            canceled,
+        )
+    }
+}
+
+pub fn run(
+    jobs: Vec<(usize, PathBuf)>,
+    dir: &Path,
+    format: Option<ExportFormat>,
+    canceled: impl Fn() -> bool + Sync,
+    report: impl Fn(Change) + Sync,
+) {
+    let parallel = jobs.len() > 1 && thread::available_parallelism().is_ok_and(|n| n.get() >= 16);
+    let pending = Mutex::new((jobs.into_iter(), Names::default()));
+    let worker = || {
+        let mut encoder = Encoder::default();
+        while !canceled() {
+            let (index, source, path) = {
+                let mut lock = pending.lock().unwrap();
+                let Some((index, source)) = lock.0.next() else {
+                    break;
+                };
+                let name = lock.1.choose(dir, &source, format, &canceled);
+                (index, source, name)
+            };
+            if canceled() {
+                break;
+            }
+            report(Change {
+                index,
+                state: State::Running,
+                detail: if format.is_some() {
+                    "正在解码并导出…"
+                } else {
+                    "正在复制…"
+                }
+                .into(),
+            });
+            let result =
+                path.and_then(|p| encoder.export(source, &p, format, &canceled).map(|_| p));
+            let (state, detail) = match result {
+                Ok(path) => (State::Completed, path.display().to_string()),
+                Err(_) if canceled() => (State::Canceled, "已取消，未写入文件".to_owned()),
+                Err(e) => (State::Failed, e),
+            };
+            report(Change {
+                index,
+                state,
+                detail,
+            });
+        }
+    };
+    thread::scope(|scope| {
+        if parallel {
+            // If a second worker cannot start, the first drains the entire queue.
+            let _ = thread::Builder::new()
+                .name("batch-2".into())
+                .spawn_scoped(scope, worker);
+        }
+        worker();
+    });
+}
+
+#[cfg(test)]
+mod tests;

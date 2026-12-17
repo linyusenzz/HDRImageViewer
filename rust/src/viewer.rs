@@ -30,6 +30,7 @@ pub enum Action {
     Page(Page),
     Open,
     PlayMotion,
+    Batch,
     Crop,
     File(actions::Command),
     Step(i32),
@@ -87,6 +88,7 @@ pub enum Message {
 #[derive(Default)]
 pub struct Viewer {
     live: live::Live,
+    batch: crate::batch::Handle,
     renderer: Option<Renderer>,
     panel: ElementRef<SwapChainPanel>,
     canvas: ElementRef<Border>,
@@ -563,6 +565,7 @@ impl Viewer {
             }
             Message::Action(Action::PlayMotion) => self.toggle_live(ctx)?,
             Message::Action(Action::Escape) if self.live.active() => self.stop_live()?,
+            Message::Action(Action::Batch) => self.batch.open(ctx)?,
             Message::Action(Action::Open) => {
                 self.stop_live()?;
                 if !ctx
@@ -935,18 +938,23 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
     }
 }
 
+pub(crate) fn window_visuals() -> WindowVisuals {
+    let mut visuals = WindowVisuals::new().backdrop(SystemBackdrop::Mica);
+    if let Ok(exe) = std::env::current_exe() {
+        let icon = exe.with_file_name("AppIcon.ico");
+        if icon.is_file() {
+            visuals = visuals.icon(icon.to_string_lossy().as_ref());
+        }
+    }
+    visuals
+}
+
 impl Component for Viewer {
     type Input = Vec<PathBuf>;
     type Message = Message;
 
     fn create(path: &Self::Input, ctx: &ComponentContext<Self>) -> Self {
-        let mut visuals = WindowVisuals::new().backdrop(SystemBackdrop::Mica);
-        if let Ok(exe) = std::env::current_exe() {
-            let icon = exe.with_file_name("AppIcon.ico");
-            if icon.is_file() {
-                visuals = visuals.icon(icon.to_string_lossy().as_ref());
-            }
-        }
+        let visuals = window_visuals();
         let navigation = navigation::Navigation::default();
         let observer = ctx.sender();
         _ = ctx.run_window(move |window| {

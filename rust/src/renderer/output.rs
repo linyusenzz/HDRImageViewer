@@ -190,6 +190,47 @@ impl Renderer {
 mod tests {
     use super::*;
     #[test]
+    fn bt2020_primary_exports_preserve_black_channels() {
+        let mut r = Renderer::new(3, 1).unwrap();
+        for transfer in [16, 18] {
+            let pixels = vec![42000, 0, 0, 65535, 0, 42000, 0, 65535, 0, 0, 42000, 65535];
+            r.load(&Image {
+                width: 3,
+                height: 1,
+                pixels: Pixels::Encoded16(pixels, crate::color::Color::cicp(9, transfer)),
+            })
+            .unwrap();
+            for target in [
+                ExportFormat::Pq,
+                ExportFormat::Hlg(600),
+                ExportFormat::Hlg(1000),
+            ] {
+                let out = r.output_region(None, target).unwrap();
+                let crop = r.output_region(Some([1, 0, 2, 1]), target).unwrap();
+                assert_eq!(&out.pixels[8..], &crop.pixels);
+                for (index, pixel) in out.pixels.as_chunks::<8>().0.iter().enumerate() {
+                    for (channel, pair) in pixel[..6].as_chunks::<2>().0.iter().enumerate() {
+                        let code = u16::from_le_bytes(*pair);
+                        if channel != index {
+                            assert_eq!(
+                                code, 0,
+                                "{transfer} -> {target:?}, pixel {index}, channel {channel}"
+                            );
+                        } else if matches!(
+                            (transfer, target),
+                            (16, ExportFormat::Pq) | (18, ExportFormat::Hlg(1000))
+                        ) {
+                            assert!(code.abs_diff(42000) <= 1, "roundtrip: {code}");
+                        } else {
+                            assert!(code > 10000);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hlg_peak_matches_reference_gamma_and_clips_at_selected_luminance() {
         let mut r = Renderer::new(8, 1).unwrap();
         let nits = [0., 1., 80., 203., 400., 600., 1000., 2000.];

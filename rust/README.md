@@ -19,6 +19,8 @@
 
 在图片上右键或按 Shift+F10 可打开文件菜单。Ctrl+C 复制图像，Ctrl+Shift+C 复制路径，Ctrl+E 在资源管理器显示文件。Delete 需要确认后才调用系统删除，是否进入回收站取决于存储位置。Ctrl+S 可另存原文件副本，或转换格式并按原始尺寸导出。SDR 可选 8 位 sRGB PNG、JPEG 或 16 位 sRGB TIFF。PNG 和 TIFF 保留透明度，JPEG 将透明区域合成到黑底。HDR 图片还可导出不透明的 16 位 BT.2020 PQ 或 HLG PNG，HLG 参考峰值可在 400 到 1000 尼特之间调节，默认 1000 尼特。整图和裁剪共用输出选项。转换格式后不保留增益图及原始元数据，也不包含热图、分隔线和当前视图的缩放效果。
 
+在「更多选项」中打开「批量导出」。可以多选图片，或把图片和文件夹拖入独立窗口。选好格式和输出目录，点击「开始导出」。支持 SDR PNG、JPEG、16 位 SDR TIFF、HDR PQ 和 HLG PNG（固定 1000 尼特）以及原文件副本。导出为 HDR 需要源图有 HDR 数据。同名文件自动编号，失败不影响后续文件。取消或关闭批量窗口时保留已完成的文件，窗口仍打开时可点「重试未完成」。Ctrl 或 Shift 配合点击可多选，Ctrl+A 全选，Delete 只从队列中移除。
+
 点击标题栏的「裁剪」后，拖动选区或八个手柄可移动和调整裁剪框。按 Esc 取消，选择「另存为」导出选区，原图不变。窄窗口下部分命令收进「更多选项」，裁剪控件显示在图片下方。
 
 按 **I** 显示或隐藏信息栏。选择「详情」可查文件、解码器、HDR 信号、拍摄参数及显示设置。拍摄参数按需读取，受系统安装的元数据组件影响。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
@@ -32,7 +34,7 @@
 - 仓库包含预编译的着色器。修改 `shaders/Export.hlsl`、`shaders/Heif.hlsl` 或共享 `Rendering/Shaders/GainMap.hlsl` 后，使用 `.\rust\build.ps1 -CompileShader` 重新生成 HEIF、增益图和 HDR 导出着色器。共享顶点和基础图像着色器沿用 `eng/CompileShaders.ps1`。
 - 这是一份本地开发构建。编解码器的来源及许可见[项目声明](../THIRD_PARTY_NOTICES.md)。
 
-滚轮输入通过 Windows App SDK 的 [InputPointerSource](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.input.inputpointersource) 事件获取。绑定针对当前单窗口查看器，新增多窗口时需按窗口选择对应的 ContentIsland。
+滚轮输入通过 Windows App SDK 的 [InputPointerSource](https://learn.microsoft.com/en-us/windows/windows-app-sdk/api/winrt/microsoft.ui.input.inputpointersource) 事件获取。主窗口在启动时绑定查看画布的 ContentIsland。后续打开的批量导出窗口使用自己的列表滚动。
 
 ## 图像路径和边界
 

@@ -190,7 +190,7 @@ pub fn choose_destination(
 
 // GPU readback is RGBA16 little-endian. Stream RGB48 in PNG network byte
 // order with one row of scratch space instead of a second full-size image.
-fn write_hdr(output: &mut fs::File, image: Bitmap) -> Result<(), png::EncodingError> {
+fn write_hdr(output: &mut impl Write, image: Bitmap) -> Result<(), png::EncodingError> {
     let mut writer = io::BufWriter::new(output);
     let mut encoder = png::Encoder::new(&mut writer, image.width, image.height);
     encoder.set_color(png::ColorType::Rgb);
@@ -222,13 +222,13 @@ fn write_hdr(output: &mut fs::File, image: Bitmap) -> Result<(), png::EncodingEr
     Ok(())
 }
 
-fn write_image(output: &mut fs::File, image: Bitmap) -> Result<(), String> {
+fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
     if image.format.hdr() {
         return write_hdr(output, image).map_err(|e| e.to_string());
     }
     // The WinRT encoder owns the compressed stream. Drain it in bounded
     // chunks instead of allocating two additional whole-file buffers.
-    fn write_sdr(output: &mut fs::File, image: Bitmap) -> WinResult<()> {
+    fn write_sdr(output: &mut impl Write, image: Bitmap) -> WinResult<()> {
         let _apt = Apartment::enter()?;
         let stream = encode(image)?;
         let mut remaining = stream.Size()?;
@@ -260,6 +260,56 @@ fn write_image(output: &mut fs::File, image: Bitmap) -> Result<(), String> {
 // A failed encode leaves the destination and source untouched. The save
 // dialog already confirmed replacement of an existing destination.
 pub fn save(key: &Key, dest: Destination, image: Option<Bitmap>) -> Result<(), String> {
+    save_inner(key, dest, image, Commit::Replace)
+}
+
+// The ordinary save picker confirms replacement. Batch files may never
+// replace a name, including one created while the encoder was working.
+enum Commit<'a> {
+    Replace,
+    New(&'a dyn Fn() -> bool),
+}
+impl Commit<'_> {
+    fn check(&self) -> io::Result<()> {
+        if let Self::New(cancelled) = self
+            && cancelled()
+        {
+            return Err(io::Error::other("已取消导出"));
+        }
+        Ok(())
+    }
+}
+
+struct CheckedOutput<'a> {
+    file: fs::File,
+    mode: Commit<'a>,
+}
+impl Write for CheckedOutput<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.mode.check()?;
+        self.file.write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub fn save_new(
+    key: &Key,
+    dest: Destination,
+    image: Option<Bitmap>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    save_inner(key, dest, image, Commit::New(cancelled))
+}
+
+fn save_inner(
+    key: &Key,
+    dest: Destination,
+    image: Option<Bitmap>,
+    mode: Commit<'_>,
+) -> Result<(), String> {
+    mode.check().map_err(|e| e.to_string())?;
     unchanged(key)?;
     let path = dest.path;
     if dest.format != image.as_ref().map(|b| b.format) {
@@ -295,7 +345,10 @@ pub fn save(key: &Key, dest: Destination, image: Option<Bitmap>) -> Result<(), S
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut output = fs::File::create_new(&temp).map_err(|e| e.to_string())?;
+    let mut output = CheckedOutput {
+        file: fs::File::create_new(&temp).map_err(|e| e.to_string())?,
+        mode,
+    };
     let result = (|| {
         if let Some(data) = image {
             write_image(&mut output, data)?;
@@ -306,10 +359,22 @@ pub fn save(key: &Key, dest: Destination, image: Option<Bitmap>) -> Result<(), S
                 return Err("复制期间源文件大小发生变化".into());
             }
         }
-        output.sync_all().map_err(|e| e.to_string())?;
-        drop(output);
+        output.mode.check().map_err(|e| e.to_string())?;
+        output.file.sync_all().map_err(|e| e.to_string())?;
+        drop(output.file);
         unchanged(key)?;
-        fs::rename(&temp, &path).map_err(|e| e.to_string())
+        output.mode.check().map_err(|e| e.to_string())?;
+        match output.mode {
+            Commit::Replace => fs::rename(&temp, &path).map_err(|e| e.to_string()),
+            // Same directory, without MOVEFILE_REPLACE_EXISTING.
+            Commit::New(_) => unsafe {
+                windows::Win32::Storage::FileSystem::MoveFileW(
+                    &HSTRING::from(temp.as_path()),
+                    &HSTRING::from(path.as_path()),
+                )
+                .map_err(|e| e.to_string())
+            },
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);

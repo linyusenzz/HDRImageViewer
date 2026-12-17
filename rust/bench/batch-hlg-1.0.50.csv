@@ -1,0 +1,5 @@
+"Build","Round","Format","Count","ElapsedMs","PeakWorkingSetMiB","OutputBytes"
+"official","1","HLG","16","3577","1179.43","29634288"
+"rust","1","HLG","16","918.37","926.32","5815280"
+"rust","2","HLG","16","824.81","1004.22","5815280"
+"official","2","HLG","16","3425.64","1166.38","29634288"

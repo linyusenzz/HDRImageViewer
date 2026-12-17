@@ -33,6 +33,21 @@ float3 EncodeSrgb(float3 rgb)
         step(0.0031308, rgb));
 }
 
+// The export target already uses BT.2020 primaries. Going through scRGB
+// and back with rounded matrices leaks saturated colors into black channels.
+// The HLG source reference is always 1000 nits, independent of the output.
+float3 DecodeBt2020Hdr(float3 value)
+{
+    if (SourceEncoding.x > 3.5)
+        return value * ViewModeParams.z;
+    if (SourceEncoding.x > 2.5)
+        return PqToSceneLinear(value);
+    float3 scene = max(HlgToSceneLinear(value), 0.0);
+    float luma = dot(scene, GetHlgLumaWeights(SourceEncoding.y));
+    const float peak = 1000.0 / 80.0;
+    return scene * pow(max(luma, 0.000001), CalculateHlgSystemGamma(peak) - 1.0) * peak;
+}
+
 float4 ExportPSMain(VertexOutput input) : SV_TARGET
 {
     // Render one source pixel per destination pixel without resampling codes.
@@ -41,6 +56,12 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
     float2 uv = ComputeRawImageUv(input.TexCoord);
     float4 rgba = DecodeStorage(PrimaryTexture.Load(int3(uv * float2(width, height), 0)));
     float alpha = rgba.a;
+    [branch] if (ViewerTools.z > 1.5 && ViewerTools.z < 3.5 && GainMapControl.x < 0.5
+        && SourceEncoding.y > 1.5 && SourceEncoding.y < 2.5 && SourceEncoding.x > 1.5)
+    {
+        float3 scene = DecodeBt2020Hdr(rgba.rgb) * alpha;
+        return float4(ViewerTools.z > 2.5 ? EncodeHlg(scene) : EncodePq(scene), 1.0);
+    }
     float3 color;
     [branch] if (GainMapControl.x > 0.5)
     {

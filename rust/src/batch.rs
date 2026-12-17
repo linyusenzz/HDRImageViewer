@@ -1,0 +1,377 @@
+//! One batch window per viewer. The viewer owns its registration and
+//! closes the window on shutdown. Closing just the queue leaves the viewer open.
+mod queue;
+mod view;
+
+use crate::{files, renderer::output::ExportFormat, settings::Preferences, viewer::Viewer};
+use queue::{Change, Queue};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    path::PathBuf,
+    rc::{Rc, Weak},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+use windows_reactor::*;
+
+const TITLE: &str = "批量导出";
+
+#[derive(Default)]
+pub struct Handle(Rc<Registration>);
+#[derive(Clone)]
+struct Owner(Weak<Registration>);
+#[derive(Default)]
+struct Registration {
+    opening: Cell<bool>,
+    sender: RefCell<Option<LocalSender<Message>>>,
+}
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            _ = sender.send(Message::Close);
+        }
+    }
+}
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Handle {
+    pub fn open(&self, ctx: &ComponentContext<Viewer>) -> Result<(), String> {
+        if self.0.opening.get() || self.send(Message::Activate) {
+            return Ok(());
+        }
+        self.0.opening.set(true);
+        let policy = WindowPolicy::new()
+            .title(TITLE)
+            .client_size(880., 720.)
+            .minimum_client_size(710., 440.);
+        if !ctx.open_window_with_policy::<Batch>(Owner(Rc::downgrade(&self.0)), policy) {
+            self.0.opening.set(false);
+            return Err("无法打开批量导出窗口".into());
+        }
+        Ok(())
+    }
+    fn send(&self, msg: Message) -> bool {
+        self.0
+            .sender
+            .borrow()
+            .as_ref()
+            .is_some_and(|sender| sender.send(msg))
+    }
+    pub fn theme(&self, theme: WindowTheme) {
+        _ = self.send(Message::Theme(theme));
+    }
+}
+
+// An export can still be inside a native decoder when the window closes.
+// Signal cancellation immediately, then join retired workers only after
+// the last window exits so partial output can be removed off the UI thread.
+thread_local! {
+    static RETIRED: RefCell<Vec<JoinHandle<()>>> = const { RefCell::new(Vec::new()) };
+}
+pub fn shutdown() {
+    RETIRED.with(|list| {
+        for handle in list.take() {
+            _ = handle.join();
+        }
+    });
+}
+
+struct Run {
+    cancel: Arc<AtomicBool>,
+    events: Arc<Mutex<Vec<Change>>>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            RETIRED.with_borrow_mut(|list| {
+                list.retain(|thread| !thread.is_finished());
+                list.push(handle);
+            });
+        }
+    }
+}
+
+struct Batch {
+    queue: Queue,
+    run: Option<Run>,
+    scan: Option<ComponentTask>,
+    directory: Option<PathBuf>,
+    format: usize,
+    selected: HashSet<usize>,
+    anchor: Option<usize>,
+    scroll: ElementRef<ScrollView>,
+    _observer: Option<ElementObservation>,
+    metrics: ScrollViewMetrics,
+    notice: Option<String>,
+    visuals: WindowVisuals,
+    theme: WindowTheme,
+    scheme: ColorScheme,
+    owner: Owner,
+}
+impl Drop for Batch {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.0.upgrade() {
+            owner.sender.take();
+        }
+        if let Some(task) = self.scan.take() {
+            task.cancel();
+        }
+    }
+}
+enum Message {
+    Close,
+    Activate,
+    Theme(WindowTheme),
+    Scheme(ColorScheme),
+    Add,
+    Added(Result<Vec<PathBuf>, String>),
+    Drop(Vec<PathBuf>),
+    Scanned(Vec<PathBuf>),
+    Folder,
+    Picked(Result<Option<PathBuf>, String>),
+    Select(usize, bool, bool),
+    SelectAll,
+    Remove,
+    Clear,
+    Metrics(ScrollViewMetrics),
+    Format(Option<usize>),
+    Start,
+    Retry,
+    Cancel,
+    Progress,
+    Done(bool),
+}
+
+const FORMATS: &[(&str, Option<ExportFormat>)] = &[
+    ("PNG · SDR 预览", Some(ExportFormat::Png)),
+    ("JPEG · SDR 预览", Some(ExportFormat::Jpeg)),
+    ("PNG · HDR PQ", Some(ExportFormat::Pq)),
+    ("PNG · HDR HLG", Some(ExportFormat::Hlg(1000))),
+    ("TIFF · 16 位 SDR", Some(ExportFormat::Tiff)),
+    ("保留原格式", None),
+];
+
+impl Batch {
+    fn busy(&self) -> bool {
+        self.scan.is_some() || self.run.is_some()
+    }
+    fn change_selection(&mut self, index: usize, ctrl: bool, shift: bool) {
+        if index >= self.queue.items.len() {
+            return;
+        }
+        if !ctrl {
+            self.selected.clear();
+        }
+        if shift {
+            let start = *self.anchor.get_or_insert(index);
+            self.selected.extend(start.min(index)..=start.max(index));
+        } else {
+            if !self.selected.insert(index) {
+                self.selected.remove(&index);
+            }
+            self.anchor = Some(index);
+        }
+    }
+    fn add(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            self.notice = Some("没有找到支持的图片".into());
+            return;
+        }
+        self.notice = None;
+        self.queue.add(paths);
+    }
+    fn start(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        let dir = self.directory.clone().ok_or("请先选择输出文件夹。")?;
+        let jobs = self.queue.jobs();
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let format = FORMATS[self.format].1;
+        let notify = ctx.completion();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let pending = events.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let worker = thread::Builder::new()
+            .name("batch".into())
+            .spawn(move || {
+                let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    queue::run(
+                        jobs,
+                        &dir,
+                        format,
+                        || stop.load(Ordering::Acquire),
+                        |change| {
+                            let first = {
+                                let mut events = pending.lock().unwrap();
+                                events.push(change);
+                                events.len() == 1
+                            };
+                            if first && !notify.clone().complete(Message::Progress) {
+                                stop.store(true, Ordering::Release);
+                            }
+                        },
+                    );
+                }));
+                _ = notify.complete(Message::Done(status.is_ok()));
+            })
+            .map_err(|e| e.to_string())?;
+        self.run = Some(Run {
+            cancel,
+            events,
+            thread: Some(worker),
+        });
+        self.notice = None;
+        Ok(())
+    }
+    fn drain(&mut self) {
+        if let Some(run) = &self.run {
+            let batch = std::mem::take(&mut *run.events.lock().unwrap());
+            for change in batch {
+                self.queue.change(change);
+            }
+        }
+    }
+    fn handle(&mut self, msg: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        match msg {
+            Message::Close => {
+                self.run.take();
+                _ = ctx.close_window();
+            }
+            Message::Activate => {
+                _ = ctx.activate_window();
+            }
+            Message::Scheme(s) => self.scheme = s,
+            Message::Theme(t) => self.theme = t,
+            Message::Metrics(v) => self.metrics = v,
+            Message::Select(i, ctrl, shift) => self.change_selection(i, ctrl, shift),
+            Message::SelectAll => self.selected = (0..self.queue.items.len()).collect(),
+            Message::Progress => self.drain(),
+            Message::Done(success) => {
+                self.drain();
+                if let Some(run) = self.run.take() {
+                    self.queue.finish(run.cancel.load(Ordering::Acquire));
+                    if !success {
+                        self.notice = Some("批量导出中断，可重试未完成的文件。".into());
+                    }
+                }
+            }
+            Message::Cancel => {
+                if let Some(run) = &self.run {
+                    run.cancel.store(true, Ordering::Release);
+                }
+            }
+            Message::Scanned(paths) => {
+                if self.scan.take().is_some() {
+                    self.add(paths);
+                }
+            }
+            _ if self.busy() => {}
+            Message::Add => {
+                if !ctx.run_window(|window| Message::Added(files::pick(window.as_raw() as isize))) {
+                    return Err("无法打开文件选择器".into());
+                }
+            }
+            Message::Added(paths) => {
+                let paths = paths?;
+                if !paths.is_empty() {
+                    self.add(paths);
+                }
+            }
+            Message::Folder => {
+                if !ctx.run_window(|window| {
+                    Message::Picked(
+                        files::pick_directory(window.as_raw() as isize).map_err(|e| e.to_string()),
+                    )
+                }) {
+                    return Err("无法选择输出文件夹".into());
+                }
+            }
+            Message::Picked(dir) => {
+                if let Some(dir) = dir? {
+                    self.directory = Some(dir);
+                    self.notice = None;
+                }
+            }
+            Message::Drop(paths) => {
+                self.scan = Some(ctx.spawn_background(move |cancel| {
+                    Message::Scanned(queue::collect(paths, || cancel.is_cancelled()))
+                }));
+            }
+            Message::Clear | Message::Remove => {
+                if matches!(msg, Message::Clear) {
+                    self.queue = Queue::default();
+                } else {
+                    self.queue.remove(&self.selected);
+                }
+                self.anchor = None;
+                self.selected.clear();
+                self.notice = None;
+            }
+            Message::Format(index) => {
+                if let Some(index) = index.filter(|&v| v < FORMATS.len()) {
+                    self.format = index;
+                }
+            }
+            Message::Start | Message::Retry => {
+                if matches!(msg, Message::Retry) {
+                    self.queue.retry();
+                }
+                self.start(ctx)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Component for Batch {
+    type Input = Owner;
+    type Message = Message;
+    fn create(owner: &Owner, ctx: &ComponentContext<Self>) -> Self {
+        if let Some(registration) = owner.0.upgrade() {
+            registration.opening.set(false);
+            *registration.sender.borrow_mut() = Some(ctx.sender());
+        } else {
+            _ = ctx.close_window();
+        }
+        let scroll = ElementRef::new();
+        let sender = ctx.sender();
+        let observer = scroll.observe_view(move |v| {
+            _ = sender.send(Message::Metrics(v));
+        });
+        Self {
+            queue: Queue::default(),
+            run: None,
+            scan: None,
+            directory: None,
+            format: 0,
+            selected: HashSet::new(),
+            anchor: None,
+            scroll,
+            _observer: Some(observer),
+            metrics: Default::default(),
+            notice: None,
+            visuals: crate::viewer::window_visuals(),
+            theme: Preferences::load().theme,
+            scheme: Default::default(),
+            owner: owner.clone(),
+        }
+    }
+    fn update(&mut self, msg: Message, ctx: &ComponentContext<Self>) {
+        if let Err(e) = self.handle(msg, ctx) {
+            self.notice = Some(e);
+        }
+    }
+    fn view(&self, _: &Owner, ctx: &mut ViewContext<Self>) -> View {
+        self.window(ctx)
+    }
+}

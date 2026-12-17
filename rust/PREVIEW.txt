@@ -7,8 +7,9 @@ HDR 图片查看器 · Rust 预览版
 有「动态」标记的照片可按空格键播放和停止，默认静音。视频按 SDR 显示，依赖 Windows 媒体解码器。
 点击「更多选项」进入设置或关于。配置保存在 %LOCALAPPDATA%\HDRImageViewer.Rust，不改正式版设置。
 Ctrl+S 可另存原文件副本，或转换为 SDR PNG、JPEG、16 位 TIFF 和 HDR PNG（BT.2020 PQ 或 HLG）。HLG 峰值范围为 400 到 1000 尼特。
+「更多选项」里的「批量导出」支持多选或拖入文件夹，遇到重名自动编号。取消后可重试未完成的项目。批量 HLG 使用 1000 尼特。
 SDR PNG 和 TIFF 支持透明度，其他导出格式不保留透明度。转换格式会丢失增益图和原始元数据。
 Delete 确认后删除原文件，能否恢复取决于所在位置。测试请用副本。
 
-此预览版暂未包含正式版的全部功能。批量导出、多格式 HDR 编码和多语言等仍有缺口。
+此预览版暂未包含正式版的全部功能。增益图编码、更多单层 HDR 格式和多语言等仍有缺口。
 项目及第三方声明见 LICENSE、THIRD_PARTY_NOTICES.md、encoders\x64\licenses 和 rust-licenses。

@@ -196,6 +196,9 @@ impl Viewer {
                 MenuItem::item("save", "另存为 (Ctrl+S)"),
             ]);
         }
+        if !cropping {
+            overflow.push(MenuItem::item("batch", "批量导出"));
+        }
         if !compact {
             primary.push(
                 Border::new()
@@ -257,6 +260,7 @@ impl Viewer {
                         overflow,
                         ctx.callback(|key: windows_reactor::Key| {
                             Message::Action(match key.as_str().unwrap_or_default() {
+                                "batch" => Action::Batch,
                                 "settings" => Action::Page(Page::Settings),
                                 "about" => Action::Page(Page::About),
                                 "crop" => Action::Crop,

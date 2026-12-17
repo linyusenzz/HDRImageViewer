@@ -93,6 +93,9 @@ impl Viewer {
         if !p.loading.preload {
             self.cache = Cache::default()
         }
+        if p.theme != self.controls.prefs.theme {
+            self.batch.theme(p.theme);
+        }
         self.controls.prefs = p;
         p.save().map_err(|e| format!("保存设置失败。{e}"))
     }

@@ -213,6 +213,7 @@ try {
     Assert-ViewerText 'ZoomSlider' -Absent
     Assert-ViewerText 'ZoomOutButton' -Absent
     Invoke-ViewerInput invoke ViewerMoreButton
+    Assert-ViewerText 'MenuItem "批量导出"'
     Assert-ViewerText 'MenuItem "裁剪"'
     Invoke-ViewerInput invoke '裁剪' --type MenuItem
     Assert-ViewerText 'ApplyCropButton'
