@@ -11,10 +11,10 @@
 .\rust\target\release\hdr-image-viewer.exe
 ```
 
-指定 Cargo 目标目录时以脚本输出的路径为准。可将图片路径作为第一个参数传入，也可以拖入文件或按 Ctrl+O。左右方向键或 Page Up / Page Down 翻图，+ 和 - 缩放，放大后按住左键平移。双击图片或按 0 适应窗口，倍数相对于适应窗口的尺寸。
+指定 Cargo 目标目录时以脚本输出的路径为准。可将图片路径作为第一个参数传入，也可以拖入文件或按 Ctrl+O。左右方向键或 Page Up / Page Down 翻图，+ 和 - 缩放，放大后按住左键平移。双击图片或按 0 适应窗口，倍数相对于适应窗口的尺寸。打开带增益图的图片时，按 **G** 或点击底部的模式按钮，依次切换 HDR、SDR 和增益图。
 
 - HEIF、HEIC 和 AVIF 使用现有的 `external/encoders/x64` 解码组件。缺少时按照[编解码器说明](../docs/CODEC_UPGRADE_2026-10.md)恢复。仅测试 WIC 或 Radiance 可使用 `-SkipCodecs` 跳过复制。运行时保留 EXE 旁的 `encoders/x64` 目录。
-- 仓库包含预编译的着色器。修改 `shaders/Heif.hlsl` 或共享 `Rendering/Shaders/GainMap.hlsl` 后，使用 `.\rust\build.ps1 -CompileShader` 重新生成 HEIF 着色器。共享顶点和基础图像着色器沿用 `eng/CompileShaders.ps1`。
+- 仓库包含预编译的着色器。修改 `shaders/Heif.hlsl` 或共享 `Rendering/Shaders/GainMap.hlsl` 后，使用 `.\rust\build.ps1 -CompileShader` 重新生成 HEIF 和增益图着色器。共享顶点和基础图像着色器沿用 `eng/CompileShaders.ps1`。
 - 这是一份本地开发构建。编解码器的来源及许可见[项目声明](../THIRD_PARTY_NOTICES.md)。
 
 ## 图像路径和边界
@@ -23,8 +23,10 @@
 2. D3D11 从原生缓冲直接初始化不可变纹理。上传仍需 CPU 到 GPU 的传输。应用无需额外分配一份 CPU 全图和一份 CPU 预览图。纹理创建完成后即可释放原生图像。
 3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩小时按线性光和透明度做面积平均，极端缩小时每个目标像素最多采样 8 × 8 个点。放大和平移复用同一张全尺寸纹理。
 4. 普通 JPEG、PNG、BMP、TIFF 和 GIF 走 WIC SDR 路径，动图只读首帧。JPEG XR 通过 WIC 转到浮点，Radiance RGBE / XYZE 由 Rust 解码。
+5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
+6. 后台按翻图方向优先预加载相邻图片，最多保留前后各一张。缓存按路径、文件大小和修改时间校验，跳过隐藏、脱机和标有按需下载属性的条目。相邻纹理的预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
 
-尚未合成增益图，Ultra HDR JPEG 和带增益图的 HEIF / AVIF 只显示主图。尚未迁移显示器自适应映射、完整 ICC 支持、动态照片、JXL、EXR、缩略图带和导出。当前以 scRGB 1.0 对应 80 nit、HLG 参考峰值 1000 nit 处理，未校准物理显示器。
+目前优先显示 PQ / HLG 主图。暂不处理 Apple 私有增益图，无法解析增益图时保留主图。HEIF 增益图的备用色域暂按 Display P3 处理，JPEG 的 ICC 识别仅覆盖部分常见配置。尚未迁移显示器自适应映射、完整 ICC 支持、动态照片、JXL、EXR、缩略图带和导出。当前以 scRGB 1.0 对应 80 nit、HLG 参考峰值 1000 nit 处理，未校准物理显示器。
 
 ## 验证
 
@@ -33,12 +35,25 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml
 cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Cargo.toml -- -D warnings
 ```
 
-默认测试包括 D3D11 纹理回读、PQ 和 HLG 的亮度、线性光缩小、文件导航和解码边界。可选测试使用本地图片。性能测试接受分号分隔的任意支持格式路径，原生缓冲生命周期测试另需名为 `pq.avif` 和 `hlg-test.heic` 的两张 BT.2020 10 位不透明测试图。
+默认测试包括 D3D11 纹理回读、增益图三种模式、PQ 和 HLG 亮度、线性光缩小、文件导航、缓存预算和解码边界。下列可选测试需要本地样图。缓存测试用两张按文件名自然排序时相邻的 BT.2020 10 位不透明测试图。单独运行 `bench::decode_and_upload` 时可以将 `HDR_VIEWER_BENCH_INPUT` 设为分号分隔的其他图片路径。
 
 ```powershell
 $env:HDR_VIEWER_HEIF_SAMPLES = (Resolve-Path '.\test\heif').Path
 $env:HDR_VIEWER_BENCH_INPUT = "$env:HDR_VIEWER_HEIF_SAMPLES\pq.avif;$env:HDR_VIEWER_HEIF_SAMPLES\hlg-test.heic"
-cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --ignored --nocapture --test-threads=1
+cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml bench:: -- --ignored --nocapture --test-threads=1
+cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml native_planes -- --ignored
+```
+
+增益图测试使用 C# 集成测试生成的 `codecs` 目录，其中四张 HEIF 系列样图已有对应的 libultrahdr 浮点参考文件。以下命令为另外三张 JPEG 生成同样格式的参考文件。测试按集成测试的采样网格回读 scRGB 帧，分别换算至线性 Display P3 和 BT.2020，对照阈值为相对均方根误差 2.5%。本机 7 张样图结果为 0.176% 至 0.459%。
+
+```powershell
+$env:HDR_VIEWER_GAIN_SAMPLES = (Resolve-Path '.\artifacts\integration-1.0.50\codecs').Path
+foreach ($name in 'ultrahdr-Rgb.jpg', 'ultrahdr-Monochrome.jpg', 'alternate.jpg') {
+    $jpeg = Join-Path $env:HDR_VIEWER_GAIN_SAMPLES $name
+    & .\external\encoders\x64\ultrahdr_app.exe -m 1 -j $jpeg -o 0 -O 4 -z "$jpeg.reference.raw"
+    if ($LASTEXITCODE -ne 0) { throw "生成参考文件失败 $jpeg" }
+}
+cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml gpu_gain_reconstruction -- --ignored --nocapture
 ```
 
 ### 本机对照结果
@@ -51,3 +66,9 @@ Ryzen 7 9850X3D、RTX 5080，两张 4000 × 3000 合成测试图，每种预热 
 | HEIC HLG | 164.89 ms | 159.72 ms | 149.43 ms |
 
 C# 预览路径每次累计分配约 145.65 MiB 托管内存，其中两份像素数组合计约 145.55 MiB。新路径省去这两份数组，全尺寸 RGBA16 纹理的理论数据量则从 54 MiB 增至 91.55 MiB。数字没有计入驱动暂存、行对齐、缓存和其他纹理，不能用来推算整机峰值内存或完整首帧加速比。
+
+### 相邻纹理缓存
+
+在同一台电脑上用上述两张图片往返切换，预热 3 轮后记录 30 次缓存命中。两次独立运行中，从枚举文件夹、核对文件信息到切换纹理的 CPU 耗时中位数分别为 **0.150 ms 和 0.171 ms**，额外保留一张 91.55 MiB 的纹理。同期重新解码并提交纹理的中位数为 AVIF 102.64–103.47 ms、HEIC 145.52–148.76 ms。
+
+缓存将解码和上传提前到后台。若翻得快于解码速度，仍可能需要等待。目录规模和存储速度也会影响切换时间。上述测量不含 Reactor 消息调度、绘制、垂直同步和屏幕刷新。

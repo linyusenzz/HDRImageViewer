@@ -13,6 +13,7 @@ use windows::{
 const VERTEX_SHADER: &[u8] = include_bytes!("../../Rendering/Shaders/GainMap.VS.cso");
 const PIXEL_SHADER: &[u8] = include_bytes!("../../Rendering/Shaders/BaseImage.PS.cso");
 const HEIF_SHADER: &[u8] = include_bytes!("../shaders/Heif.PS.cso");
+const GAIN_SHADER: &[u8] = include_bytes!("../shaders/Gain.PS.cso");
 const SURFACE: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
     Count: 1,
@@ -37,6 +38,7 @@ struct Constants {
 #[derive(Clone, Copy)]
 enum Encoding {
     Srgb,
+    Codes,
     ScRgb,
     Heif {
         bits: u32,
@@ -45,11 +47,67 @@ enum Encoding {
     },
 }
 
-struct Texture {
+impl Encoding {
+    fn multiplier(self) -> f32 {
+        match self {
+            Self::Heif { bits, .. } if bits > 8 => 65535.0 / ((1u32 << bits) - 1) as f32,
+            _ => 1.0,
+        }
+    }
+}
+
+struct Recovery {
+    view: ID3D11ShaderResourceView,
+    multiplier: f32,
+    meta: crate::gain::Metadata,
+}
+
+pub struct Texture {
     view: ID3D11ShaderResourceView,
     width: f32,
     height: f32,
     encoding: Encoding,
+    gain: Option<Recovery>,
+    pub bytes: u64,
+}
+
+impl Texture {
+    pub fn info(&self) -> String {
+        let format = if self.gain.is_some() {
+            "增益图".into()
+        } else {
+            match self.encoding {
+                Encoding::ScRgb => "线性 scRGB".into(),
+                Encoding::Heif { bits, transfer, .. } => {
+                    let kind = if transfer == 3.0 {
+                        "PQ"
+                    } else if transfer == 2.0 {
+                        "HLG"
+                    } else {
+                        "SDR"
+                    };
+                    format!("{bits} bit · {kind}")
+                }
+                _ => "SDR".into(),
+            }
+        };
+        format!("{} × {}   ·   {format}", self.width, self.height)
+    }
+
+    pub fn has_gain(&self) -> bool {
+        self.gain.is_some()
+    }
+}
+
+// D3D11 devices are free-threaded. Only the render thread touches the
+// immediate context. Background mip generation uses a private command list.
+#[derive(Clone)]
+pub struct Uploader {
+    device: ID3D11Device,
+}
+pub struct Prepared {
+    texture: Texture,
+    commands: Option<ID3D11CommandList>,
 }
 
 pub struct Renderer {
@@ -59,6 +117,8 @@ pub struct Renderer {
     constants: ID3D11Buffer,
     base_shader: ID3D11PixelShader,
     heif_shader: ID3D11PixelShader,
+    gain_shader: ID3D11PixelShader,
+    pub gain_mode: u8,
     size: (u32, u32),
     pan: (f32, f32),
     texture: Option<Texture>,
@@ -147,6 +207,8 @@ impl Renderer {
                 created(|out| device.CreatePixelShader(PIXEL_SHADER, None, Some(out)))?;
             let heif_shader =
                 created(|out| device.CreatePixelShader(HEIF_SHADER, None, Some(out)))?;
+            let gain_shader =
+                created(|out| device.CreatePixelShader(GAIN_SHADER, None, Some(out)))?;
             let constants = created(|out| device.CreateBuffer(&buffer, None, Some(out)))?;
             let sampler = created(|out| device.CreateSamplerState(&sampler, Some(out)))?;
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -160,6 +222,8 @@ impl Renderer {
                 constants,
                 base_shader,
                 heif_shader,
+                gain_shader,
+                gain_mode: 1,
                 size: (width, height),
                 pan: (0.0, 0.0),
                 texture: None,
@@ -196,7 +260,64 @@ impl Renderer {
         }
     }
 
+    pub fn uploader(&self) -> Uploader {
+        Uploader {
+            device: self.device.clone(),
+        }
+    }
+
+    pub fn finish(&self, prepared: Prepared) -> Texture {
+        if let Some(commands) = prepared.commands {
+            // Restore all shader, sampler and constant bindings after execution.
+            unsafe { self.context.ExecuteCommandList(&commands, true) }
+        }
+        prepared.texture
+    }
+
+    pub fn select(&mut self, texture: Texture) -> Option<Texture> {
+        self.center();
+        self.texture.replace(texture)
+    }
+
+    #[cfg(test)]
     pub fn load(&mut self, image: &Image) -> Result<(), String> {
+        let prepared = self.uploader().prepare(image)?;
+        self.select(self.finish(prepared));
+        Ok(())
+    }
+}
+
+impl Uploader {
+    pub fn prepare(&self, image: &Image) -> Result<Prepared, String> {
+        let mut deferred = None;
+        let texture = if let Pixels::Gain(pair) = &image.pixels {
+            let mut base = self.plane(&pair.base, false, &mut deferred)?;
+            let aux = self.plane(&pair.map, true, &mut deferred)?;
+            base.bytes += aux.bytes;
+            base.gain = Some(Recovery {
+                view: aux.view,
+                multiplier: aux.encoding.multiplier(),
+                meta: pair.meta,
+            });
+            base
+        } else {
+            self.plane(image, false, &mut deferred)?
+        };
+        let commands = deferred
+            .map(|ctx: ID3D11DeviceContext| unsafe {
+                created(|out| ctx.FinishCommandList(false, Some(out)))
+            })
+            .transpose()
+            .map_err(describe)?;
+        Ok(Prepared { texture, commands })
+    }
+
+    fn plane(
+        &self,
+        image: &Image,
+        raw: bool,
+        deferred: &mut Option<ID3D11DeviceContext>,
+    ) -> Result<Texture, String> {
         let (width, height) = (image.width, image.height);
         let valid = 1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
         if !valid.contains(&width) || !valid.contains(&height) {
@@ -204,9 +325,11 @@ impl Renderer {
         }
         let count = (width * height) as usize;
         let (encoding, data, pitch) = match &image.pixels {
-            Pixels::Rgba8(bytes) if bytes.len() == count * 4 => {
-                (Encoding::Srgb, bytes.as_ptr().cast(), width * 4)
-            }
+            Pixels::Rgba8(bytes) if bytes.len() == count * 4 => (
+                if raw { Encoding::Codes } else { Encoding::Srgb },
+                bytes.as_ptr().cast(),
+                width * 4,
+            ),
             Pixels::ScRgb(values) if values.len() == count => {
                 (Encoding::ScRgb, values.as_ptr().cast(), width * 16)
             }
@@ -250,20 +373,22 @@ impl Renderer {
         };
         // Plane owns the libheif decode buffer. All three inputs remain
         // borrowed until D3D11 has read the last row.
-        unsafe { self.upload(width, height, encoding, &data) }.map_err(describe)
+        unsafe { self.upload(width, height, encoding, &data, deferred) }.map_err(describe)
     }
 
     /// Safety: data must reference height rows of the stated format, with
     /// valid row pitch and readable pixels throughout this call.
     unsafe fn upload(
-        &mut self,
+        &self,
         width: u32,
         height: u32,
         encoding: Encoding,
         data: &D3D11_SUBRESOURCE_DATA,
-    ) -> WinResult<()> {
+        deferred: &mut Option<ID3D11DeviceContext>,
+    ) -> WinResult<Texture> {
         let format = match encoding {
             Encoding::Srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            Encoding::Codes => DXGI_FORMAT_R8G8B8A8_UNORM,
             Encoding::ScRgb => DXGI_FORMAT_R32G32B32A32_FLOAT,
             Encoding::Heif { bits: 8, .. } => DXGI_FORMAT_R8G8B8A8_UNORM,
             Encoding::Heif { .. } => DXGI_FORMAT_R16G16B16A16_UNORM,
@@ -296,28 +421,35 @@ impl Renderer {
                     .CreateShaderResourceView(&texture, None, Some(out))
             })?;
             if !heif {
-                self.context.UpdateSubresource(
-                    &texture,
-                    0,
-                    None,
-                    data.pSysMem,
-                    data.SysMemPitch,
-                    0,
-                );
-                self.context.GenerateMips(&view);
+                if deferred.is_none() {
+                    *deferred = Some(created(|out| {
+                        self.device.CreateDeferredContext(0, Some(out))
+                    })?);
+                }
+                let context = deferred.as_ref().unwrap();
+                context.UpdateSubresource(&texture, 0, None, data.pSysMem, data.SysMemPitch, 0);
+                context.GenerateMips(&view);
             }
             view
         };
-        self.texture = Some(Texture {
+        let bpp = match format {
+            DXGI_FORMAT_R32G32B32A32_FLOAT => 16u64,
+            DXGI_FORMAT_R16G16B16A16_UNORM => 8,
+            _ => 4,
+        };
+        let bytes = crate::decode::texture_size(width, height, bpp, !heif);
+        Ok(Texture {
             view,
             width: width as f32,
             height: height as f32,
             encoding,
-        });
-        self.pan = (0.0, 0.0);
-        Ok(())
+            gain: None,
+            bytes,
+        })
     }
+}
 
+impl Renderer {
     pub fn center(&mut self) {
         self.pan = (0.0, 0.0);
     }
@@ -362,29 +494,24 @@ impl Renderer {
             return Ok(());
         };
         let (w, h) = self.extents(texture, zoom);
-        let (shader, transfer, gamut, multiplier) = match texture.encoding {
-            Encoding::Srgb => (&self.base_shader, 0.0, 0.0, 1.0),
+        let (mut shader, transfer, gamut, multiplier) = match texture.encoding {
+            Encoding::Srgb | Encoding::Codes => (&self.base_shader, 0.0, 0.0, 1.0),
             Encoding::ScRgb => (&self.base_shader, 4.0, 0.0, 1.0),
             Encoding::Heif {
-                bits,
+                transfer, gamut, ..
+            } => (
+                &self.heif_shader,
                 transfer,
                 gamut,
-            } => {
-                // libheif packs 9..16-bit channels in the low bits of u16.
-                let multiplier = if bits == 8 {
-                    1.0
-                } else {
-                    65535.0 / ((1u32 << bits) - 1) as f32
-                };
-                (&self.heif_shader, transfer, gamut, multiplier)
-            }
+                texture.encoding.multiplier(),
+            ),
         };
         let linear = if matches!(texture.encoding, Encoding::Heif { .. }) {
             0.0
         } else {
             1.0
         };
-        let constants = Constants {
+        let mut constants = Constants {
             source_encoding: [transfer, gamut, 0.0, 0.0],
             orientation: [1.0, linear, 0.0, 0.0],
             display_mapping: [1.0, 0.0, 0.0, 0.0],
@@ -393,6 +520,22 @@ impl Renderer {
             viewer_tools: [0.0, 1.0, 0.0, multiplier],
             ..Default::default()
         };
+        if let Some(gain) = &texture.gain {
+            shader = &self.gain_shader;
+            let m = &gain.meta;
+            constants.gain_map[..5].copy_from_slice(&m.params);
+            constants.gain_map[5] = [1.0, 0.0, m.base_gamut, 0.0];
+            constants.source_encoding = [
+                u8::from(m.rec709) as f32,
+                0.0,
+                u8::from(!m.use_base) as f32,
+                m.alternate_gamut,
+            ];
+            constants.orientation[3] = gain.multiplier;
+            constants.hdr_capacity[..2].copy_from_slice(&m.headroom);
+            constants.display_mapping[2] = m.headroom[0].max(m.headroom[1]);
+            constants.view_mode[0] = self.gain_mode as f32;
+        }
         // The constant buffer is exactly size_of::<Constants>() bytes.
         unsafe {
             self.context.PSSetShader(shader, None);
@@ -411,10 +554,15 @@ impl Renderer {
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-            self.context
-                .PSSetShaderResources(0, Some(&[Some(texture.view.clone())]));
+            self.context.PSSetShaderResources(
+                0,
+                Some(&[
+                    Some(texture.view.clone()),
+                    texture.gain.as_ref().map(|g| g.view.clone()),
+                ]),
+            );
             self.context.Draw(3, 0);
-            self.context.PSSetShaderResources(0, Some(&[None]));
+            self.context.PSSetShaderResources(0, Some(&[None, None]));
             self.context.OMSetRenderTargets(None, None);
         }
         Ok(())
@@ -434,8 +582,12 @@ fn clamp_pan(extent: f32, pan: f32) -> f32 {
 mod tests {
     use super::*;
 
-    // Read a single linear FP16 pixel before Present rotates the back buffer.
     fn first_pixel(renderer: &Renderer) -> WinResult<[u16; 4]> {
+        Ok(readback(renderer)?[0])
+    }
+
+    // Copy linear FP16 pixels before Present rotates the back buffer.
+    fn readback(renderer: &Renderer) -> WinResult<Vec<[u16; 4]>> {
         renderer.render_frame(1.0)?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: renderer.size.0,
@@ -448,7 +600,8 @@ mod tests {
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
             ..Default::default()
         };
-        // The mapped buffer contains at least one RGBA16F pixel.
+        // Each mapped row contains Width aligned FP16 pixels plus driver padding.
+        let mut pixels = Vec::with_capacity((desc.Width * desc.Height) as usize);
         unsafe {
             let buffer: ID3D11Texture2D = renderer.chain.GetBuffer(0)?;
             let staging = created(|out| renderer.device.CreateTexture2D(&desc, None, Some(out)))?;
@@ -457,10 +610,176 @@ mod tests {
             renderer
                 .context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let pixel = mapped.pData.cast::<[u16; 4]>().read_unaligned();
+            for y in 0..desc.Height as usize {
+                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(
+                    row.cast::<[u16; 4]>(),
+                    desc.Width as usize,
+                ));
+            }
             renderer.context.Unmap(&staging, 0);
-            Ok(pixel)
+            Ok(pixels)
         }
+    }
+
+    fn half(bits: u16) -> f32 {
+        let sign = if bits & 0x8000 == 0 { 1.0 } else { -1.0 };
+        let mantissa = f32::from(bits & 1023);
+        sign * match (bits >> 10) & 31 {
+            0 => mantissa / 16777216.0,
+            31 => f32::NAN,
+            exponent => (1.0 + mantissa / 1024.0) * 2f32.powi(i32::from(exponent) - 15),
+        }
+    }
+
+    #[test]
+    fn gain_modes_reuse_texture_pair_and_apply_per_channel_boost() {
+        use crate::gain::{Metadata, Pair};
+        let pixel = |data| Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba8(data),
+        };
+        let image = Pair::combine(
+            pixel(vec![255; 4]),
+            pixel(vec![255, 128, 0, 255]),
+            Metadata {
+                params: [[0.0; 4], [1.0, 2.0, 3.0, 0.0], [1.0; 4], [0.0; 4], [0.0; 4]],
+                headroom: [0.0, 3.0],
+                use_base: true,
+                base_gamut: 0.0,
+                alternate_gamut: 0.0,
+                rec709: false,
+            },
+        );
+        assert_eq!(image.texture_bytes(), 8);
+        let mut renderer = Renderer::new(1, 1).unwrap();
+        renderer.load(&image).unwrap();
+        let white = 203.0 / 80.0;
+        let mid = 128.0 / 255.0;
+        for (mode, expected) in [
+            (1, [2.0 * white, 2f32.powf(2.0 * mid) * white, white]),
+            (0, [1.0; 3]),
+            (3, [1.0, mid, 0.0]),
+        ] {
+            renderer.gain_mode = mode;
+            let actual = first_pixel(&renderer).unwrap().map(half);
+            for (got, want) in actual.iter().zip(expected) {
+                assert!(
+                    (got - want).abs() < 0.01,
+                    "mode {mode}: {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_ten_bit_inverse_map_preserves_hdr_base_and_recovers_sdr() {
+        let mut renderer = Renderer::new(1, 1).unwrap();
+        let upload = |pixel: [u16; 4]| {
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixel.as_ptr().cast(),
+                SysMemPitch: 8,
+                ..Default::default()
+            };
+            let encoding = Encoding::Heif {
+                bits: 10,
+                transfer: 0.0,
+                gamut: 0.0,
+            };
+            // The stack pixel owns the complete row throughout the upload.
+            unsafe {
+                renderer
+                    .uploader()
+                    .upload(1, 1, encoding, &data, &mut None)
+                    .unwrap()
+            }
+        };
+        let mut base = upload([1023; 4]);
+        let map = upload([1023, 0, 1023, 1023]);
+        base.gain = Some(Recovery {
+            view: map.view,
+            multiplier: map.encoding.multiplier(),
+            meta: crate::gain::Metadata {
+                params: [[-1.0; 4], [0.0; 4], [1.0; 4], [0.0; 4], [0.0; 4]],
+                headroom: [1.0, 0.0],
+                use_base: true,
+                base_gamut: 0.0,
+                alternate_gamut: 0.0,
+                rec709: false,
+            },
+        });
+        renderer.select(base);
+        for (mode, expected) in [(1, [203.0 / 80.0; 3]), (0, [1.0, 0.5, 1.0])] {
+            renderer.gain_mode = mode;
+            let pixel = first_pixel(&renderer).unwrap().map(half);
+            for (got, want) in pixel.iter().zip(expected) {
+                assert!((got - want).abs() < 0.01, "mode {mode}: {pixel:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires HDR_VIEWER_GAIN_SAMPLES with integration files and libultrahdr references"]
+    fn gpu_gain_reconstruction() {
+        let directory =
+            std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_GAIN_SAMPLES").unwrap());
+        let mut renderer = Renderer::new(1, 1).unwrap();
+        let mut worst = 0.0f64;
+        for name in [
+            "ultrahdr-Rgb.jpg",
+            "ultrahdr-Monochrome.jpg",
+            "alternate.jpg",
+            "gainmap-Rgb.avif",
+            "gainmap-Monochrome.avif",
+            "gainmap-Rgb.heic",
+            "gainmap-Monochrome.heic",
+        ] {
+            let image = crate::decode::load(&directory.join(name)).unwrap();
+            let Pixels::Gain(pair) = &image.pixels else {
+                panic!("No gain map: {name}")
+            };
+            assert_eq!(pair.meta.use_base, name != "alternate.jpg");
+            renderer.resize(image.width, image.height).unwrap();
+            renderer.load(&image).unwrap();
+            let frame = readback(&renderer).unwrap();
+            let reference = std::fs::read(directory.join(format!("{name}.reference.raw"))).unwrap();
+            assert_eq!(reference.len(), frame.len() * 8);
+            // Match the integration suite's grid. The JPEG references are linear
+            // Display P3. The HEIF exports have linear BT.2020 references.
+            let (mut error, mut energy) = (0.0, 0.0);
+            for y in (8..image.height - 8).step_by(13) {
+                for x in (8..image.width - 8).step_by(13) {
+                    let index = (y * image.width + x) as usize;
+                    let [r, g, b, _] = frame[index].map(half);
+                    let rgb = if name.ends_with(".jpg") {
+                        [
+                            0.822462 * r + 0.177538 * g,
+                            0.033194 * r + 0.966806 * g,
+                            0.017083 * r + 0.072398 * g + 0.910519 * b,
+                        ]
+                    } else {
+                        [
+                            0.627404 * r + 0.329282 * g + 0.0433136 * b,
+                            0.069097 * r + 0.919540 * g + 0.011362 * b,
+                            0.016391 * r + 0.088013 * g + 0.895595 * b,
+                        ]
+                    };
+                    for (c, v) in rgb.into_iter().enumerate() {
+                        let i = index * 8 + c * 2;
+                        let expected = half(u16::from_le_bytes([reference[i], reference[i + 1]]));
+                        assert!(v.is_finite() && expected.is_finite());
+                        error += f64::from(v.max(0.0) * 80.0 / 203.0 - expected).powi(2);
+                        energy += f64::from(expected).powi(2);
+                    }
+                }
+            }
+            assert!(energy > 0.0);
+            let relative = (error / energy).sqrt();
+            println!("{name} relative RMS {:.3}%", relative * 100.0);
+            worst = worst.max(relative);
+        }
+        assert!(worst < 0.025, "worst relative RMS {worst}");
     }
 
     #[test]
@@ -493,7 +812,9 @@ mod tests {
                 gamut: 2.0,
             };
             // A single RGBA16 texel remains borrowed for the upload.
-            unsafe { renderer.upload(1, 1, encoding, &data) }.unwrap();
+            renderer.texture = Some(
+                unsafe { renderer.uploader().upload(1, 1, encoding, &data, &mut None) }.unwrap(),
+            );
             let actual = first_pixel(&renderer).unwrap();
             for channel in &actual[..3] {
                 assert!(channel.abs_diff(expected) <= 4, "{bits} bits, {actual:x?}");
@@ -518,7 +839,8 @@ mod tests {
             gamut: 2.0,
         };
         // The array contains two complete rows and lives through upload.
-        unsafe { renderer.upload(2, 2, encoding, &data) }.unwrap();
+        renderer.texture =
+            Some(unsafe { renderer.uploader().upload(2, 2, encoding, &data, &mut None) }.unwrap());
         let actual = first_pixel(&renderer).unwrap();
         for channel in &actual[..3] {
             assert!(channel.abs_diff(0x423e) <= 4, "{actual:x?}");

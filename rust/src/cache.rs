@@ -1,0 +1,165 @@
+//! The active texture belongs to Renderer. The two neighbours together may
+//! occupy up to 256 MiB of nominal pixel data, including mips and gain maps.
+use crate::{
+    decode, files,
+    renderer::{Prepared, Texture, Uploader},
+};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+pub const BUDGET: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub path: PathBuf,
+    length: u64,
+    modified: SystemTime,
+}
+
+impl Key {
+    pub fn read(path: PathBuf) -> Result<Self, String> {
+        let metadata = path.metadata().map_err(|e| e.to_string())?;
+        Ok(Self {
+            path,
+            length: metadata.len(),
+            modified: metadata.modified().map_err(|e| e.to_string())?,
+        })
+    }
+
+    pub fn prepare(
+        &self,
+        device: &Uploader,
+        limit: Option<u64>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Prepared>, String> {
+        let image = decode::load(&self.path)?;
+        if cancelled() || Self::read(self.path.clone())? != *self {
+            return Err("图片已更改或已取消加载".into());
+        }
+        if limit.is_some_and(|available| image.texture_bytes() > available) {
+            return Ok(None);
+        }
+        device.prepare(&image).map(Some)
+    }
+}
+
+pub fn neighbours(path: &Path, direction: i32) -> Vec<Key> {
+    // Pop from the end so the current direction has priority.
+    let mut paths = files::adjacent(path).unwrap_or_default();
+    if direction < 0 {
+        paths.reverse();
+    }
+    paths
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Key::read(p).ok())
+        .collect()
+}
+
+#[derive(Default)]
+pub struct Cache(Vec<(Key, Texture)>);
+
+impl Cache {
+    pub fn remaining(&self) -> u64 {
+        BUDGET - self.0.iter().map(|(_, texture)| texture.bytes).sum::<u64>()
+    }
+
+    pub fn retain(&mut self, keys: &[Key]) {
+        self.0.retain(|(k, _)| keys.contains(k));
+    }
+
+    pub fn contains(&self, key: &Key) -> bool {
+        self.0.iter().any(|(k, _)| k == key)
+    }
+
+    pub fn take(&mut self, key: &Key) -> Option<Texture> {
+        let index = self.0.iter().position(|(k, _)| k == key)?;
+        Some(self.0.remove(index).1)
+    }
+
+    pub fn insert(&mut self, key: Key, texture: Texture) {
+        if texture.bytes > BUDGET {
+            return;
+        }
+        self.0.retain(|(k, _)| k.path != key.path);
+        while self.0.len() >= 2 || texture.bytes > self.remaining() {
+            self.0.remove(0);
+        }
+        self.0.push((key, texture));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        decode::{Image, Pixels},
+        renderer::Renderer,
+    };
+    #[test]
+    fn cache_rejects_stale_entries_and_limits_memory() {
+        let renderer = Renderer::new(2, 2).unwrap();
+        let create = || {
+            renderer.finish(
+                renderer
+                    .uploader()
+                    .prepare(&Image {
+                        width: 2,
+                        height: 2,
+                        pixels: Pixels::Rgba8(vec![255; 16]),
+                    })
+                    .unwrap(),
+            )
+        };
+        let key = |i| Key {
+            path: format!("{i}.jpg").into(),
+            length: 10,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut cache = Cache::default();
+        for i in 1..=3 {
+            cache.insert(key(i), create());
+        }
+        assert!(!cache.contains(&key(1)));
+        assert_eq!(cache.remaining(), BUDGET - 40);
+        let mut changed = key(2);
+        changed.length += 1;
+        assert!(cache.take(&changed).is_none());
+        changed.length -= 1;
+        changed.modified += std::time::Duration::from_secs(1);
+        assert!(cache.take(&changed).is_none());
+        cache.retain(&[key(2)]);
+        assert!(cache.take(&key(3)).is_none());
+        assert!(cache.take(&key(2)).is_some());
+        let mut huge = create();
+        huge.bytes = BUDGET + 1;
+        cache.insert(key(4), huge);
+        assert_eq!(cache.remaining(), BUDGET);
+    }
+
+    #[test]
+    fn prefetch_skips_over_budget_but_foreground_can_still_open() {
+        let path = std::env::temp_dir().join(format!("hdr-cache-test-{}.hdr", std::process::id()));
+        std::fs::write(
+            &path,
+            b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x81",
+        )
+        .unwrap();
+        let key = Key::read(path.clone()).unwrap();
+        let renderer = Renderer::new(1, 1).unwrap();
+        let uploader = renderer.uploader();
+        assert!(
+            key.prepare(&uploader, Some(15), || false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(key.prepare(&uploader, None, || false).unwrap().is_some());
+        assert!(key.prepare(&uploader, None, || true).is_err());
+        let mut stale = key;
+        stale.length += 1;
+        assert!(stale.prepare(&uploader, None, || false).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+}

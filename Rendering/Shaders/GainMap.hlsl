@@ -803,11 +803,26 @@ float4 PSMain(VertexOutput input) : SV_TARGET
 
     bool showGainMap = ViewModeParams.x > 2.5f && ViewModeParams.x < 3.5f;
     float4 baseSample = SampleTextureFiltered(PrimaryTexture, uv, duvDx, duvDy, true);
+#ifdef NATIVE_GAIN_PLANES
+    baseSample = saturate(baseSample * ViewerTools.w);
+#endif
     float3 unpremulRgb = UnpremultiplyIfNeeded(baseSample.rgb, baseSample.a);
     float3 sdr = DecodeGainMapBaseSample(unpremulRgb);
     float3 recovery = saturate(SampleTextureFiltered(GainMapTexture, uv, duvDx, duvDy, showGainMap).rgb);
+#ifdef NATIVE_GAIN_PLANES
+    recovery = saturate(recovery * Orientation.w);
+    // Inverse maps start with HDR and reconstruct the SDR rendition.
+    bool inverseMap = HdrCapacity.x > HdrCapacity.y;
+    if (inverseMap && !showGainMap && ViewModeParams.x >= 0.5f)
+    {
+        float3 hdr = ApplyGainMapOutputMapping(ConvertGainMapBaseToBt709(sdr));
+        return ApplyViewerTools(hdr, baseSample.a, input.TexCoord, input.Position.xy);
+    }
+#else
+    bool inverseMap = false;
+#endif
 
-    if (ViewModeParams.x < 0.5f)
+    if (!inverseMap && ViewModeParams.x < 0.5f)
     {
         return ApplyViewerTools(ApplySdrDisplayAdjustment(ConvertGainMapBaseToBt709(sdr)), baseSample.a, input.TexCoord, input.Position.xy);
     }
@@ -833,7 +848,7 @@ float4 PSMain(VertexOutput input) : SV_TARGET
     {
         float3 logRecovery = pow(max(recovery, 0.0f), 1.0f / max(Gamma.rgb, 0.0001f));
         float3 logBoost = lerp(GainMapMin.rgb, GainMapMax.rgb, logRecovery);
-        float weight = CalculateGainMapWeight();
+        float weight = inverseMap ? 1.0f : CalculateGainMapWeight();
         if (SourceEncoding.z > 0.5f)
         {
             float3 sdr709 = ConvertGamutToBt709Unclamped(sdr, GainMapControl.z);
@@ -852,7 +867,8 @@ float4 PSMain(VertexOutput input) : SV_TARGET
         }
     }
 
-    return ApplyViewerTools(ApplyGainMapOutputMapping(hdrBt709), baseSample.a, input.TexCoord, input.Position.xy);
+    float3 output = inverseMap ? ApplySdrDisplayAdjustment(hdrBt709) : ApplyGainMapOutputMapping(hdrBt709);
+    return ApplyViewerTools(output, baseSample.a, input.TexCoord, input.Position.xy);
 }
 
 float4 BaseImagePSMain(VertexOutput input) : SV_TARGET

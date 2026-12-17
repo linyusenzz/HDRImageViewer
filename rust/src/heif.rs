@@ -1,4 +1,4 @@
-//! libheif 1.23 primary images. The decoder owns the interleaved pixels until
+//! libheif 1.23 primary images and ISO gain maps. The decoder owns the pixels until
 //! D3D11 has consumed the initial texture data. No full-size CPU copy is made.
 use crate::decode::{Image, Pixels};
 use std::{
@@ -86,6 +86,7 @@ fn library_path() -> Result<PathBuf, String> {
 // the destructor carried by a Plane, stay valid across worker/UI handoff.
 macro_rules! heif_api {
     ($($name:ident($($arg:ty),*) $(-> $out:ty)?;)+) => {
+        #[allow(non_snake_case)] // Resolve the exact C export names, including item_IDs.
         struct Api { $($name: unsafe extern "C" fn($($arg),*) $(-> $out)?,)+ }
         impl Api {
             fn load() -> Result<Self, String> {
@@ -115,6 +116,15 @@ heif_api! {
     heif_context_set_maximum_image_size_limit(Handle, i32);
     heif_context_read_from_file(Handle, *const c_char, Handle) -> Error;
     heif_context_get_primary_image_handle(Handle, *mut Handle) -> Error;
+    heif_image_handle_get_item_id(Handle) -> u32;
+    heif_context_get_number_of_items(Handle) -> i32;
+    heif_context_get_list_of_item_IDs(Handle, *mut u32, i32) -> i32;
+    heif_item_get_item_type(Handle, u32) -> u32;
+    heif_context_get_item_references(Handle, u32, i32, *mut u32, *mut *mut u32) -> usize;
+    heif_release_item_references(Handle, *mut *mut u32);
+    heif_item_get_item_data(Handle, u32, *mut i32, *mut *mut u8, *mut usize) -> Error;
+    heif_release_item_data(Handle, *mut *mut u8);
+    heif_context_get_image_handle(Handle, u32, *mut Handle) -> Error;
     heif_image_handle_release(Handle);
     heif_image_handle_get_width(Handle) -> i32;
     heif_image_handle_get_height(Handle) -> i32;
@@ -158,6 +168,7 @@ pub struct Plane {
     pub bits: u32,
     pub pq: bool,
     pub hlg: bool,
+    pub rec709: bool,
     pub bt2020: bool,
     pub p3: bool,
 }
@@ -208,6 +219,91 @@ pub fn decode(path: &Path) -> Result<Image, String> {
         let mut raw = ptr::null_mut();
         (api.heif_context_get_primary_image_handle)(context.0, &mut raw).check()?;
         let handle = Owned::new(raw, api.heif_image_handle_release)?;
+        let primary = decode_plane(api, &handle)?;
+        if let Pixels::Heif(base) = &primary.pixels
+            && !base.pq
+            && !base.hlg
+            && let Some((map_id, mut meta)) = tmap(api, &context, &handle)
+        {
+            let mut aux = ptr::null_mut();
+            if (api.heif_context_get_image_handle)(context.0, map_id, &mut aux).code == 0
+                && let Ok(aux) = Owned::new(aux, api.heif_image_handle_release)
+                && let Ok(map) = decode_plane(api, &aux)
+            {
+                meta.base_gamut = if base.bt2020 {
+                    2.0
+                } else if base.p3 {
+                    1.0
+                } else {
+                    0.0
+                };
+                meta.rec709 = base.rec709;
+                return Ok(crate::gain::Pair::combine(primary, map, meta));
+            }
+        }
+        Ok(primary)
+    }
+}
+
+fn tmap(api: &Api, context: &Owned, primary: &Owned) -> Option<(u32, crate::gain::Metadata)> {
+    let ctx = context.0;
+    // SAFETY: all arrays originate from this live context. Copy just the two
+    // IDs and the parsed fractions, releasing each array with its matching API.
+    unsafe {
+        let count = (api.heif_context_get_number_of_items)(ctx);
+        if !(3..=65536).contains(&count) {
+            return None;
+        }
+        let mut items = vec![0; count as usize];
+        let n = (api.heif_context_get_list_of_item_IDs)(ctx, items.as_mut_ptr(), count);
+        let primary_id = (api.heif_image_handle_get_item_id)(primary.0);
+        for &id in items.get(..n as usize)? {
+            if (api.heif_item_get_item_type)(ctx, id) != u32::from_be_bytes(*b"tmap") {
+                continue;
+            }
+            for i in 0..32 {
+                let mut kind = 0;
+                let mut refs = ptr::null_mut();
+                let len = (api.heif_context_get_item_references)(ctx, id, i, &mut kind, &mut refs);
+                let pair = if len == 2 && !refs.is_null() && kind == u32::from_be_bytes(*b"dimg") {
+                    Some((*refs, *refs.add(1)))
+                } else {
+                    None
+                };
+                (api.heif_release_item_references)(ctx, &mut refs);
+                if len == 0 {
+                    break;
+                }
+                let Some((base, map)) = pair else { continue };
+                if base != primary_id || map == base {
+                    continue;
+                }
+                let mut data = ptr::null_mut();
+                let mut size = 0;
+                let status =
+                    (api.heif_item_get_item_data)(ctx, id, ptr::null_mut(), &mut data, &mut size);
+                let metadata = if status.code == 0
+                    && !data.is_null()
+                    && (2..=4096).contains(&size)
+                    && *data == 0
+                {
+                    crate::gain::Metadata::iso(std::slice::from_raw_parts(data.add(1), size - 1))
+                } else {
+                    None
+                };
+                (api.heif_release_item_data)(ctx, &mut data);
+                if let Some(meta) = metadata {
+                    return Some((map, meta));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_plane(api: &Api, handle: &Owned) -> Result<Image, String> {
+    // SAFETY: handle remains live until the independent image has been acquired.
+    unsafe {
         let depth = (api.heif_image_handle_get_luma_bits_per_pixel)(handle.0);
         let (chroma, size) = match depth {
             8 => (RGBA8, 4),
@@ -257,6 +353,7 @@ pub fn decode(path: &Path) -> Result<Image, String> {
             bits: bits as u32,
             pq: transfer == 16,
             hlg: transfer == 18,
+            rec709: matches!(transfer, 1 | 6),
             bt2020: primaries == 9,
             p3: primaries == 12,
         };

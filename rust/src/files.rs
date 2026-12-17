@@ -72,31 +72,53 @@ fn compare(left: &HSTRING, right: &HSTRING) -> Ordering {
     unsafe { StrCmpLogicalW(left, right) }.cmp(&0)
 }
 
-/// Move in Explorer order, clamping a burst of steps to the first or last
-/// available image. Enumerate the folder once without opening any images.
-pub fn navigate(current: &Path, steps: i32) -> Result<PathBuf, String> {
-    if steps == 0 {
-        return Ok(current.to_owned());
-    }
+fn candidates(current: &Path) -> Result<(HSTRING, impl Iterator<Item = HSTRING>), String> {
     let current_name = HSTRING::from(current.file_name().ok_or("缺少图片文件名")?);
     let folder = current
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let entries = std::fs::read_dir(folder).map_err(|error| format!("无法读取文件夹：{error}"))?;
-    let direction = steps.cmp(&0);
-    let candidates = entries.flatten().filter_map(|entry| {
+    let names = entries.flatten().filter_map(|entry| {
         let name = entry.file_name();
-        if !supported(Path::new(&name))
-            || !entry
+        (supported(Path::new(&name))
+            && entry
                 .metadata()
-                .is_ok_and(|m| m.is_file() && local_visible(m.file_attributes()))
-        {
-            return None;
-        }
-        let candidate = HSTRING::from(name);
-        (compare(&candidate, &current_name) == direction).then_some(candidate)
+                .is_ok_and(|m| m.is_file() && local_visible(m.file_attributes())))
+        .then(|| HSTRING::from(name))
     });
+    Ok((current_name, names))
+}
+
+/// Find the nearest candidate on each side in one pass with constant storage.
+pub fn adjacent(current: &Path) -> Result<[Option<PathBuf>; 2], String> {
+    let (name, entries) = candidates(current)?;
+    let mut closest: [Option<HSTRING>; 2] = [None, None];
+    for candidate in entries {
+        let side = compare(&candidate, &name);
+        if side == Ordering::Equal {
+            continue;
+        }
+        let slot = &mut closest[usize::from(side == Ordering::Greater)];
+        if slot
+            .as_ref()
+            .is_none_or(|best| compare(best, &candidate) == side)
+        {
+            *slot = Some(candidate);
+        }
+    }
+    Ok(closest.map(|item| item.map(|s| current.with_file_name(s.to_os_string()))))
+}
+
+/// Move in Explorer order, clamping a burst of steps to the first or last
+/// available image. Enumerate the folder once without opening any images.
+pub fn navigate(current: &Path, steps: i32) -> Result<PathBuf, String> {
+    if steps == 0 {
+        return Ok(current.to_owned());
+    }
+    let (current_name, entries) = candidates(current)?;
+    let direction = steps.cmp(&0);
+    let candidates = entries.filter(|candidate| compare(candidate, &current_name) == direction);
     let nearest_first = |a: &HSTRING, b: &HSTRING| {
         if steps > 0 {
             compare(a, b)
@@ -160,6 +182,12 @@ mod tests {
         for path in files {
             std::fs::write(path, [])?;
         }
+        assert_eq!(adjacent(&first).unwrap(), [None, Some(middle.clone())]);
+        assert_eq!(
+            adjacent(&third).unwrap(),
+            [Some(middle.clone()), Some(last.clone())]
+        );
+        assert_eq!(adjacent(&last).unwrap(), [Some(third.clone()), None]);
         assert_eq!(navigate(&first, 1).unwrap(), middle);
         assert_eq!(navigate(&middle, 1).unwrap(), third);
         assert_eq!(navigate(&last, -1).unwrap(), third);

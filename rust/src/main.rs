@@ -2,8 +2,10 @@
 
 #[cfg(test)]
 mod bench;
+mod cache;
 mod decode;
 mod files;
+mod gain;
 mod heif;
 mod renderer;
 mod viewer;

@@ -21,6 +21,31 @@ pub enum Pixels {
     Rgba8(Vec<u8>),
     ScRgb(Vec<[f32; 4]>),
     Heif(crate::heif::Plane),
+    Gain(Box<crate::gain::Pair>),
+}
+
+pub fn texture_size(mut w: u32, mut h: u32, bpp: u64, mips: bool) -> u64 {
+    let mut bytes = 0;
+    loop {
+        bytes += u64::from(w) * u64::from(h) * bpp;
+        if !mips || (w == 1 && h == 1) {
+            return bytes;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+}
+
+impl Image {
+    pub fn texture_bytes(&self) -> u64 {
+        let (bpp, mips) = match &self.pixels {
+            Pixels::Gain(pair) => return pair.base.texture_bytes() + pair.map.texture_bytes(),
+            Pixels::Rgba8(_) => (4, true),
+            Pixels::ScRgb(_) => (16, true),
+            Pixels::Heif(p) => (if p.bits == 8 { 4 } else { 8 }, false),
+        };
+        texture_size(self.width, self.height, bpp, mips)
+    }
 }
 
 // Check the D3D11 texture limit and cap a single allocation before asking a
@@ -78,17 +103,55 @@ fn wic(path: &Path) -> WinResult<Image> {
             WICDecodeMetadataCacheOnDemand,
         )?;
         let frame = decoder.GetFrame(0)?;
+        let orientation = exif_orientation(&frame);
+        if decoder.GetContainerFormat()? == GUID_ContainerFormatJpeg
+            && let Some((meta, bytes)) = crate::gain::jpeg(path)
+        {
+            // Gain codes are data, not sRGB, and share the primary orientation.
+            // The WIC stream borrows bytes only until the second frame is copied.
+            let read_gain = || -> WinResult<Image> {
+                let stream = factory.CreateStream()?;
+                stream.InitializeFromMemory(&bytes)?;
+                let second = factory.CreateDecoderFromStream(
+                    &stream,
+                    ptr::null(),
+                    WICDecodeMetadataCacheOnDemand,
+                )?;
+                if second.GetContainerFormat()? != GUID_ContainerFormatJpeg {
+                    return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+                }
+                copy_frame(&factory, &second.GetFrame(0)?, false, orientation, true)
+            };
+            if let Ok(map) = read_gain() {
+                let base = copy_frame(&factory, &frame, false, orientation, true)?;
+                return Ok(crate::gain::Pair::combine(base, map, meta));
+            }
+        }
         let linear = decoder.GetContainerFormat()? == GUID_ContainerFormatWmp;
+        copy_frame(&factory, &frame, linear, orientation, false)
+    }
+}
+
+fn copy_frame(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapFrameDecode,
+    linear: bool,
+    orientation: WICBitmapTransformOptions,
+    raw: bool,
+) -> WinResult<Image> {
+    // SAFETY: the decoder, stream and COM apartment live through CopyPixels.
+    unsafe {
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
         let count = pixel_count(width, height, if linear { 16 } else { 4 })
             .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, e))?;
         let mut source = if linear {
-            WICConvertBitmapSource(&GUID_WICPixelFormat128bppRGBAFloat, &frame)?
+            WICConvertBitmapSource(&GUID_WICPixelFormat128bppRGBAFloat, frame)?
+        } else if raw {
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, frame)?
         } else {
-            srgb(&factory, &frame)?
+            srgb(factory, frame)?
         };
-        let orientation = exif_orientation(&frame);
         if orientation != WICBitmapTransformRotate0 {
             let rotator = factory.CreateBitmapFlipRotator()?;
             rotator.Initialize(&source, orientation)?;

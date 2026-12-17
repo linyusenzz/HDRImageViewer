@@ -1,7 +1,7 @@
 use crate::{
-    decode::{self, Image, Pixels},
+    cache::{self, Cache, Key},
     files,
-    renderer::Renderer,
+    renderer::{Prepared, Renderer, Texture},
 };
 use std::path::PathBuf;
 use windows_reactor::*;
@@ -14,6 +14,7 @@ pub enum Action {
     Step(i32),
     Zoom(i32),
     Fit,
+    GainMode,
 }
 
 pub enum Message {
@@ -21,7 +22,9 @@ pub enum Message {
     Attached(Result<(), String>),
     Action(Action),
     Selected(Result<Option<PathBuf>, String>),
-    Decoded(Result<(PathBuf, Image), String>),
+    Located(Result<Key, String>),
+    Neighbours(Vec<Key>),
+    Ready(Key, Result<Option<Box<Prepared>>, String>),
     Drag(Option<(f64, f64)>),
 }
 
@@ -34,7 +37,14 @@ pub struct Viewer {
     _observation: Option<ElementObservation>,
     visuals: WindowVisuals,
     viewport: (f64, f64),
-    current: Option<PathBuf>,
+    current: Option<Key>,
+    cache: Cache,
+    direction: i32,
+    queue: Vec<Key>,
+    neighbours: Option<ComponentTask>,
+    worker: Option<(Key, ComponentTask)>,
+    requested: Option<Key>,
+    has_gain: bool,
     info: String,
     error: Option<String>,
     loading: bool,
@@ -101,71 +111,102 @@ impl Viewer {
         self.draw()
     }
 
-    // Keep only one full-size decode in flight. A burst of navigation requests
-    // accumulates a relative offset instead of decoding every intermediate image.
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
         self.loading = true;
         self.error = None;
-        ctx.spawn_background(move |cancel| {
-            Message::Decoded((|| {
-                let path = files::navigate(&path, steps)?;
-                if cancel.is_cancelled() {
-                    return Err("已取消".into());
-                }
-                if !files::supported(&path) {
-                    return Err("暂不支持此图片格式".into());
-                }
-                let image = decode::load(&path)?;
-                Ok((path, image))
-            })())
+        self.queue.clear();
+        if let Some(job) = self.neighbours.take() {
+            job.cancel();
+        }
+        self.direction = if steps < 0 { -1 } else { 1 };
+        ctx.spawn_background(move |_| {
+            Message::Located(files::navigate(&path, steps).and_then(Key::read))
         });
     }
 
-    fn decoded(
+    fn cancel_worker(&mut self) {
+        if let Some((_, task)) = self.worker.take() {
+            task.cancel();
+        }
+    }
+
+    fn upload(&mut self, ctx: &ComponentContext<Self>, key: Key, prefetch: bool) {
+        // Promote an in-progress neighbour instead of decoding the same file twice.
+        if self.worker.as_ref().is_some_and(|(k, _)| k == &key) {
+            return;
+        }
+        self.cancel_worker();
+        let device = self.renderer.as_ref().expect("surface attached").uploader();
+        let limit = prefetch.then(|| self.cache.remaining());
+        let target = key.clone();
+        let task = ctx.spawn_background(move |cancel| {
+            let result = target
+                .prepare(&device, limit, || cancel.is_cancelled())
+                .map(|item| item.map(Box::new));
+            Message::Ready(target, result)
+        });
+        self.worker = Some((key, task));
+    }
+
+    fn prefetch(&mut self, ctx: &ComponentContext<Self>) {
+        if !self.loading && self.worker.is_none() && self.cache.remaining() > 0 {
+            while let Some(key) = self.queue.pop() {
+                if !self.cache.contains(&key) {
+                    self.upload(ctx, key, true);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Input bursts advance from the last resolved target, including requests
+    // that arrived during decode. Avoid showing obsolete frames.
+    fn redirect(&mut self, ctx: &ComponentContext<Self>, path: Option<&PathBuf>) -> bool {
+        let steps = std::mem::take(&mut self.steps);
+        if let Some(chosen) = self.pending.take() {
+            self.start(ctx, chosen, steps);
+            true
+        } else if steps != 0
+            && let Some(path) = path.or(self.current.as_ref().map(|k| &k.path))
+        {
+            self.start(ctx, path.clone(), steps);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn show(
         &mut self,
-        result: Result<(PathBuf, Image), String>,
         ctx: &ComponentContext<Self>,
+        key: Key,
+        texture: Texture,
     ) -> Result<(), String> {
         self.loading = false;
-        let steps = std::mem::take(&mut self.steps);
-        if let Some(path) = self.pending.take() {
-            self.start(ctx, path, steps);
-            return Ok(());
+        self.has_gain = texture.has_gain();
+        self.info = texture.info();
+        let renderer = self.renderer.as_mut().ok_or("显示表面尚未就绪")?;
+        let last = renderer.select(texture);
+        let path = key.path.clone();
+        if let (Some(old), Some(previous)) = (self.current.replace(key), last)
+            && old.path != path
+            && old.path.parent() == path.parent()
+        {
+            self.cache.insert(old, previous);
         }
-        let (path, image) = result?;
-        if steps != 0 {
-            drop(image);
-            self.start(ctx, path, steps);
-            return Ok(());
-        }
-        let format = match &image.pixels {
-            Pixels::Rgba8(_) => "SDR".into(),
-            Pixels::ScRgb(_) => "线性 scRGB".into(),
-            Pixels::Heif(plane) => {
-                let transfer = if plane.pq {
-                    "PQ"
-                } else if plane.hlg {
-                    "HLG"
-                } else {
-                    "SDR"
-                };
-                format!("{} bit · {transfer}", plane.bits)
-            }
-        };
-        let info = format!("{} × {}   ·   {format}", image.width, image.height);
-        self.renderer
-            .as_mut()
-            .ok_or("显示表面尚未就绪")?
-            .load(&image)?;
-        // D3D11 has consumed the original plane, release it before Present.
-        drop(image);
-        self.info = info;
-        self.current = Some(path);
         self.zoom_steps = 0;
-        // The empty-state button disappears on first load. Keep arrow keys
-        // routed through the viewer even after the native picker closes.
         _ = self.canvas.request_focus();
-        self.draw()
+        self.draw()?;
+        self.schedule_neighbours(ctx, path);
+        Ok(())
+    }
+
+    fn schedule_neighbours(&mut self, ctx: &ComponentContext<Self>, path: PathBuf) {
+        let direction = self.direction;
+        self.neighbours =
+            Some(ctx.spawn_background(move |_| {
+                Message::Neighbours(cache::neighbours(&path, direction))
+            }));
     }
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
@@ -202,11 +243,84 @@ impl Viewer {
             Message::Action(Action::Step(direction)) => {
                 if self.loading {
                     self.steps = self.steps.saturating_add(direction);
-                } else if let Some(path) = self.current.clone() {
-                    self.start(ctx, path, direction);
+                } else if let Some(path) = self.current.as_ref() {
+                    self.start(ctx, path.path.clone(), direction);
                 }
             }
-            Message::Decoded(result) => self.decoded(result, ctx)?,
+            Message::Located(result) => {
+                if self.redirect(ctx, result.as_ref().ok().map(|k| &k.path)) {
+                    return Ok(());
+                }
+                let key = match result {
+                    Ok(key) => key,
+                    Err(error) => {
+                        self.loading = false;
+                        return Err(error);
+                    }
+                };
+                if !files::supported(&key.path) {
+                    self.loading = false;
+                    return Err("暂不支持此图片格式".into());
+                }
+                if self.current.as_ref() == Some(&key) {
+                    // A step beyond the end keeps the active texture and zoom.
+                    self.loading = false;
+                    self.schedule_neighbours(ctx, key.path);
+                } else if let Some(texture) = self.cache.take(&key) {
+                    self.cancel_worker();
+                    self.show(ctx, key, texture)?;
+                } else {
+                    self.requested = Some(key.clone());
+                    self.upload(ctx, key, false);
+                }
+            }
+            Message::Neighbours(keys) => {
+                if !self.loading {
+                    self.cache.retain(&keys);
+                    self.queue = keys;
+                    self.prefetch(ctx);
+                }
+            }
+            Message::Ready(key, result) => {
+                if !self.worker.as_ref().is_some_and(|(k, _)| k == &key) {
+                    return Ok(());
+                }
+                self.worker = None;
+                if self.requested.as_ref() == Some(&key) {
+                    self.requested = None;
+                    if self.redirect(ctx, Some(&key.path)) {
+                        return Ok(());
+                    }
+                    self.loading = false;
+                    let Some(prepared) = result? else {
+                        // The active request overtook a prefetch with a smaller budget.
+                        self.loading = true;
+                        self.requested = Some(key.clone());
+                        self.upload(ctx, key, false);
+                        return Ok(());
+                    };
+                    let texture = self.renderer.as_ref().unwrap().finish(*prepared);
+                    self.show(ctx, key, texture)?;
+                } else {
+                    if let Ok(Some(prepared)) = result {
+                        let texture = self.renderer.as_ref().unwrap().finish(*prepared);
+                        self.cache.insert(key, texture);
+                    }
+                    self.prefetch(ctx);
+                }
+            }
+            Message::Action(Action::GainMode) => {
+                if self.has_gain
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.gain_mode = match renderer.gain_mode {
+                        1 => 0,
+                        0 => 3,
+                        _ => 1,
+                    };
+                    self.draw()?;
+                }
+            }
             Message::Action(action) => {
                 if self.current.is_none() {
                     return Ok(());
@@ -241,6 +355,7 @@ impl Viewer {
 
 fn shortcut(info: KeyEventInfo) -> Option<Action> {
     match (info.key, info.modifiers) {
+        (VirtualKey::G, InputModifiers::NONE) if !info.status.was_down => Some(Action::GainMode),
         (VirtualKey::O, InputModifiers::CONTROL) if !info.status.was_down => Some(Action::Open),
         (VirtualKey::LEFT | VirtualKey::PAGE_UP, InputModifiers::NONE) => Some(Action::Step(-1)),
         (VirtualKey::RIGHT | VirtualKey::PAGE_DOWN, InputModifiers::NONE) => Some(Action::Step(1)),
@@ -289,7 +404,7 @@ impl Component for Viewer {
         let title = self
             .current
             .as_ref()
-            .and_then(|p| p.file_name())
+            .and_then(|p| p.path.file_name())
             .map(|name| format!("{}   —   {TITLE}", name.to_string_lossy()))
             .unwrap_or_else(|| TITLE.into());
         ctx.window_visuals(self.visuals.clone());
@@ -322,7 +437,7 @@ impl Component for Viewer {
                 ));
             surface.push(intro.into());
         }
-        if self.loading || self.error.is_some() {
+        if (self.loading && (!loaded || self.requested.is_some())) || self.error.is_some() {
             let status = self.error.as_deref().unwrap_or("正在打开图片…");
             surface.push(
                 Border::new()
@@ -400,23 +515,42 @@ impl Component for Viewer {
                         .tooltip("适应窗口 (0)"),
                     button("\u{e8a3}", "放大 (+)", Action::Zoom(1)),
                 ));
+            let info = TextBlock::new()
+                .text(&self.info)
+                .font_size(13.0)
+                .opacity(0.85)
+                .vertical_alignment(VerticalAlignment::Center)
+                .text_alignment(TextAlignment::Center)
+                .text_trimming(TextTrimming::CharacterEllipsis);
+            let middle = if self.has_gain {
+                let mode = match self.renderer.as_ref().unwrap().gain_mode {
+                    1 => "HDR",
+                    0 => "SDR",
+                    _ => "增益图",
+                };
+                View::from(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .children((
+                            info,
+                            Button::new()
+                                .content(TextBlock::new().text(mode))
+                                .on_click(action(Action::GainMode))
+                                .automation_name("切换增益图模式")
+                                .tooltip("切换 HDR、SDR 和增益图 (G)"),
+                        )),
+                )
+            } else {
+                View::from(info)
+            };
             content.push(
                 Grid::new()
                     .grid_row(1)
                     .margin(Thickness::xy(12.0, 9.0))
                     .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                    .children((
-                        left,
-                        TextBlock::new()
-                            .grid_column(1)
-                            .text(&self.info)
-                            .font_size(13.0)
-                            .opacity(0.85)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .text_alignment(TextAlignment::Center)
-                            .text_trimming(TextTrimming::CharacterEllipsis),
-                        right,
-                    ))
+                    .children((left, Border::new().grid_column(1).content(middle), right))
                     .into(),
             );
         }
