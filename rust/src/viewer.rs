@@ -3,6 +3,8 @@ mod analysis;
 mod chrome;
 mod crop;
 mod filmstrip;
+mod gesture;
+use gesture::Contact;
 mod inspector;
 mod navigation;
 mod pages;
@@ -74,8 +76,9 @@ pub enum Message {
     ChromeHover(bool),
     ChromeFocus(bool),
     ReleaseScratch,
+    ResumePreload(Key),
     Ready(Key, Result<Option<Box<Prepared>>, String>),
-    Drag(Option<(f64, f64)>),
+    Drag(Contact),
 }
 
 #[derive(Default)]
@@ -104,6 +107,7 @@ pub struct Viewer {
     navigation: navigation::Navigation,
     wheel: Option<wheel::Subscription>,
     idle: Option<ComponentTimer>,
+    settle_jump: Option<ComponentTimer>,
     worker: Option<(Key, ComponentTask)>,
     requested: Option<Key>,
     controls: Controls,
@@ -132,7 +136,7 @@ pub struct Viewer {
     pending: Option<PathBuf>,
     steps: i32,
     magnification: Zoom,
-    drag: Option<(f64, f64)>,
+    contacts: gesture::Contacts,
 }
 
 impl Viewer {
@@ -198,6 +202,7 @@ impl Viewer {
 
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
         self.loading = true;
+        self.settle_jump = None;
         self.strip.stop();
         self.error = None;
         self.queue.clear();
@@ -258,6 +263,7 @@ impl Viewer {
         if self.page == Page::Image
             && !self.loading
             && self.worker.is_none()
+            && self.settle_jump.is_none()
             && self.controls.prefs.loading.preload
         {
             while let Some(key) = self.queue.pop() {
@@ -281,6 +287,7 @@ impl Viewer {
         if self.page == Page::Image
             && !self.loading
             && self.neighbours.is_none()
+            && self.settle_jump.is_none()
             && self.worker.is_none()
             && self.strip_visible()
         {
@@ -356,6 +363,7 @@ impl Viewer {
             self.cache.leave(old, previous);
         }
         self.magnification = Zoom::Fit;
+        self.contacts = Default::default();
         _ = self.canvas.request_focus();
         self.draw()?;
         self.schedule_neighbours(ctx, path);
@@ -658,6 +666,17 @@ impl Viewer {
             Message::Neighbours((album, mut keys)) => {
                 self.neighbours = None;
                 if !self.loading {
+                    // After a non-adjacent jump in the same album, let the user
+                    // finish scrubbing before decoding a new neighbourhood.
+                    // The image, cached previews and index are ready immediately.
+                    let jump = Arc::ptr_eq(&album.paths, &self.strip.album.paths)
+                        && album.index.abs_diff(self.strip.album.index) > 1;
+                    if jump && let Some(key) = &self.current {
+                        self.settle_jump = Some(ctx.set_timeout(
+                            std::time::Duration::from_millis(500),
+                            Message::ResumePreload(key.clone()),
+                        ));
+                    }
                     self.navigation.update(ctx, album.available());
                     let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
                     self.strip
@@ -674,6 +693,11 @@ impl Viewer {
                     }
                     self.cache.plan(&mut keys);
                     self.queue = keys;
+                    self.prefetch(ctx);
+                }
+            }
+            Message::ResumePreload(key) => {
+                if self.current.as_ref() == Some(&key) && self.settle_jump.take().is_some() {
                     self.prefetch(ctx);
                 }
             }
@@ -806,22 +830,7 @@ impl Viewer {
                     }
                 }
             }
-            Message::Drag(point) => {
-                if point.is_some() && self.drag.is_none() {
-                    self.navigation.show(ctx);
-                }
-                if let (Some((x, y)), Some((last_x, last_y))) = (point, self.drag)
-                    && self.zoom() > 1.
-                    && let Some(renderer) = &mut self.renderer
-                {
-                    renderer.pan_by(
-                        ((x - last_x) / self.viewport.0) as f32,
-                        ((y - last_y) / self.viewport.1) as f32,
-                    );
-                    self.draw()?;
-                }
-                self.drag = point;
-            }
+            Message::Drag(event) => self.contact(ctx, event)?,
         }
         Ok(())
     }
@@ -1031,17 +1040,24 @@ impl Component for Viewer {
             .content(Grid::new().children(surface))
             .capture_pointer_on_press(true)
             .on_pointer_pressed(ctx.callback(|p: PointerEventInfo| {
-                Message::Drag(p.is_left_button_pressed.then_some((p.x, p.y)))
+                Message::Drag(if p.is_left_button_pressed {
+                    Contact::Down(p.pointer_id, (p.x, p.y))
+                } else {
+                    Contact::Cancel
+                })
             }))
             .on_pointer_moved(move |p: PointerEventInfo| {
                 if p.is_left_button_pressed {
-                    _ = move_sender.send(Message::Drag(Some((p.x, p.y))));
+                    _ = move_sender.send(Message::Drag(Contact::Move(p.pointer_id, (p.x, p.y))));
                 } else if let Some(sample) = &sampler {
                     sample(p.x, p.y);
                 }
             })
-            .on_pointer_released(ctx.callback(|_: PointerEventInfo| Message::Drag(None)))
-            .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(None)))
+            .on_pointer_released(
+                ctx.callback(|p: PointerEventInfo| Message::Drag(Contact::Up(p.pointer_id))),
+            )
+            .on_pointer_canceled(ctx.callback(|()| Message::Drag(Contact::Cancel)))
+            .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(Contact::Cancel)))
             .on_double_tapped(action(Action::Scale(Zoom::Fit)));
 
         let scene = self

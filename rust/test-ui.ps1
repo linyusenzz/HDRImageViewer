@@ -158,6 +158,12 @@ try {
     Invoke-ViewerInput invoke '滚轮缩放'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
     Assert-ViewerText '缩放 100%'
+    Invoke-ViewerInput touch '图片查看区' --gesture stretch --distance 180 --duration-ms 450
+    Assert-ViewerText '缩放 100%' -Absent
+    Invoke-ViewerInput touch '图片查看区' --gesture pinch --distance 180 --duration-ms 450
+    Assert-ViewerText '缩放 800%' -Absent
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
+    Assert-ViewerText '缩放 100%'
     Invoke-ViewerInput scroll '图片查看区' --wheel 1
     Assert-ViewerText '缩放 106%'
     Invoke-ViewerInput scroll '峰值亮度来源' --wheel -1
@@ -169,6 +175,9 @@ try {
     Assert-ViewerText 'MenuItem "设置"'
     Invoke-ViewerInput invoke '设置' --type MenuItem
     Assert-ViewerText 'ThemeSelector ComboBox'
+    Assert-ViewerText 'TouchpadGesturesToggle Button "触控缩放" [on]'
+    Invoke-ViewerInput invoke TouchpadGesturesToggle
+    Assert-ViewerText 'TouchpadGesturesToggle Button "触控缩放" [off]'
     Assert-ViewerText 'SkipCloudPlaceholdersToggle Button "避免下载云端文件" [on]'
     Assert-ViewerText 'PreloadAdjacentImagesToggle Button "预加载相邻图片" [on]'
     Invoke-ViewerInput invoke ThemeSelector
@@ -179,10 +188,12 @@ try {
     Invoke-ViewerInput invoke PreloadAdjacentImagesToggle
     Assert-ViewerText 'PreloadAdjacentImagesToggle Button "预加载相邻图片" [off]'
     $prefs = Get-Content -LiteralPath (Join-Path $root 'viewer.ini')
-    foreach ($setting in @('theme=light','preload=false','radius=2','skip_cloud=true')) {
+    foreach ($setting in @('theme=light','pinch=false','preload=false','radius=2','skip_cloud=true')) {
         if ($setting -notin $prefs) { throw "Missing setting $setting" }
     }
     Invoke-ViewerInput invoke SettingsBackButton
+    Assert-ViewerText '缩放 325%'
+    Invoke-ViewerInput touch '图片查看区' --gesture stretch --distance 180 --duration-ms 450
     Assert-ViewerText '缩放 325%'
     Invoke-ViewerInput invoke '切换 HDR 模式'
     Assert-ViewerText '峰值亮度来源' -Absent

@@ -58,17 +58,29 @@ impl Viewer {
     }
 
     pub(super) fn wheel_zoom(&mut self, delta: i32, point: (f64, f64)) -> Result<(), String> {
+        self.zoom_around(1.06f32.powf(delta as f32 / 120.), point, point)
+    }
+
+    pub(super) fn zoom_around(
+        &mut self,
+        factor: f32,
+        from: (f64, f64),
+        to: (f64, f64),
+    ) -> Result<(), String> {
         let before = self.magnification.scale(self.scales());
-        let scale = (before * 1.06f32.powf(delta as f32 / 120.)).clamp(0.01, 8.);
+        let scale = (before * factor).clamp(0.01, 8.);
         let ratio = scale / before;
         self.magnification = Zoom::Pixels(scale);
         if let Some(renderer) = &mut self.renderer {
-            let anchor =
-                |p: f64, length: f64| ((p / length).clamp(0., 1.) as f32 - 0.5) * (1. - ratio);
+            let anchor = |start: f64, end: f64, length: f64| {
+                let old = (start / length) as f32 - 0.5;
+                let new = (end / length) as f32 - 0.5;
+                new - old * ratio
+            };
             renderer.scale_pan(ratio);
             renderer.pan_by(
-                anchor(point.0, self.viewport.0),
-                anchor(point.1, self.viewport.1),
+                anchor(from.0, to.0, self.viewport.0),
+                anchor(from.1, to.1, self.viewport.1),
             );
         }
         self.draw()

@@ -312,6 +312,7 @@ impl Viewer {
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
+        self.contacts = Default::default();
         if let Some(crop) = self.crop.take() {
             self.magnification = crop.zoom;
             renderer.set_pan(crop.pan);

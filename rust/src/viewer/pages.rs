@@ -14,6 +14,7 @@ pub enum Page {
 pub enum Change {
     Theme(Option<usize>),
     Wheel(Option<usize>),
+    Pinch(bool),
     Inspector(bool),
     Filmstrip(bool),
     Gamut(Option<usize>),
@@ -46,7 +47,7 @@ impl Viewer {
             return Ok(());
         }
         self.page = page;
-        self.drag = None;
+        self.contacts = Default::default();
         self.chrome.overlay = false;
         self.navigation.reset_wheel();
         if page == Page::Image {
@@ -72,6 +73,7 @@ impl Viewer {
         match change {
             Change::Theme(Some(i)) if i < THEMES.len() => p.theme = THEMES[i],
             Change::Wheel(Some(i)) => p.wheel_zoom = i == 1,
+            Change::Pinch(v) => p.pinch = v,
             Change::Inspector(v) => p.inspector = v,
             Change::Filmstrip(v) => p.filmstrip = v,
             Change::Gamut(Some(i)) => p.clip = i == 1,
@@ -258,18 +260,26 @@ impl Viewer {
             ));
             groups.push(section(
                 "交互",
-                vec![card(
-                    "\u{e962}",
-                    "鼠标滚轮",
-                    "选择滚轮的看图操作。按住 Ctrl 时始终缩放。",
-                    select(
-                        "MouseWheelBehaviorSelector",
+                vec![
+                    card(
+                        "\u{e962}",
                         "鼠标滚轮",
-                        &["前后切图", "放大缩小"],
-                        p.wheel_zoom as usize,
-                        Change::Wheel,
+                        "选择滚轮的看图操作。按住 Ctrl 时始终缩放。",
+                        select(
+                            "MouseWheelBehaviorSelector",
+                            "鼠标滚轮",
+                            &["前后切图", "放大缩小"],
+                            p.wheel_zoom as usize,
+                            Change::Wheel,
+                        ),
                     ),
-                )],
+                    card(
+                        "\u{eda4}",
+                        "触控缩放",
+                        "在图片上用两根手指捏合或张开以缩放。",
+                        toggle("TouchpadGesturesToggle", "触控缩放", p.pinch, Change::Pinch),
+                    ),
+                ],
             ));
             groups.push(section(
                 "查看",

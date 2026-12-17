@@ -87,6 +87,7 @@ pub struct Preferences {
     pub inspector: bool,
     pub filmstrip: bool,
     pub wheel_zoom: bool,
+    pub pinch: bool,
 }
 
 // Slider positions and overrides only live for the current viewer session.
@@ -124,6 +125,7 @@ impl Default for Preferences {
             inspector: true,
             clip: false,
             wheel_zoom: false,
+            pinch: true,
             filmstrip: true,
         }
     }
@@ -171,6 +173,7 @@ impl Preferences {
                         .unwrap_or_default()
                 }
                 "clip" => result.clip = value == "true",
+                "pinch" => result.pinch = value != "false",
                 "wheel_zoom" => result.wheel_zoom = value == "true",
                 "filmstrip" => result.filmstrip = value != "false",
                 "inspector" => result.inspector = value == "true",
@@ -203,8 +206,13 @@ impl Preferences {
         fs::write(
             &temp,
             format!(
-                "theme={theme}\npreload={preload}\nradius={radius}\nskip_cloud={skip_cloud}\nmode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\n",
-                self.mode as u8, self.clip, self.inspector, self.wheel_zoom, self.filmstrip
+                "theme={theme}\npreload={preload}\nradius={radius}\nskip_cloud={skip_cloud}\nmode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\npinch={}\n",
+                self.mode as u8,
+                self.clip,
+                self.inspector,
+                self.wheel_zoom,
+                self.filmstrip,
+                self.pinch
             ),
         )?;
         fs::rename(temp, path)
@@ -237,6 +245,7 @@ mod tests {
             inspector: true,
             filmstrip: false,
             wheel_zoom: true,
+            pinch: false,
         };
         assert_eq!(Preferences::parse("radius=999").loading.radius, MAX_RADIUS);
         assert_eq!(Preferences::parse("radius=0").loading.radius, 1);
