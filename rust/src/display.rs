@@ -157,14 +157,24 @@ fn white_level(device: &[u16; 32]) -> Option<u32> {
     None
 }
 
+pub enum WindowEvent {
+    Output,
+    HostFocus,
+}
+
+pub fn host_has_focus(window: isize) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    window != 0 && unsafe { GetFocus() == HWND(window as _) }
+}
+
 struct Watch {
     monitor: std::cell::Cell<HMONITOR>,
-    notify: Box<dyn Fn()>,
+    notify: Box<dyn Fn(WindowEvent)>,
 }
 
 /// Install once from Reactor's window callback. The HWND owns the
 /// subscription until WM_NCDESTROY on this same thread.
-pub fn observe(window: isize, notify: impl Fn() + 'static) {
+pub fn observe(window: isize, notify: impl Fn(WindowEvent) + 'static) {
     let hwnd = HWND(window as _);
     unsafe {
         let state = Box::into_raw(Box::new(Watch {
@@ -192,6 +202,9 @@ unsafe extern "system" fn watch_proc(
             drop(Box::from_raw(ptr));
         } else {
             let watch = &*ptr;
+            if msg == WM_SETFOCUS {
+                (watch.notify)(WindowEvent::HostFocus);
+            }
             let refresh = match msg {
                 WM_MOVE => {
                     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -201,7 +214,7 @@ unsafe extern "system" fn watch_proc(
                 _ => false,
             };
             if refresh {
-                (watch.notify)();
+                (watch.notify)(WindowEvent::Output);
             }
         }
         DefSubclassProc(hwnd, msg, w, l)

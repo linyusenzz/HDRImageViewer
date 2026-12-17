@@ -60,7 +60,7 @@ pub enum Message {
     Crop(crop::Update),
     File(actions::Update),
     Size(WindowSize),
-    OutputChanged,
+    WindowEvent(display::WindowEvent),
     ExifExpanded(bool),
     Exif(Key, String),
     Wheel(i32, bool, windows::Foundation::Point),
@@ -522,7 +522,18 @@ impl Viewer {
                     self.exif_job = None;
                 }
             }
-            Message::OutputChanged => {
+            Message::WindowEvent(display::WindowEvent::HostFocus) => {
+                // If focus is still parked on the host after WinUI processes
+                // WM_SETFOCUS, XAML will not receive any navigation keys.
+                if self.page == Page::Image
+                    && self.current.is_some()
+                    && !self.file_actions.modal()
+                    && display::host_has_focus(self.window)
+                {
+                    _ = self.canvas.request_focus();
+                }
+            }
+            Message::WindowEvent(display::WindowEvent::Output) => {
                 self.display_timer = Some(ctx.set_timeout(
                     std::time::Duration::from_millis(180),
                     Message::Action(Action::Refresh),
@@ -686,8 +697,15 @@ impl Viewer {
                     // After a non-adjacent jump in the same album, let the user
                     // finish scrubbing before decoding a new neighbourhood.
                     // The image, cached previews and index are ready immediately.
-                    let jump = Arc::ptr_eq(&album.paths, &self.strip.album.paths)
-                        && album.index.abs_diff(self.strip.album.index) > 1;
+                    let distance = album.index.abs_diff(self.strip.album.index);
+                    let jump = Arc::ptr_eq(&album.paths, &self.strip.album.paths) && distance > 1;
+                    let loading = self.controls.prefs.loading;
+                    let jump_from = if jump && loading.preload && distance > loading.radius {
+                        self.strip.album.target(0)
+                    } else {
+                        None
+                    };
+                    self.cache.plan(&mut keys, jump_from);
                     if jump && let Some(key) = &self.current {
                         self.settle_jump = Some(ctx.set_timeout(
                             std::time::Duration::from_millis(500),
@@ -708,7 +726,6 @@ impl Viewer {
                     if self.strip_visible() {
                         self.strip.settle(ctx);
                     }
-                    self.cache.plan(&mut keys);
                     self.queue = keys;
                     self.prefetch(ctx);
                 }
@@ -934,8 +951,8 @@ impl Component for Viewer {
         let observer = ctx.sender();
         _ = ctx.run_window(move |window| {
             let handle = window.as_raw() as isize;
-            display::observe(handle, move || {
-                _ = observer.send(Message::OutputChanged);
+            display::observe(handle, move |event| {
+                _ = observer.send(Message::WindowEvent(event));
             });
             Message::Window(handle)
         });

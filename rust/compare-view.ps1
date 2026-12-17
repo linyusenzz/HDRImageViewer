@@ -44,8 +44,16 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
         $first = [ViewerProbe]::Wait($process, $false, $begin)
         Start-Sleep -Milliseconds 1100
         $times = for ($i=0; $i -lt ($Steps+2); $i++) {
-            $ms = [ViewerProbe]::Step($process, $i % 2 -eq 0, $Edges.IsPresent)
-            if ($i -ge 2) { $ms }
+            try {
+                $ms = [ViewerProbe]::Step($process, $i % 2 -eq 0, $Edges.IsPresent)
+            } catch {
+                $process.Refresh()
+                throw "$Build switch $($i+1) failed in '$($process.MainWindowTitle)'. $($_.Exception.Message)"
+            }
+            # Report the first visit and return separately from warm switches.
+            if ($i -eq 0) { $firstVisit = $ms }
+            elseif ($i -eq 1) { $firstReturn = $ms }
+            else { $ms }
             Start-Sleep -Milliseconds $DwellMs
         }
         # Sample after the last visible frame to keep process queries out of the timing loop.
@@ -62,6 +70,8 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
             PictureCount = if ($Edges) { $EdgeCount } else { 2 }
             DwellMs = $DwellMs
             StartMs = $first
+            FirstVisitMs = $firstVisit
+            FirstReturnMs = $firstReturn
             StepsMs = $times
             PeakWorkingSetMiB = $activePeak
             FinalPrivateMiB = $activePrivate
@@ -99,6 +109,8 @@ try {
             PeakWorkingSetMiB = ($group.Group.PeakWorkingSetMiB | ForEach-Object { [math]::Round($_,1) }) -join ', '
             FinalPrivateMiB = ($group.Group.FinalPrivateMiB | ForEach-Object { [math]::Round($_,1) }) -join ', '
             SettledPrivateMiB = ($group.Group.SettledPrivateMiB | ForEach-Object { [math]::Round($_,1) }) -join ', '
+            FirstVisitMs = ($group.Group.FirstVisitMs | ForEach-Object { [math]::Round($_,2) }) -join ', '
+            FirstReturnMs = ($group.Group.FirstReturnMs | ForEach-Object { [math]::Round($_,2) }) -join ', '
             SwitchCount = $stepsMs.Count
             SwitchMedianMs = [math]::Round(($stepsMs[[math]::Floor($mid)] + $stepsMs[[math]::Ceiling($mid)]) / 2, 2)
             SwitchP95Ms = [math]::Round($stepsMs[[math]::Ceiling($stepsMs.Count * 0.95)-1], 2)

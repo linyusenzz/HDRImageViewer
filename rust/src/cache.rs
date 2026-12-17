@@ -90,7 +90,7 @@ impl Cache {
         self.insert(key, texture);
     }
 
-    pub fn plan(&mut self, keys: &mut Vec<Key>) {
+    pub fn plan(&mut self, keys: &mut Vec<Key>, jump_from: Option<&std::path::Path>) {
         if let Some(previous) = &self.previous
             && let Some(index) = keys.iter().position(|key| key == previous)
             && index + 2 < keys.len()
@@ -98,14 +98,25 @@ impl Cache {
             let recent = keys.remove(index);
             keys.insert(keys.len() - 1, recent);
         }
-        self.retain(keys);
+        let keep_last = self
+            .previous
+            .as_ref()
+            .is_some_and(|key| Some(key.path.as_path()) == jump_from);
+        self.retain(keys, keep_last);
         self.sizes.retain(|(k, _)| keys.contains(k));
     }
 
-    fn retain(&mut self, keys: &[Key]) {
-        self.textures.retain(|(k, _)| keys.contains(k));
+    fn retain(&mut self, keys: &[Key], keep_last: bool) {
+        // A large jump can be a comparison between two distant images.
+        // Keep the last displayed texture without adding a read outside
+        // the preload radius. Leave at least half the budget for neighbours.
+        // A later take still needs the exact current file stamp.
+        self.textures.retain(|(k, texture)| {
+            keys.contains(k)
+                || (keep_last && self.previous.as_ref() == Some(k) && texture.bytes <= BUDGET / 2)
+        });
         self.textures
-            .sort_by_key(|(k, _)| keys.iter().position(|v| v == k));
+            .sort_by_key(|(k, _)| keys.iter().position(|v| v == k).unwrap_or(keys.len()));
     }
 
     // Repeated navigation can encounter the same over-budget neighbour
@@ -247,7 +258,7 @@ mod tests {
             cache.insert(key(i), create());
         }
         assert!(cache.contains(&key(1)));
-        cache.retain(&[key(3), key(2)]);
+        cache.retain(&[key(3), key(2)], false);
         assert!(!cache.contains(&key(1)));
         assert_eq!(cache.available_for(&[key(3)]), BUDGET - 20);
         assert_eq!(cache.remaining(), BUDGET - 40);
@@ -257,7 +268,7 @@ mod tests {
         changed.length -= 1;
         changed.modified += std::time::Duration::from_secs(1);
         assert!(cache.take(&changed).is_none());
-        cache.retain(&[key(2)]);
+        cache.retain(&[key(2)], false);
         assert!(cache.take(&key(3)).is_none());
         assert!(cache.take(&key(2)).is_some());
         let mut huge = create();
@@ -281,7 +292,7 @@ mod tests {
             }
         }
         let mut keys = vec![key(3), key(2), key(1)];
-        cache.plan(&mut keys);
+        cache.plan(&mut keys, None);
         assert_eq!(keys, vec![key(2), key(3), key(1)]);
         assert!(cache.fits(&key(1), &keys[..2]));
         let mut t = create();
@@ -291,8 +302,22 @@ mod tests {
         assert!(cache.contains(&key(3)));
         assert_eq!(cache.remaining(), 0);
         let mut next = vec![key(2), key(1)];
-        cache.plan(&mut next);
+        // A far jump may reuse an existing image but cannot schedule a
+        // download or decode of that old image outside the configured radius.
+        cache.plan(&mut next, Some(&key(3).path));
+        assert_eq!(next, vec![key(2), key(1)]);
+        assert!(cache.contains(&key(3)));
+        assert_eq!(cache.remaining(), 0);
+        let mut stale = key(3);
+        stale.length += 1;
+        assert!(cache.take(&stale).is_none());
+        cache.plan(&mut next, Some(&key(4).path));
         assert!(!cache.contains(&key(3)));
+        let mut large = create();
+        large.bytes = BUDGET / 2 + 1;
+        cache.leave(key(8), large);
+        cache.plan(&mut next, Some(&key(8).path));
+        assert!(!cache.contains(&key(8)));
     }
 
     #[test]
