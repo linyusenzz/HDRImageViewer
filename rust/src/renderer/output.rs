@@ -9,30 +9,33 @@ pub enum Transfer {
     #[default]
     Sdr,
     Pq,
-    Hlg,
+    Hlg(u16),
 }
 impl Transfer {
-    pub const ALL: [Self; 3] = [Self::Sdr, Self::Pq, Self::Hlg];
+    pub const ALL: [Self; 3] = [Self::Sdr, Self::Pq, Self::Hlg(1000)];
+    pub fn index(self) -> usize {
+        match self {
+            Self::Sdr => 0,
+            Self::Pq => 1,
+            Self::Hlg(_) => 2,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Sdr => "SDR PNG",
             Self::Pq => "HDR PNG (PQ)",
-            Self::Hlg => "HDR PNG (HLG)",
+            Self::Hlg(_) => "HDR PNG (HLG)",
         }
     }
     pub fn suffix(self) -> &'static str {
         match self {
             Self::Sdr => "SDR",
             Self::Pq => "PQ",
-            Self::Hlg => "HLG",
+            Self::Hlg(_) => "HLG",
         }
     }
     pub(super) fn flag(self) -> f32 {
-        match self {
-            Self::Sdr => 1.,
-            Self::Pq => 2.,
-            Self::Hlg => 3.,
-        }
+        (self.index() + 1) as f32
     }
 }
 
@@ -60,7 +63,8 @@ impl Renderer {
         let (w, h) = texture.dimensions();
         let hdr = transfer != Transfer::Sdr;
         let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
-        if (hdr && !texture.is_hdr())
+        if matches!(transfer,Transfer::Hlg(n) if !(400..=1000).contains(&n))
+            || (hdr && !texture.is_hdr())
             || left >= w
             || top >= h
             || width == 0
@@ -155,6 +159,45 @@ impl Renderer {
 mod tests {
     use super::*;
     #[test]
+    fn hlg_peak_matches_reference_gamma_and_clips_at_selected_luminance() {
+        let mut r = Renderer::new(8, 1).unwrap();
+        let nits = [0., 1., 80., 203., 400., 600., 1000., 2000.];
+        r.load(&Image {
+            width: 8,
+            height: 1,
+            pixels: Pixels::ScRgb(nits.map(|n| [n / 80., n / 80., n / 80., 1.]).to_vec()),
+        })
+        .unwrap();
+        for peak in [400, 600, 725, 1000] {
+            let mode = Transfer::Hlg(peak);
+            let full = r.output_region(None, mode).unwrap();
+            let cropped = r.output_region(Some([2, 0, 3, 1]), mode).unwrap();
+            assert_eq!(&full.pixels[16..40], cropped.pixels.as_slice());
+            let target = f64::from(peak);
+            let gamma = 1.2 + 0.42 * (target / 1000.).log10();
+            for (values, n) in full.pixels.as_chunks::<8>().0.iter().zip(nits) {
+                let scene = (f64::from(n) / target).min(1.).powf(1. / gamma);
+                let code = if scene <= 1. / 12. {
+                    (3. * scene).sqrt()
+                } else {
+                    0.17883277 * (12. * scene - 0.28466892).ln() + 0.55991073
+                };
+                let expected = (code * 65535.).round() as u16;
+                for pair in values[..6].as_chunks::<2>().0 {
+                    let actual = u16::from_le_bytes([pair[0], pair[1]]);
+                    assert!(
+                        actual.abs_diff(expected) <= 2,
+                        "peak={peak} nits={n} expected={expected} actual={actual}"
+                    );
+                }
+            }
+        }
+        for peak in [0, 399, 1001, u16::MAX] {
+            assert!(r.output_region(None, Transfer::Hlg(peak)).is_err());
+        }
+    }
+
+    #[test]
     #[ignore = "requires HDR_VIEWER_INTEGRATION with original C# EXR + PNG exports"]
     fn hdr_codes_match_release_exports() {
         let base = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
@@ -173,7 +216,7 @@ mod tests {
             (
                 "thumbnails/appearance-scene.exr",
                 "thumbnails/appearance-Hlg.png",
-                Transfer::Hlg,
+                Transfer::Hlg(1000),
             ),
         ] {
             let input = crate::decode::load(&base.join(source)).unwrap();

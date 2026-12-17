@@ -15,6 +15,7 @@ pub enum Command {
 
 pub enum Update {
     Transfer(Option<usize>),
+    HlgPeak(Option<f64>),
     Closed(ContentDialogResult),
     Picked(
         Key,
@@ -87,13 +88,37 @@ impl Viewer {
             return inspector::caption("SDR PNG · sRGB · 不透明").into();
         }
         let t = self.file_actions.transfer;
-        ComboBox::new()
+        let selector = ComboBox::new()
             .automation_id("ExportFormatSelector")
             .automation_name(format!("输出格式 · {}", t.label()))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .items_source(Transfer::ALL.into_iter().map(Transfer::label))
-            .selected_index(t as usize)
-            .on_selection_changed(ctx.callback(|i| Message::File(Update::Transfer(i))))
+            .selected_index(t.index())
+            .on_selection_changed(ctx.callback(|i| Message::File(Update::Transfer(i))));
+        let Transfer::Hlg(peak) = t else {
+            return selector.into();
+        };
+        let field = NumberBox::new()
+            .grid_column(1)
+            .automation_id("ExportHlgPeakBox")
+            .automation_name("HLG 峰值（尼特）")
+            .minimum(400.)
+            .maximum(1000.)
+            .small_change(100.)
+            .value(f64::from(peak))
+            .width(150.)
+            .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
+            .on_value_changed(ctx.callback(|value| Message::File(Update::HlgPeak(value))));
+        let peak_row = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .children((
+                inspector::caption("HLG 峰值（尼特）")
+                    .vertical_alignment(VerticalAlignment::Center),
+                field,
+            ));
+        StackPanel::new()
+            .spacing(6.)
+            .children((selector, peak_row))
             .into()
     }
     pub(super) fn file_dialog(&self, ctx: &ViewContext<Self>) -> ContentDialog {
@@ -123,7 +148,7 @@ impl Viewer {
                 .content(StackPanel::new().spacing(12.).children((
                     TextBlock::new().text(format!("{name}\n\n原文件副本保留图像和元数据。导出 PNG 使用原图尺寸，不保留透明度。")).text_wrapping(TextWrapping::Wrap),
                     self.output_selector(ctx),
-                    inspector::caption(if self.hdr {"SDR 为 8 位 sRGB。HDR 为 16 位 BT.2020，HLG 使用 1000 尼特参考峰值。"} else {"输出为 8 位 sRGB。"}),
+                    inspector::caption(if self.hdr {"SDR 为 8 位 sRGB。HDR 为 16 位 BT.2020，HLG 峰值可设为 400 至 1000 尼特。"} else {"输出为 8 位 sRGB。"}),
                 )))
         }
     }
@@ -216,8 +241,19 @@ impl Viewer {
             Update::Transfer(index) => {
                 if self.hdr
                     && let Some(&t) = index.and_then(|i| Transfer::ALL.get(i))
+                    && t.index() != self.file_actions.transfer.index()
                 {
                     self.file_actions.transfer = t;
+                }
+            }
+            Update::HlgPeak(value) => {
+                if matches!(self.file_actions.transfer, Transfer::Hlg(_)) {
+                    let nits = value
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(1000.)
+                        .round()
+                        .clamp(400., 1000.);
+                    self.file_actions.transfer = Transfer::Hlg(nits as u16);
                 }
             }
             Update::ClearNotice => {

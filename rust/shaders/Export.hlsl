@@ -19,10 +19,10 @@ float HlgOetf(float v)
 
 float3 EncodeHlg(float3 scRgb)
 {
-    // Invert the BT.2100 OOTF at the 1000-nit reference display.
-    float3 display = saturate(scRgb * (80.0 / 1000.0));
+    // HdrCapacity.zw holds the chosen scene peak (scRGB) and system gamma.
+    float3 display = saturate(scRgb / HdrCapacity.z);
     float luma = dot(display, float3(0.2627, 0.6780, 0.0593));
-    float3 scene = saturate(display * pow(max(luma, 0.000001), 1.0 / 1.2 - 1.0));
+    float3 scene = saturate(display * pow(max(luma, 0.000001), 1.0 / HdrCapacity.w - 1.0));
     return float3(HlgOetf(scene.r), HlgOetf(scene.g), HlgOetf(scene.b));
 }
 

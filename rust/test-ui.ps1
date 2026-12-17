@@ -83,6 +83,9 @@ try {
     Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
     Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · HDR PNG (HLG)"'
+    Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
+    Invoke-ViewerInput set-value ExportHlgPeakBox 600
+    Assert-ViewerText '最大1000" value="600"'
     Invoke-ViewerInput invoke CropAll
     Assert-ViewerText 'CropSize Text "640 × 320 px"'
     Invoke-ViewerInput invoke CropReset
@@ -181,6 +184,13 @@ try {
     Assert-ViewerText 'PrimaryButton Button "原文件副本"'
     Assert-ViewerText 'SecondaryButton Button "导出 PNG"'
     Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · SDR PNG"'
+    Assert-ViewerText 'ExportHlgPeakBox' -Absent
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
+    Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
+    Invoke-ViewerInput set-value ExportHlgPeakBox 725
+    Assert-ViewerText '最大1000" value="725"'
     Invoke-ViewerInput invoke CloseButton
     Assert-ViewerText 'PrimaryButton Button "原文件副本"' -Absent
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x2e'
