@@ -329,8 +329,8 @@ impl Viewer {
         self.live.reset();
         self.has_gain = texture.has_gain();
         self.hdr = texture.is_hdr();
-        if !self.hdr {
-            self.file_actions.transfer = Default::default();
+        if !self.hdr && self.file_actions.format.hdr() {
+            self.file_actions.format = Default::default();
         }
         self.apple = texture.apple();
         self.info = texture.info();

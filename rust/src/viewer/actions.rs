@@ -1,5 +1,5 @@
 use super::*;
-use crate::{files::actions as file, renderer::output::Transfer};
+use crate::{files::actions as file, renderer::output::ExportFormat};
 use std::time::Duration;
 use windows::Storage::Streams::InMemoryRandomAccessStream;
 
@@ -14,7 +14,7 @@ pub enum Command {
 }
 
 pub enum Update {
-    Transfer(Option<usize>),
+    ExportFormat(Option<usize>),
     HlgPeak(Option<f64>),
     Closed(ContentDialogResult),
     Picked(
@@ -34,7 +34,7 @@ pub(super) struct FileActions {
     busy: bool,
     stream: Option<InMemoryRandomAccessStream>,
     pub notice: Option<String>,
-    pub transfer: Transfer,
+    pub format: ExportFormat,
     timer: Option<ComponentTimer>,
 }
 
@@ -84,18 +84,20 @@ impl Viewer {
         )
     }
     pub(super) fn output_selector(&self, ctx: &ViewContext<Self>) -> View {
-        if !self.hdr {
-            return inspector::caption("SDR PNG · sRGB · 不透明").into();
-        }
-        let t = self.file_actions.transfer;
+        let t = self.file_actions.format;
         let selector = ComboBox::new()
             .automation_id("ExportFormatSelector")
             .automation_name(format!("输出格式 · {}", t.label()))
             .horizontal_alignment(HorizontalAlignment::Stretch)
-            .items_source(Transfer::ALL.into_iter().map(Transfer::label))
+            .items_source(
+                ExportFormat::choices(self.hdr)
+                    .iter()
+                    .copied()
+                    .map(ExportFormat::label),
+            )
             .selected_index(t.index())
-            .on_selection_changed(ctx.callback(|i| Message::File(Update::Transfer(i))));
-        let Transfer::Hlg(peak) = t else {
+            .on_selection_changed(ctx.callback(|i| Message::File(Update::ExportFormat(i))));
+        let ExportFormat::Hlg(peak) = t else {
             return selector.into();
         };
         let field = NumberBox::new()
@@ -144,11 +146,33 @@ impl Viewer {
                         .text_wrapping(TextWrapping::Wrap),
                 )
         } else {
-            dialog.title("导出图片").primary_button_text("原文件副本").secondary_button_text("导出 PNG")
+            let button = match self.file_actions.format {
+                ExportFormat::Tiff => "导出 TIFF",
+                ExportFormat::Jpeg => "导出 JPEG",
+                _ => "导出 PNG",
+            };
+            let note = match self.file_actions.format {
+                ExportFormat::Png => "8 位 sRGB，保留透明度。",
+                ExportFormat::Tiff => "16 位 sRGB，保留透明度。",
+                ExportFormat::Jpeg => "8 位 sRGB，透明区域合成到黑底。",
+                ExportFormat::Pq => "16 位 BT.2020 PQ，不保留透明度。",
+                ExportFormat::Hlg(_) => {
+                    "16 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。"
+                }
+            };
+            let description = TextBlock::new()
+                .text(format!(
+                    "{name}\n\n原文件副本保留图像和元数据。转换格式使用原图尺寸，不保留原始元数据。"
+                ))
+                .text_wrapping(TextWrapping::Wrap);
+            dialog
+                .title("导出图片")
+                .primary_button_text("原文件副本")
+                .secondary_button_text(button)
                 .content(StackPanel::new().spacing(12.).children((
-                    TextBlock::new().text(format!("{name}\n\n原文件副本保留图像和元数据。导出 PNG 使用原图尺寸，不保留透明度。")).text_wrapping(TextWrapping::Wrap),
+                    description,
                     self.output_selector(ctx),
-                    inspector::caption(if self.hdr {"SDR 为 8 位 sRGB。HDR 为 16 位 BT.2020，HLG 峰值可设为 400 至 1000 尼特。"} else {"输出为 8 位 sRGB。"}),
+                    inspector::caption(note),
                 )))
         }
     }
@@ -221,12 +245,12 @@ impl Viewer {
         &mut self,
         ctx: &ComponentContext<Self>,
         key: Key,
-        png: bool,
+        convert: bool,
         rect: Option<[u32; 4]>,
     ) {
-        let transfer = png.then_some(self.file_actions.transfer);
+        let format = convert.then_some(self.file_actions.format);
         self.file_actions.busy = ctx.run_window(move |window| {
-            let result = file::choose_destination(window.as_raw() as isize, &key.path, transfer)
+            let result = file::choose_destination(window.as_raw() as isize, &key.path, format)
                 .map_err(|e| format!("无法选择保存位置。{e}"));
             Message::File(Update::Picked(key, rect, result))
         });
@@ -238,22 +262,21 @@ impl Viewer {
         update: Update,
     ) -> Result<(), String> {
         match update {
-            Update::Transfer(index) => {
-                if self.hdr
-                    && let Some(&t) = index.and_then(|i| Transfer::ALL.get(i))
-                    && t.index() != self.file_actions.transfer.index()
+            Update::ExportFormat(index) => {
+                if let Some(&t) = index.and_then(|i| ExportFormat::choices(self.hdr).get(i))
+                    && t.index() != self.file_actions.format.index()
                 {
-                    self.file_actions.transfer = t;
+                    self.file_actions.format = t;
                 }
             }
             Update::HlgPeak(value) => {
-                if matches!(self.file_actions.transfer, Transfer::Hlg(_)) {
+                if matches!(self.file_actions.format, ExportFormat::Hlg(_)) {
                     let nits = value
                         .filter(|v| v.is_finite())
                         .unwrap_or(1000.)
                         .round()
                         .clamp(400., 1000.);
-                    self.file_actions.transfer = Transfer::Hlg(nits as u16);
+                    self.file_actions.format = ExportFormat::Hlg(nits as u16);
                 }
             }
             Update::ClearNotice => {
@@ -280,8 +303,8 @@ impl Viewer {
                         Command::Save,
                         ContentDialogResult::Primary | ContentDialogResult::Secondary,
                     ) => {
-                        let png = result == ContentDialogResult::Secondary;
-                        self.choose_output(ctx, key, png, None);
+                        let convert = result == ContentDialogResult::Secondary;
+                        self.choose_output(ctx, key, convert, None);
                     }
                     _ => {}
                 }
@@ -297,12 +320,12 @@ impl Viewer {
                 {
                     return Err("当前图片已更改，已取消导出".into());
                 }
-                let image = if let Some(transfer) = dest.transfer {
+                let image = if let Some(format) = dest.format {
                     Some(
                         self.renderer
                             .as_ref()
                             .unwrap()
-                            .output_region(rect, transfer)
+                            .output_region(rect, format)
                             .map_err(|e| e.to_string())?,
                     )
                 } else {

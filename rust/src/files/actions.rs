@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     cache::Key,
-    renderer::output::{Bitmap, Transfer},
+    renderer::output::{Bitmap, ExportFormat},
 };
 use std::{
     fs,
@@ -55,10 +55,28 @@ pub fn copy_path(path: &Path) -> WinResult<()> {
 
 fn encode(image: Bitmap) -> WinResult<InMemoryRandomAccessStream> {
     let stream = InMemoryRandomAccessStream::new()?;
-    let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::PngEncoderId()?, &stream)?.join()?;
+    let (codec, pixels, alpha) = match image.format {
+        ExportFormat::Png => (
+            BitmapEncoder::PngEncoderId()?,
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Straight,
+        ),
+        ExportFormat::Tiff => (
+            BitmapEncoder::TiffEncoderId()?,
+            BitmapPixelFormat::Rgba16,
+            BitmapAlphaMode::Straight,
+        ),
+        ExportFormat::Jpeg => (
+            BitmapEncoder::JpegEncoderId()?,
+            BitmapPixelFormat::Bgra8,
+            BitmapAlphaMode::Ignore,
+        ),
+        _ => return Err(windows::Win32::Foundation::E_INVALIDARG.into()),
+    };
+    let encoder = BitmapEncoder::CreateAsync(codec, &stream)?.join()?;
     encoder.SetPixelData(
-        BitmapPixelFormat::Bgra8,
-        BitmapAlphaMode::Ignore,
+        pixels,
+        alpha,
         image.width,
         image.height,
         96.,
@@ -114,25 +132,28 @@ pub fn delete(key: &Key) -> Result<(), String> {
 
 pub struct Destination {
     pub path: PathBuf,
-    pub transfer: Option<Transfer>,
+    pub format: Option<ExportFormat>,
 }
 
 pub fn choose_destination(
     owner: isize,
     path: &Path,
-    transfer: Option<Transfer>,
+    format: Option<ExportFormat>,
 ) -> WinResult<Option<Destination>> {
-    let png = transfer.is_some();
     let ext = path.extension().unwrap_or_default().to_string_lossy();
-    let ending = if png { "png" } else { &ext };
-    let description = if let Some(t) = transfer {
+    let ending = if let Some(t) = format {
+        t.extension()
+    } else {
+        &ext
+    };
+    let description = if let Some(t) = format {
         t.label().to_string()
     } else {
         format!("原始文件 ({ext})")
     };
     let description = HSTRING::from(description);
     let pattern = HSTRING::from(format!("*.{ending}"));
-    let suffix = transfer.map_or("副本", Transfer::suffix);
+    let suffix = format.map_or("副本", ExportFormat::suffix);
     let name = format!(
         "{}-{suffix}.{ending}",
         path.file_stem().unwrap_or_default().to_string_lossy()
@@ -163,7 +184,7 @@ pub fn choose_destination(
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let path = PathBuf::from(OsString::from_wide(name.as_wide()));
         CoTaskMemFree(Some(name.as_ptr().cast()));
-        Ok(Some(Destination { path, transfer }))
+        Ok(Some(Destination { path, format }))
     }
 }
 
@@ -176,7 +197,7 @@ fn write_hdr(output: &mut fs::File, image: Bitmap) -> Result<(), png::EncodingEr
     encoder.set_depth(png::BitDepth::Sixteen);
     encoder.set_compression(png::Compression::Fast);
     let mut png = encoder.write_header()?;
-    let transfer = if image.transfer == Transfer::Pq {
+    let transfer = if image.format == ExportFormat::Pq {
         16
     } else {
         18
@@ -201,25 +222,39 @@ fn write_hdr(output: &mut fs::File, image: Bitmap) -> Result<(), png::EncodingEr
     Ok(())
 }
 
-fn write_png(output: &mut fs::File, image: Bitmap) -> Result<(), String> {
-    if image.transfer != Transfer::Sdr {
+fn write_image(output: &mut fs::File, image: Bitmap) -> Result<(), String> {
+    if image.format.hdr() {
         return write_hdr(output, image).map_err(|e| e.to_string());
     }
-    fn read_png(image: Bitmap) -> WinResult<Vec<u8>> {
+    // The WinRT encoder owns the compressed stream. Drain it in bounded
+    // chunks instead of allocating two additional whole-file buffers.
+    fn write_sdr(output: &mut fs::File, image: Bitmap) -> WinResult<()> {
         let _apt = Apartment::enter()?;
         let stream = encode(image)?;
-        let n =
-            u32::try_from(stream.Size()?).map_err(|_| windows::Win32::Foundation::E_OUTOFMEMORY)?;
-        let bytes = stream
-            .ReadAsync(&Buffer::Create(n)?, n, InputStreamOptions::None)?
-            .join()?;
-        let reader = DataReader::FromBuffer(&bytes)?;
-        let mut encoded = vec![0; n as usize];
-        reader.ReadBytes(&mut encoded)?;
-        Ok(encoded)
+        let mut remaining = stream.Size()?;
+        if remaining == 0 {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        let capacity = remaining.min(256 * 1024) as u32;
+        let buffer = Buffer::Create(capacity)?;
+        let mut scratch = vec![0; capacity as usize];
+        while remaining > 0 {
+            let count = remaining.min(u64::from(capacity)) as u32;
+            let bytes = stream
+                .ReadAsync(&buffer, count, InputStreamOptions::None)?
+                .join()?;
+            let n = bytes.Length()?;
+            if n == 0 || n > count {
+                return Err(windows::Win32::Foundation::E_FAIL.into());
+            }
+            let chunk = &mut scratch[..n as usize];
+            DataReader::FromBuffer(&bytes)?.ReadBytes(chunk)?;
+            output.write_all(chunk)?;
+            remaining -= u64::from(n);
+        }
+        Ok(())
     }
-    let encoded = read_png(image).map_err(|e| e.to_string())?;
-    output.write_all(&encoded).map_err(|e| e.to_string())
+    write_sdr(output, image).map_err(|e| e.to_string())
 }
 
 // A failed encode leaves the destination and source untouched. The save
@@ -227,11 +262,11 @@ fn write_png(output: &mut fs::File, image: Bitmap) -> Result<(), String> {
 pub fn save(key: &Key, dest: Destination, image: Option<Bitmap>) -> Result<(), String> {
     unchanged(key)?;
     let path = dest.path;
-    if dest.transfer != image.as_ref().map(|b| b.transfer) {
+    if dest.format != image.as_ref().map(|b| b.format) {
         return Err("输出格式与像素数据不匹配".into());
     }
-    let expected = if dest.transfer.is_some() {
-        std::ffi::OsStr::new("png")
+    let expected = if let Some(format) = dest.format {
+        std::ffi::OsStr::new(format.extension())
     } else {
         key.path.extension().unwrap_or_default()
     };
@@ -263,7 +298,7 @@ pub fn save(key: &Key, dest: Destination, image: Option<Bitmap>) -> Result<(), S
     let mut output = fs::File::create_new(&temp).map_err(|e| e.to_string())?;
     let result = (|| {
         if let Some(data) = image {
-            write_png(&mut output, data)?;
+            write_image(&mut output, data)?;
         } else {
             let mut input = fs::File::open(&key.path).map_err(|e| e.to_string())?;
             let n = io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
@@ -287,11 +322,53 @@ mod tests {
     use super::*;
     fn image() -> Bitmap {
         Bitmap {
-            transfer: Transfer::Sdr,
+            format: ExportFormat::Png,
             width: 2,
             height: 1,
             pixels: vec![0, 0, 255, 255, 0, 255, 0, 255],
         }
+    }
+
+    #[test]
+    fn streams_sdr_png_larger_than_the_copy_buffer() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("hdr-large-png-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("source");
+        fs::write(&source, b"original").unwrap();
+        let key = Key::read(source.clone())?;
+        let path = dir.join("destination.png");
+        let mut state = 41u32;
+        let mut data = Vec::new();
+        for _ in 0..512 * 256 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            data.extend_from_slice(&state.to_le_bytes());
+        }
+        let image = Bitmap {
+            width: 512,
+            height: 256,
+            format: ExportFormat::Png,
+            pixels: data.clone(),
+        };
+        save(
+            &key,
+            Destination {
+                format: Some(image.format),
+                path: path.clone(),
+            },
+            Some(image),
+        )?;
+        assert!(path.metadata().unwrap().len() > 256 * 1024);
+        let crate::decode::Pixels::Rgba8(decoded) = crate::decode::load(&path)?.pixels else {
+            panic!("missing RGBA")
+        };
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        assert!(data == decoded);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(dir).unwrap();
+        Ok(())
     }
 
     #[test]
@@ -305,7 +382,7 @@ mod tests {
         let key = Key::read(source.clone())?;
         let destination = |path: &Path, png: bool| Destination {
             path: path.to_owned(),
-            transfer: png.then_some(Transfer::Sdr),
+            format: png.then_some(ExportFormat::Png),
         };
         assert!(save(&key, destination(&source, true), Some(image())).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"source");

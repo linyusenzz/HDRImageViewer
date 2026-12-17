@@ -1,5 +1,5 @@
 // Reuse the native-plane and gain-map presentation code at 1:1 in clean
-// full-HDR mode. Write BT.2020 directly to a 16-bit UNORM render target.
+// full-HDR mode. Output to sRGB or 16-bit UNORM render targets.
 #define NATIVE_GAIN_PLANES 1
 #include "Heif.hlsl"
 
@@ -26,21 +26,41 @@ float3 EncodeHlg(float3 scRgb)
     return float3(HlgOetf(scene.r), HlgOetf(scene.g), HlgOetf(scene.b));
 }
 
+float3 EncodeSrgb(float3 rgb)
+{
+    rgb = saturate(rgb);
+    return lerp(12.92 * rgb, 1.055 * pow(rgb, 1.0 / 2.4) - 0.055,
+        step(0.0031308, rgb));
+}
+
 float4 ExportPSMain(VertexOutput input) : SV_TARGET
 {
-    float4 pixel = 0.0;
+    // Render one source pixel per destination pixel without resampling codes.
+    uint width, height;
+    PrimaryTexture.GetDimensions(width, height);
+    float2 uv = ComputeRawImageUv(input.TexCoord);
+    float4 rgba = DecodeStorage(PrimaryTexture.Load(int3(uv * float2(width, height), 0)));
+    float alpha = rgba.a;
+    float3 color;
     [branch] if (GainMapControl.x > 0.5)
-        pixel = PSMain(input);
-    else
     {
-        // Render exactly one source pixel per destination pixel. Avoid
-        // derivatives and resampling of PQ codes even for very large crops.
-        uint width, height;
-        PrimaryTexture.GetDimensions(width, height);
-        float2 uv = ComputeRawImageUv(input.TexCoord);
-        float4 rgba = DecodeStorage(PrimaryTexture.Load(int3(uv * float2(width, height), 0)));
-        pixel = float4(SanitizeFinite3(DecodeBaseImageSample(rgba.rgb)) * saturate(rgba.a), 1.0);
+        // The clean gain-map shader composites over black. Recover straight
+        // color for the alpha-preserving targets with the original coverage.
+        color = PSMain(input).rgb;
+        if (alpha < 0.999 && alpha > 0.0)
+            color /= alpha;
     }
-    float3 wide = Bt709ToBt2020(pixel.rgb);
-    return float4(ViewerTools.z > 2.5 ? EncodeHlg(wide) : EncodePq(wide), pixel.a);
+    else
+        color = SanitizeFinite3(DecodeBaseImageSample(rgba.rgb));
+
+    // The 8-bit targets perform the sRGB transfer in hardware. The 16-bit
+    // UNORM target requires the transfer in this shader.
+    if (ViewerTools.z < 1.5)
+        return float4(color, alpha);                       // PNG
+    if (ViewerTools.z > 4.5)
+        return float4(color * alpha, 1.0);                 // JPEG
+    if (ViewerTools.z > 3.5)
+        return float4(EncodeSrgb(color), alpha);           // TIFF
+    float3 wide = Bt709ToBt2020(color * alpha);
+    return float4(ViewerTools.z > 2.5 ? EncodeHlg(wide) : EncodePq(wide), 1.0);
 }

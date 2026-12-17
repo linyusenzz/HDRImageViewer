@@ -258,7 +258,7 @@ struct Scene {
     controls: Controls,
     split: Option<f32>,
     clean: bool,
-    export: Option<(ID3D11PixelShader, output::Transfer)>,
+    export: Option<(ID3D11PixelShader, output::ExportFormat)>,
 }
 
 pub struct Renderer {
@@ -856,7 +856,7 @@ impl Renderer {
             let mut controls = scene.controls;
             controls.prefs.mode = mode;
             let mut constants = texture.constants(controls, scene.layout);
-            if let Some((_, output::Transfer::Hlg(nits))) = &scene.export {
+            if let Some((_, output::ExportFormat::Hlg(nits))) = &scene.export {
                 // HdrCapacity.xy remains available for gain-map reconstruction.
                 let peak = f32::from(*nits) / 80.;
                 constants.hdr_capacity[2..].copy_from_slice(&[peak, samples::hlg_gamma(peak)]);
@@ -1193,7 +1193,7 @@ mod tests {
             color::Color,
             files::actions::{Destination, save},
         };
-        use output::Transfer;
+        use output::ExportFormat;
         use std::fs;
         let dir =
             std::env::temp_dir().join(format!("hdr-png-{}-{}", std::process::id(), expected.len()));
@@ -1201,7 +1201,7 @@ mod tests {
         let source = dir.join("source.bin");
         fs::write(&source, b"source").unwrap();
         let key = Key::read(source.clone()).unwrap();
-        for (transfer, cicp) in [(Transfer::Pq, 16), (Transfer::Hlg(1000), 18)] {
+        for (transfer, cicp) in [(ExportFormat::Pq, 16), (ExportFormat::Hlg(1000), 18)] {
             let image = r.output_region(area, transfer).unwrap();
             let (w, h) = (image.width, image.height);
             assert_eq!(expected.len(), (w * h) as usize);
@@ -1210,7 +1210,7 @@ mod tests {
                 &key,
                 Destination {
                     path: path.clone(),
-                    transfer: Some(transfer),
+                    format: Some(transfer),
                 },
                 Some(image),
             )

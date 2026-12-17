@@ -5,42 +5,74 @@ use crate::settings::Mode;
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum Transfer {
+pub enum ExportFormat {
     #[default]
-    Sdr,
+    Png,
+    Jpeg,
+    Tiff,
     Pq,
     Hlg(u16),
 }
-impl Transfer {
-    pub const ALL: [Self; 3] = [Self::Sdr, Self::Pq, Self::Hlg(1000)];
+impl ExportFormat {
+    pub fn choices(hdr: bool) -> &'static [Self] {
+        const ALL: [ExportFormat; 5] = [
+            ExportFormat::Png,
+            ExportFormat::Jpeg,
+            ExportFormat::Tiff,
+            ExportFormat::Pq,
+            ExportFormat::Hlg(1000),
+        ];
+        if hdr { &ALL } else { &ALL[..3] }
+    }
     pub fn index(self) -> usize {
         match self {
-            Self::Sdr => 0,
-            Self::Pq => 1,
-            Self::Hlg(_) => 2,
+            Self::Png => 0,
+            Self::Jpeg => 1,
+            Self::Tiff => 2,
+            Self::Pq => 3,
+            Self::Hlg(_) => 4,
         }
+    }
+    pub fn hdr(self) -> bool {
+        matches!(self, Self::Pq | Self::Hlg(_))
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sdr => "SDR PNG",
+            Self::Png => "SDR PNG",
+            Self::Jpeg => "SDR JPEG",
+            Self::Tiff => "SDR TIFF (16 位)",
             Self::Pq => "HDR PNG (PQ)",
             Self::Hlg(_) => "HDR PNG (HLG)",
         }
     }
     pub fn suffix(self) -> &'static str {
         match self {
-            Self::Sdr => "SDR",
+            Self::Png | Self::Jpeg | Self::Tiff => "SDR",
             Self::Pq => "PQ",
             Self::Hlg(_) => "HLG",
         }
     }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Tiff => "tif",
+            _ => "png",
+        }
+    }
+    // Matches ViewerTools.z in Export.hlsl. Independent of menu order.
     pub(super) fn flag(self) -> f32 {
-        (self.index() + 1) as f32
+        match self {
+            Self::Png => 1.,
+            Self::Pq => 2.,
+            Self::Hlg(_) => 3.,
+            Self::Tiff => 4.,
+            Self::Jpeg => 5.,
+        }
     }
 }
 
 pub struct Bitmap {
-    pub transfer: Transfer,
+    pub format: ExportFormat,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -53,17 +85,18 @@ impl Renderer {
     }
 
     pub fn sdr_bitmap(&self) -> WinResult<Bitmap> {
-        self.output_region(None, Transfer::Sdr)
+        self.output_region(None, ExportFormat::Png)
     }
     pub fn image_size(&self) -> Option<(u32, u32)> {
         self.texture.as_ref().map(Texture::dimensions)
     }
-    pub fn output_region(&self, area: Option<[u32; 4]>, transfer: Transfer) -> WinResult<Bitmap> {
+    pub fn output_region(&self, area: Option<[u32; 4]>, format: ExportFormat) -> WinResult<Bitmap> {
         let texture = self.texture.as_ref().ok_or(E_POINTER)?;
         let (w, h) = texture.dimensions();
-        let hdr = transfer != Transfer::Sdr;
+        let hdr = format.hdr();
+        let high_depth = hdr || format == ExportFormat::Tiff;
         let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
-        if matches!(transfer,Transfer::Hlg(n) if !(400..=1000).contains(&n))
+        if matches!(format,ExportFormat::Hlg(n) if !(400..=1000).contains(&n))
             || (hdr && !texture.is_hdr())
             || left >= w
             || top >= h
@@ -82,7 +115,7 @@ impl Renderer {
             -(left as f32) / width as f32,
             -(top as f32) / height as f32,
         ];
-        let stride = width as usize * if hdr { 8 } else { 4 };
+        let stride = width as usize * if high_depth { 8 } else { 4 };
         let mut pixels = Vec::new();
         pixels
             .try_reserve_exact(stride * height as usize)
@@ -90,7 +123,7 @@ impl Renderer {
         let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
-            Format: if hdr {
+            Format: if high_depth {
                 DXGI_FORMAT_R16G16B16A16_UNORM
             } else {
                 DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
@@ -105,7 +138,7 @@ impl Renderer {
         controls.prefs.mode = if hdr { Mode::Alternate } else { Mode::Sdr };
         controls.prefs.clip = !hdr && self.controls.prefs.clip;
         unsafe {
-            let export = if hdr {
+            let export = {
                 let shader = created(|out| {
                     self.device.CreatePixelShader(
                         include_bytes!("../../shaders/Export.PS.cso"),
@@ -113,9 +146,7 @@ impl Renderer {
                         Some(out),
                     )
                 })?;
-                Some((shader, transfer))
-            } else {
-                None
+                Some((shader, format))
             };
             let buffer = created(|out| self.device.CreateTexture2D(&desc, None, Some(out)))?;
             let target =
@@ -149,7 +180,7 @@ impl Renderer {
         Ok(Bitmap {
             width,
             height,
-            transfer,
+            format,
             pixels,
         })
     }
@@ -169,7 +200,7 @@ mod tests {
         })
         .unwrap();
         for peak in [400, 600, 725, 1000] {
-            let mode = Transfer::Hlg(peak);
+            let mode = ExportFormat::Hlg(peak);
             let full = r.output_region(None, mode).unwrap();
             let cropped = r.output_region(Some([2, 0, 3, 1]), mode).unwrap();
             assert_eq!(&full.pixels[16..40], cropped.pixels.as_slice());
@@ -193,7 +224,7 @@ mod tests {
             }
         }
         for peak in [0, 399, 1001, u16::MAX] {
-            assert!(r.output_region(None, Transfer::Hlg(peak)).is_err());
+            assert!(r.output_region(None, ExportFormat::Hlg(peak)).is_err());
         }
     }
 
@@ -202,21 +233,21 @@ mod tests {
     fn hdr_codes_match_release_exports() {
         let base = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
         let mut r = Renderer::new(1, 1).unwrap();
-        for (source, target, transfer) in [
+        for (source, target, format) in [
             (
                 "synthetic-seed.exr",
                 "synthetic-hdr-pq-640x320.png",
-                Transfer::Pq,
+                ExportFormat::Pq,
             ),
             (
                 "thumbnails/appearance-scene.exr",
                 "thumbnails/appearance-Pq.png",
-                Transfer::Pq,
+                ExportFormat::Pq,
             ),
             (
                 "thumbnails/appearance-scene.exr",
                 "thumbnails/appearance-Hlg.png",
-                Transfer::Hlg(1000),
+                ExportFormat::Hlg(1000),
             ),
         ] {
             let input = crate::decode::load(&base.join(source)).unwrap();
@@ -226,7 +257,7 @@ mod tests {
                 (reference.width, reference.height)
             );
             r.load(&input).unwrap();
-            let out = r.output_region(None, transfer).unwrap();
+            let out = r.output_region(None, format).unwrap();
             let Pixels::Encoded16(codes, _) = reference.pixels else {
                 panic!("missing reference codes")
             };
@@ -256,6 +287,78 @@ mod tests {
         }
     }
     #[test]
+    fn sdr_exports_reopen_with_correct_depth_color_and_coverage() -> Result<(), String> {
+        use crate::{
+            cache::Key,
+            files::actions::{Destination, save},
+        };
+        let dir = std::env::temp_dir().join(format!("hdr-sdr-formats-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("source.bin");
+        std::fs::write(&source, b"source").unwrap();
+        let key = Key::read(source.clone())?;
+        let mut r = Renderer::new(16, 16)?;
+        let row = [
+            [111, 0, 0, 255],
+            [203, 66, 121, 128],
+            [0, 0, 0, 0],
+            [0, 122, 0, 255],
+        ];
+        r.load(&Image {
+            width: 4,
+            height: 1,
+            pixels: Pixels::Rgba8(row.concat()),
+        })?;
+        for &format in ExportFormat::choices(false) {
+            let image = r
+                .output_region(Some([1, 0, 2, 1]), format)
+                .map_err(|e| e.to_string())?;
+            match format {
+                ExportFormat::Png => assert_eq!(image.pixels, [121, 66, 203, 128, 0, 0, 0, 0]),
+                ExportFormat::Jpeg => assert_eq!(&image.pixels[4..], &[0, 0, 0, 255]),
+                ExportFormat::Tiff => assert_eq!(image.pixels.len(), 16),
+                _ => unreachable!(),
+            }
+            let path = dir.join(format!("test.{}", format.extension()));
+            let original = image.pixels.clone();
+            save(
+                &key,
+                Destination {
+                    path: path.clone(),
+                    format: Some(format),
+                },
+                Some(image),
+            )?;
+            let decoded = crate::decode::load(&path)?;
+            assert_eq!((decoded.width, decoded.height), (2, 1));
+            match (format, decoded.pixels) {
+                (ExportFormat::Png, Pixels::Rgba8(data)) => assert_eq!(data, row[1..=2].concat()),
+                (ExportFormat::Tiff, Pixels::Encoded16(data, _)) => {
+                    let words = original
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u16::from_le_bytes(b))
+                        .collect::<Vec<_>>();
+                    assert_eq!(data, words);
+                    assert_eq!(data[3], 128 * 257);
+                    assert_eq!(data[7], 0);
+                }
+                (ExportFormat::Jpeg, Pixels::Rgba8(data)) => {
+                    assert_eq!(&std::fs::read(&path).unwrap()[..3], &[0xff, 0xd8, 0xff]);
+                    assert_eq!(data[3], 255);
+                    assert_eq!(data[7], 255);
+                }
+                _ => panic!("Unexpected depth or pixel type for {format:?}"),
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn output_is_native_size_and_ignores_view_transforms() {
         let mut r = Renderer::new(40, 10).unwrap();
         r.load(&Image {
@@ -271,13 +374,15 @@ mod tests {
         let image = r.sdr_bitmap().unwrap();
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(image.pixels, [0, 0, 255, 255, 0, 255, 0, 255]);
-        let green = r.output_region(Some([1, 0, 1, 1]), Transfer::Sdr).unwrap();
+        let green = r
+            .output_region(Some([1, 0, 1, 1]), ExportFormat::Png)
+            .unwrap();
         assert_eq!(green.pixels, [0, 255, 0, 255]);
         assert!(
-            r.output_region(Some([1, 0, u32::MAX, 1]), Transfer::Sdr)
+            r.output_region(Some([1, 0, u32::MAX, 1]), ExportFormat::Png)
                 .is_err()
         );
-        assert!(r.output_region(None, Transfer::Pq).is_err());
+        assert!(r.output_region(None, ExportFormat::Pq).is_err());
         assert!(r.heatmap);
         assert_eq!(r.split, Some(0.25));
     }

@@ -187,6 +187,15 @@ try {
     Assert-ViewerText 'ExportHlgPeakBox' -Absent
     Invoke-ViewerInput invoke ExportFormatSelector
     Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'SDR JPEG' --type ListItem
+    Assert-ViewerText 'SecondaryButton Button "导出 JPEG"'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'SDR TIFF (16 位)' --type ListItem
+    Assert-ViewerText 'SecondaryButton Button "导出 TIFF"'
+    Assert-ViewerText '16 位 sRGB，保留透明度。'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
     Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
     Invoke-ViewerInput set-value ExportHlgPeakBox 725
