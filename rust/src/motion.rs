@@ -150,7 +150,7 @@ pub struct Clip {
 }
 
 impl Clip {
-    pub fn summary(&self) -> String {
+    pub fn source_label(&self) -> String {
         let source = if let Some(range) = self.embedded {
             format!("{} · {}", self.kind, tr!(EmbeddedClip, range.len))
         } else {
@@ -166,7 +166,13 @@ impl Clip {
         };
         if self.offline {
             format!("{source}\n{}", tr!(CloudClip))
-        } else if let Some(v) = &self.video {
+        } else {
+            source
+        }
+    }
+    pub fn summary(&self) -> String {
+        let source = self.source_label();
+        if let Some(v) = &self.video {
             format!("{source}\n{}", v.summary())
         } else {
             source

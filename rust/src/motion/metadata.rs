@@ -17,7 +17,17 @@ fn word(data: &[u8], offset: usize) -> u16 {
 }
 
 impl Video {
-    pub fn summary(&self) -> String {
+    // Windows decodes the transfer function and primaries into scRGB.
+    // A 10-bit track without a container transfer tag may carry it in-band.
+    pub fn prefer_float(&self) -> bool {
+        match self.color.map(|c| c[1]) {
+            Some(16 | 18) => true,
+            None | Some(0 | 2) => self.depth.is_some_and(|(luma, _)| luma > 8),
+            _ => false,
+        }
+    }
+
+    pub fn format(&self) -> String {
         let mut parts = Vec::new();
         if let Some(brand) = &self.brand {
             parts.push(brand.clone());
@@ -28,6 +38,10 @@ impl Video {
         if let Some((w, h)) = self.dimensions {
             parts.push(format!("{w} × {h}"));
         }
+        parts.join(" · ")
+    }
+    pub fn signal(&self) -> String {
+        let mut parts = Vec::new();
         if let Some((luma, chroma)) = self.depth {
             if luma == chroma {
                 parts.push(format!("{luma} bit"));
@@ -52,7 +66,7 @@ impl Video {
             if !gamut.is_empty() {
                 parts.push(gamut.into());
             }
-            if !curve.is_empty() {
+            if !curve.is_empty() && curve != gamut {
                 parts.push(curve.into());
             }
             parts.push(format!("CICP {primaries}/{transfer}/{matrix}"));
@@ -68,6 +82,14 @@ impl Video {
             );
         }
         parts.join(" · ")
+    }
+
+    pub fn summary(&self) -> String {
+        [self.format(), self.signal()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -121,12 +143,14 @@ fn scan(
                     v.brand = Some(String::from_utf8_lossy(&brand).trim().to_owned());
                 }
             }
-            (6, b"hvc1" | b"hev1" | b"avc1" | b"avc3" | b"mp4v" | b"av01" | b"vp09")
-                if v.codec.is_none() =>
-            {
+            (
+                6,
+                b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" | b"avc1" | b"avc3" | b"mp4v" | b"av01"
+                | b"vp09",
+            ) if v.codec.is_none() => {
                 let codec = match &kind {
                     b"avc1" | b"avc3" => "H.264",
-                    b"hvc1" | b"hev1" => "HEVC",
+                    b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => "HEVC",
                     b"av01" => "AV1",
                     b"vp09" => "VP9",
                     _ => "MPEG-4",

@@ -201,16 +201,26 @@ impl Viewer {
             ),
         ];
         if let Some(clip) = &self.live.clip {
-            details.push(group(
-                tr!(Photo),
-                "CompanionVideoExpander",
-                true,
-                vec![
-                    caption(clip.summary())
-                        .is_text_selection_enabled(true)
-                        .into(),
-                ],
-            ));
+            let mut info = vec![
+                caption(clip.source_label())
+                    .is_text_selection_enabled(true)
+                    .into(),
+            ];
+            if let Some(v) = &clip.video {
+                info.push(row(tr!(InspectorLabelVideo_Text), v.format()).into());
+                let signal = v.signal();
+                if !signal.is_empty() {
+                    info.push(
+                        row(tr!(InspectorLabelVideoHdr_Text), signal)
+                            .automation_id("CompanionVideoSignal")
+                            .into(),
+                    );
+                }
+            }
+            if let Some(path) = self.renderer.as_ref().and_then(Renderer::video_surface) {
+                info.push(caption(path).automation_id("CompanionVideoOutput").into());
+            }
+            details.push(group(tr!(Photo), "CompanionVideoExpander", true, info));
         }
         let mut items = Vec::new();
         if self.hdr {

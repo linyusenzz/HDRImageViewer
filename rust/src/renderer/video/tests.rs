@@ -1,0 +1,200 @@
+use super::*;
+use crate::{
+    cache::Key, files::actions::Apartment, motion, renderer::tests::readback, settings::Mode,
+};
+use std::{path::Path, sync::mpsc, time::Duration};
+use windows::{
+    Foundation::TypedEventHandler, Media::Playback::MediaPlayerFailedEventArgs, core::IInspectable,
+};
+
+#[test]
+fn rejected_fp16_reuses_fallback_until_requested_output_changes() {
+    let _apt = Apartment::enter().unwrap();
+    let mut r = Renderer::new(32, 16).unwrap();
+    let mut attempts = 0;
+    r.copy_video(32, 16, true, |_| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(E_INVALIDARG.into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+    let fallback = r.video.as_ref().unwrap().surface.clone();
+    assert!(!r.video.as_ref().unwrap().texture.is_hdr());
+    r.copy_video(32, 16, true, |surface| {
+        assert_eq!(*surface, fallback);
+        Ok(())
+    })
+    .unwrap();
+    r.copy_video(32, 16, false, |_| Ok(())).unwrap();
+    r.copy_video(32, 16, true, |_| Ok(())).unwrap();
+    let first = r.video.as_ref().unwrap().surface.clone();
+    assert!(r.video.as_ref().unwrap().texture.is_hdr());
+    r.copy_video(32, 16, true, |surface| {
+        assert_eq!(*surface, first);
+        Ok(())
+    })
+    .unwrap();
+    r.copy_video(32, 16, true, |surface| {
+        if *surface == first {
+            Err(E_INVALIDARG.into())
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert!(!r.video.as_ref().unwrap().texture.is_hdr());
+    assert!(
+        r.copy_video(32, 16, true, |_| Err(E_INVALIDARG.into()))
+            .is_err()
+    );
+    r.copy_video(16, 32, true, |_| Ok(())).unwrap();
+    assert_eq!(r.video.as_ref().unwrap().texture.dimensions(), (16, 32));
+    assert!(r.video.as_ref().unwrap().texture.is_hdr());
+    assert!(r.stop_video());
+    assert!(r.video_surface().is_none());
+}
+
+// Test the actual Windows codec, player surface, shader, and FP16 back buffer.
+// Explicit HDR output settings keep this independent of the monitor being used.
+#[test]
+#[ignore = "Run test-hdr-motion.ps1 with the Windows HEVC decoder installed"]
+fn media_player_hdr_output() {
+    let _apt = Apartment::enter().unwrap();
+    let dir =
+        std::env::var_os("HDR_VIEWER_VIDEO").expect("test-hdr-motion.ps1 sets HDR_VIEWER_VIDEO");
+    let mut r = Renderer::new(384, 192).unwrap();
+    r.controls.display.hdr = true;
+    r.controls.display.white = 2.;
+    r.controls.display.peak = 5.;
+    r.controls.white_nits = Some(400.);
+    r.controls.prefs.mode = Mode::Sdr;
+    for tag in ["color", "upright", "sdr709", "pq", "hlg", "embedded"] {
+        let key = Key::read(Path::new(&dir).join(format!("{tag}.jpg"))).unwrap();
+        let clip = motion::find(&key, || false).unwrap();
+        assert_eq!(clip.embedded.is_some(), tag == "embedded");
+        let floating = clip.video.as_ref().unwrap().prefer_float();
+        assert_eq!(floating, tag != "sdr709");
+        let (_, source) = clip.open().unwrap();
+        let player = MediaPlayer::new().unwrap();
+        player.SetIsVideoFrameServerEnabled(true).unwrap();
+        player.SetIsMuted(true).unwrap();
+        let (send, frames) = mpsc::channel();
+        let fail = send.clone();
+        let frame = player
+            .VideoFrameAvailable(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
+                move |_, _| {
+                    let _ = send.send(Ok(()));
+                    Ok(())
+                },
+            ))
+            .unwrap();
+        let failed = player
+            .MediaFailed(
+                &TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(
+                    move |_, args| {
+                        let _ = fail.send(Err(args
+                            .ok()
+                            .and_then(|a| a.ErrorMessage())
+                            .map(|s| s.to_string_lossy())
+                            .unwrap_or_default()));
+                        Ok(())
+                    },
+                ),
+            )
+            .unwrap();
+        player.SetSource(&source).unwrap();
+        player.Play().unwrap();
+        let mut levels = [0.; 4];
+        for pass in 0..3 {
+            frames
+                .recv_timeout(Duration::from_secs(8))
+                .expect("No frame from MediaPlayer")
+                .unwrap();
+            r.controls.display.hdr = pass < 2;
+            assert!(r.update_video(&player, floating).unwrap());
+            assert_eq!(
+                r.video.as_ref().unwrap().texture.is_hdr(),
+                floating && pass < 2
+            );
+            let image = readback(&r).unwrap();
+            let mut patch = [48, 144, 240, 336].map(|x| image[96 * 384 + x].map(samples::half));
+            if tag == "upright" {
+                // MediaPlayer applies the MOV rotation before giving us its
+                // natural dimensions. Check the new axis and letterbox.
+                assert_eq!(r.video.as_ref().unwrap().texture.dimensions(), (192, 384));
+                assert_eq!(patch[0][3], 0.);
+                patch = [168, 120, 72, 24].map(|y| image[y * 384 + 192].map(samples::half));
+            }
+            if tag == "color" {
+                if pass < 2 {
+                    for (i, actual) in patch.iter().enumerate() {
+                        let primary =
+                            std::array::from_fn(
+                                |channel| if i == 3 || i == channel { 1.25 } else { 0. },
+                            );
+                        let expected = samples::convert(primary, 2., false);
+                        for (c, value) in expected.into_iter().enumerate() {
+                            assert!(
+                                (actual[c] - value).abs() < 0.045,
+                                "BT.2020 {actual:?} vs {expected:?}"
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            for [red, green, blue, alpha] in patch {
+                assert!(
+                    (red - green).abs() < 0.01 + red * 0.02
+                        && (blue - green).abs() < 0.01 + green * 0.02,
+                    "{tag} {patch:?}"
+                );
+                assert_eq!(alpha, 1.);
+            }
+            let luma = patch.map(|p| p[1]);
+            println!(
+                "{tag} pass {pass}, back buffer in nits {:?}",
+                luma.map(|v| v * 80.)
+            );
+            if pass < 2 {
+                assert!(luma.windows(2).all(|w| w[0] < w[1]));
+                levels = luma;
+            } else {
+                assert!((0.1..=2.02).contains(&luma[3]));
+            }
+        }
+        assert_eq!(r.controls.prefs.mode, Mode::Sdr);
+        assert_eq!(r.controls.white_nits, Some(400.));
+        r.controls.display.hdr = true;
+        assert!(r.stop_video());
+        player.RemoveVideoFrameAvailable(frame).unwrap();
+        player.RemoveMediaFailed(failed).unwrap();
+        player.Close().unwrap();
+        source.Close().unwrap();
+        assert!(levels[0].abs() < 0.005);
+        match tag {
+            "color" => continue,
+            "pq" | "upright" => {
+                for (v, code) in levels.into_iter().zip([64., 509., 723., 940.]) {
+                    let expected =
+                        samples::pq_table()[((code - 64.) * 4096.0f32 / 876.).round() as usize];
+                    assert!(
+                        (v - expected).abs() < 0.01 + expected * 0.03,
+                        "{v} vs {expected}"
+                    );
+                }
+            }
+            "hlg" | "embedded" => {
+                // HLG is relative. Windows chooses the reference display peak.
+                assert!(levels[3] > 5.);
+                assert!((0.025..0.11).contains(&(levels[1] / levels[3])));
+                assert!((0.12..0.32).contains(&(levels[2] / levels[3])));
+            }
+            _ => assert!((levels[3] - 2.).abs() < 0.02),
+        }
+    }
+}

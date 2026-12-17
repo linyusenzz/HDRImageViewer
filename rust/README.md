@@ -19,7 +19,7 @@
 
 指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片或按 0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或在信息栏里更改显示模式，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
 
-左上角出现「动态」时点击或按空格键播放，再按一次停止。每张图默认静音。支持同名 MOV、MP4、M4V，以及 JPEG、HEIC、HEIF 和 AVIF 的内嵌视频。详情面板列出视频来源与可识别的编码参数。需要可用的 Windows 媒体解码器。视频当前按 SDR 显示，播放结束后恢复原图。
+左上角出现「动态」时点击或按空格键播放，再按一次停止。每张图默认静音。支持同名 MOV、MP4、M4V，以及 JPEG、HEIC、HEIF 和 AVIF 的内嵌视频。详情面板列出视频来源与可识别的编码参数。需要可用的 Windows 媒体解码器。HDR 屏幕上，PQ、HLG 和未标记传递函数的高位深 HEVC 视频优先使用 FP16 scRGB。SDR 视频、SDR 屏幕或浮点输出失败时使用 BGRA8。播放时可在「详情」→「动态照片」核对实际纹理格式。播放结束后恢复原图。
 
 在图片上右键或按 Shift+F10 可打开文件菜单。Ctrl+C 复制图像，Ctrl+Shift+C 复制路径，Ctrl+E 在资源管理器显示文件。Delete 需要确认后才调用系统删除，是否进入回收站取决于存储位置。Ctrl+S 可另存原文件副本，或转换格式并按原始尺寸导出。SDR 可选 8 位 sRGB PNG、JPEG 或 16 位 sRGB TIFF。PNG 和 TIFF 保留透明度，JPEG 将透明区域合成到黑底。HDR 图片可输出 BT.2020 PQ 或 HLG 的 16 位 PNG、JPEG XL、10 位 AVIF 或 HEIC。HLG 参考峰值可在 400 到 1000 尼特之间调节，默认 1000 尼特。线性 scRGB 可选 32 位浮点 TIFF、16 位半精度 OpenEXR 或 JPEG XR。HDR 导出将透明区域合成到黑底。整图和裁剪共用输出选项。选择 JPEG、HEIC 或 AVIF 增益图格式时，程序会从完整 HDR 重新生成 Display P3 基础图和单色或 RGB 增益图。转换格式后不保留原增益图及原始元数据，也不包含热图、分隔线和当前视图的缩放效果。
 
@@ -73,9 +73,11 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 .\rust\test-export.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-batch.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-motion.ps1
+# 还需要 Windows HEVC 解码器、带 libx265 的新版 FFmpeg，SDR 显示器加 -SdrDisplay
+.\rust\test-hdr-motion.ps1
 ```
 
-批量和动态照片测试还需要本地 FFmpeg。四个脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
+批量和动态照片测试还需要本地 FFmpeg。所有桌面测试脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
 
 下列可选测试需要本地样图。缓存测试用两张按文件名自然排序时相邻的 BT.2020 10 位不透明测试图。单独运行 `bench::decode_and_upload` 时可以将 `HDR_VIEWER_BENCH_INPUT` 设为分号分隔的其他图片路径。
 
@@ -89,6 +91,7 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml native_pl
 增益图测试使用 C# 集成测试生成的 `codecs` 目录，其中四张 HEIF 系列样图已有对应的 libultrahdr 浮点参考文件。以下命令为另外三张 JPEG 生成同样格式的参考文件。测试按集成测试的采样网格回读 scRGB 帧，分别换算至线性 Display P3 和 BT.2020，对照阈值为相对均方根误差 2.5%。本机 7 张样图结果为 0.176% 至 0.459%。
 
 ```powershell
+$env:HDR_VIEWER_VIDEO = & .\rust\bench\New-HdrMotionSamples.ps1
 $env:HDR_VIEWER_INTEGRATION = (Resolve-Path '.\artifacts\integration-1.0.50').Path
 $env:HDR_VIEWER_GAIN_SAMPLES = (Resolve-Path '.\artifacts\integration-1.0.50\codecs').Path
 foreach ($name in 'ultrahdr-Rgb.jpg', 'ultrahdr-Monochrome.jpg', 'alternate.jpg') {

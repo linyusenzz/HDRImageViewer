@@ -206,7 +206,13 @@ impl Viewer {
             Update::Frame => {
                 if let (Some(session), Some(r)) = (&self.live.player, &mut self.renderer) {
                     session.pending.store(false, Ordering::Relaxed);
-                    match r.update_video(&session.player) {
+                    let prefer_float = self
+                        .live
+                        .clip
+                        .as_ref()
+                        .and_then(|clip| clip.video.as_ref())
+                        .is_some_and(|video| video.prefer_float());
+                    match r.update_video(&session.player, prefer_float) {
                         Ok(false) => {}
                         Ok(true) => {
                             // Present without scheduling still-image analysis on every video frame.

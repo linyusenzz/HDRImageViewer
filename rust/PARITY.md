@@ -16,7 +16,7 @@
 | JPEG XL | 进程内 PQ、HLG、线性半精度、透明度和 jhgm 合成测试。已测压缩封装和紧凑色域字段 | 真实相机文件、完整压缩增益图样本及命令行回退 |
 | OpenEXR 和 Radiance | 原生 RGBA16F、带色度坐标和 Adobe 参考白的转换逻辑、RGBE / XYZE。正式版生成的 EXR 与原始线性渐变逐像素相对均方根误差 0.0546% | 超大图降采样预览、更多色域和多通道素材 |
 | 分析工具 | 详情、按需读取 EXIF、预览像素读数、亮度及 RGB 直方图、八档亮度热图和图例、分屏比较、CIE xy 色度分布、光谱轨迹、暗部筛选、非物理色度、指针取样、色域边界开关、增益图的 SDR 与 HDR 叠加 | 色度图明暗主题和布局细节、完整元数据来源、分析快照内存、超高分辨率分块回读和多屏验证 |
-| 动态照片 | 同名 MOV、MP4、M4V，内嵌 JPEG XMP 与 HEIF / AVIF mpvd，切片播放、空格键和静音、视频轨道信息，保护云端占位视频 | 当前以 SDR 纹理播放。还需验证真机 HDR 视频、旋转标记、音频和真实云盘 |
+| 动态照片 | 同名 MOV、MP4、M4V，内嵌 JPEG XMP 与 HEIF / AVIF mpvd，切片播放、空格键和静音、视频轨道信息，保护云端占位视频。PQ 和 HLG 的 FP16 播放、SDR 回退、90° MOV 旋转 | 还需验证实拍手机 HDR 视频、Dolby Vision、跨屏切换、音频和真实云盘 |
 | 编辑和导出 | 原文件副本、八个控制点和可移动的裁剪框、全图或裁剪区域导出 8 位 SDR PNG、JPEG、16 位 SDR TIFF、单层 HDR PNG、JPEG XL、AVIF、HEIC（PQ 和 HLG，HLG 峰值可调）、浮点 TIFF、OpenEXR 和 JPEG XR，以及重新生成单色或 RGB 增益图的 JPEG、HEIC 和 AVIF。支持 JPEG 增益图重建强度、原图复制和保留参数的双图层裁剪。拒绝覆盖原图，临时文件写入完成后替换 | Apple 和反向增益图暂不支持保留参数裁剪，更多外部查看器兼容性验证 |
 | 批量导出 | 「更多选项」打开独立窗口，多选、文件夹拖放、去重、移除、清空、进度、取消和重试、同名保护。支持原格式复制、SDR PNG / JPEG / 16 位 TIFF、HDR PQ / HLG PNG、PQ 的 JPEG XL / AVIF / HEIC、线性浮点 TIFF / OpenEXR / JPEG XR、单色增益图 JPEG / AVIF / HEIC | 还需验证真实资源管理器拖放、网络盘和云端路径 |
 | 设置和发行 | 本地 x64 构建与预览 ZIP、独立预览入口、设置和关于页。跟随系统、亮色与暗色主题，滚轮、侧栏、胶片条、色域、预加载开关和范围、避免下载云端文件，Windows 默认应用入口。跟随系统或选择 12 种语言，重启恢复当前图片 | 长译文在不同 DPI 下的布局、快捷键与辅助功能、文件关联、无开发依赖的干净系统验证、运行库部署、签名与安装包 |
@@ -57,12 +57,15 @@ Rust 使用与正式版 `ChromaticityDiagram.cs` 相同的 [CIE 1931 数据](../
 
 静态图首先呈现，随后只对当前图做后台识别。优先读取 JPEG 的 XMP 或 HEIF、AVIF 末尾顶层 `mpvd`，未匹配时依次检查同目录的同名 MOV、MP4、M4V。云端占位视频在点击播放前仅读取文件属性。内嵌视频以只读的 WinRT 随机访问流提供，限制偏移和长度，不落地提取整段。视频信息按 ISO BMFF 的轨道和样本描述解析，支持显示 HEVC 位深、色彩原色和传递函数等字段。
 
-[Windows MediaPlayer](https://learn.microsoft.com/en-us/uwp/api/windows.media.playback.mediaplayer.copyframetovideosurface) 把视频帧写入复用的 D3D11 BGRA8 纹理，沿用原来的缩放和浮点交换链。静态主图与增益图纹理继续保留，分析和导出针对静态图。当前视频按 SDR 处理，元数据标识 PQ 或 HLG 不代表播放时保留 HDR。
+[Windows MediaPlayer](https://learn.microsoft.com/en-us/uwp/api/windows.media.playback.mediaplayer.copyframetovideosurface) 把视频帧直接写入复用的 D3D11 纹理。检测到 HDR 输出和 PQ / HLG 视频时，请求 FP16 scRGB。容器未注明传递函数且 HEVC 位深超过 8 位时也优先使用 FP16。系统处理视频的传递函数和色域变换，查看器按绝对线性值呈现，不套用静态图的白点、模式和分屏。普通 SDR 视频、SDR 输出、浮点纹理创建或复制失败时走 BGRA8。详情页分开显示文件信号和实际输出。暂停播放后恢复静态主图，分析和导出始终针对静态图。
+
+`test-hdr-motion.ps1` 使用本机 HEVC 解码器、FFmpeg 的 libx265 和 H.264 编码器。合成灰阶和 BT.2020 原色视频，经 MediaPlayer 和查看器着色器后，在 Present 前读回 FP16 交换链。PQ 灰阶读数为 0、100.16、1,008.13 和 9,995 尼特，HLG 为 0、67.42、240.31 和 1,036.88 尼特。HLG 亮度随平台映射变化。BT.2020 三原色转换后保留了负 scRGB 分量。以上读数反映渲染值，实际显示亮度取决于系统和屏幕。另测 90° MOV 的轴向及留白、JPEG 内嵌 HLG、SDR 回退和拒绝浮点写入后复用 BGRA8。桌面测试核对视频格式与停止后恢复原图，源文件哈希不变。
 
 复测需要本地 FFmpeg（libx264、libaom-av1）、winapp 和可交互桌面。测试生成无声 H.264、红色 JPEG 和 PQ AVIF，由桌面像素探针核对红色静态图与绿色视频间的切换，检查自然播完、空格键、跨图停止和静音重置、损坏文件回退、进入裁剪及退出。结束时核对源文件哈希。
 
 ```powershell
 .\rust\test-motion.ps1 -Viewer .\rust\target\release\hdr-image-viewer.exe
+.\rust\test-hdr-motion.ps1 -Viewer .\rust\target\release\hdr-image-viewer.exe
 ```
 
 ### 批量导出

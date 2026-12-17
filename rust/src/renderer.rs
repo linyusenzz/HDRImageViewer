@@ -793,13 +793,21 @@ impl Renderer {
         };
         if let Some(frame) = &self.video {
             let texture = &frame.texture;
+            // MediaPlayer has already applied PQ/HLG decoding and gamut
+            // conversion. Preserve absolute scRGB without still-photo exposure,
+            // headroom, or SDR preview adjustments.
+            let mut controls = self.controls;
+            if texture.is_hdr() {
+                controls.prefs.mode = crate::settings::Mode::Alternate;
+                controls.white_nits = None;
+            }
             self.render_to(
                 &target,
                 texture,
                 Scene {
                     size: self.size,
                     layout: self.layout(texture, zoom),
-                    controls: self.controls,
+                    controls,
                     split: None,
                     clean: false,
                     export: None,
@@ -929,7 +937,7 @@ mod tests {
     }
 
     // Copy linear FP16 pixels before Present rotates the back buffer.
-    fn readback(renderer: &Renderer) -> WinResult<Vec<[u16; 4]>> {
+    pub(super) fn readback(renderer: &Renderer) -> WinResult<Vec<[u16; 4]>> {
         renderer.render_frame(1.0)?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: renderer.size.0,
