@@ -9,7 +9,8 @@ param(
     [ValidateRange(4, 100)][int]$EdgeCount = 4,
     [ValidateRange(25, 10000)][int]$DwellMs = 300,
     [ValidateRange(1, 20)][int]$Rounds = 4,
-    [ValidateRange(2, 100)][int]$Steps = 12
+    [ValidateRange(2, 100)][int]$Steps = 12,
+    [ValidateSet('png', 'avif', 'heic', 'jxl')][string]$Codec = 'png'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,14 +25,41 @@ Add-Type -TypeDefinition $code
 $root = Join-Path $PSScriptRoot ('target\screen-probe\' + [guid]::NewGuid().ToString('N'))
 $folder = Join-Path $root 'pictures'
 $null = New-Item -ItemType Directory -Path $folder
-$red = Join-Path $folder '1.png'
-[ViewerProbe]::Generate($red, $false)
-$green = Join-Path $folder '2.png'
-[ViewerProbe]::Generate($green, $true)
+# Encode once, before either viewer starts. Keep intermediate PNG files out
+# of the album so the two navigation targets always have the requested codec.
+$extension = $Codec.ToLowerInvariant()
+function New-ProbePicture([int]$Index, [bool]$Green) {
+    $output = Join-Path $folder "$Index.$extension"
+    if ($extension -eq 'png') {
+        [ViewerProbe]::Generate($output, $Green)
+        return $output
+    }
+    $png = Join-Path $root "$Index.png"
+    [ViewerProbe]::Generate($png, $Green)
+    $tools = Join-Path (Split-Path -Parent $PSScriptRoot) 'external\encoders\x64'
+    $log = Join-Path $root "$Index-encode.log"
+    switch ($extension) {
+        'avif' {
+            & "$tools\avifenc.exe" --ignore-profile --depth 10 --yuv 444 --qcolor 90 --speed 6 --cicp 9/16/9 --range full $png $output *> $log
+        }
+        'heic' {
+            & "$tools\heif-enc.exe" --bit-depth 10 --quality 90 --matrix_coefficients 9 --colour_primaries 9 --transfer_characteristic 16 --full_range_flag 1 --output $output $png *> $log
+        }
+        'jxl' {
+            & "$tools\cjxl.exe" $png $output --distance=1.0 --effort=7 -x color_space=RGB_D65_202_Rel_PeQ *> $log
+        }
+    }
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $output -PathType Leaf)) {
+        throw "Cannot create $output. See $log"
+    }
+    return $output
+}
+$red = New-ProbePicture 1 $false
+$green = New-ProbePicture 2 $true
 if ($Edges) {
     for ($i = 3; $i -le $EdgeCount; $i++) {
         $source = if ($i -eq $EdgeCount -or $i % 2 -eq 0) { $green } else { $red }
-        Copy-Item -LiteralPath $source -Destination (Join-Path $folder "$i.png")
+        Copy-Item -LiteralPath $source -Destination (Join-Path $folder "$i.$extension")
     }
 }
 function Measure-VisibleViewer([string]$Build, [string]$Exe) {
@@ -68,6 +96,7 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
         $process.Refresh()
         [PSCustomObject]@{
             Build = $Build
+            Codec = $extension
             ImageWidth = [ViewerProbe]::Width
             ImageHeight = [ViewerProbe]::Height
             Edges = $Edges.IsPresent

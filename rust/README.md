@@ -26,7 +26,7 @@ $preview = .\rust\package-msix.ps1
 
 构建时从项目的 `Strings/<语言>/Resources.resw` 读取正式版资源。`rust/strings/languages.txt` 定义顺序，`viewer.txt` 存放 Rust 新增文案，`labels.txt` 从译文生成快捷键及带格式名称的标签。构建会检查每种语言是否缺少条目、占位符是否一致，Rust 编译器会检查调用时的参数数量。预览包无需附带 XML。
 
-指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片或按 0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或在信息栏里更改显示模式，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
+指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键（也可按住 Shift）、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片、按 0 或 Ctrl+0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或在信息栏里更改显示模式，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
 
 左上角出现「动态」时点击或按空格键播放，再按一次停止。每张图默认静音。支持同名 MOV、MP4、M4V，以及 JPEG、HEIC、HEIF 和 AVIF 的内嵌视频。详情面板列出视频来源与可识别的编码参数。需要可用的 Windows 媒体解码器。HDR 屏幕上，PQ、HLG 和未标记传递函数的高位深 HEVC 视频优先使用 FP16 scRGB。SDR 视频、SDR 屏幕或浮点输出失败时使用 BGRA8。播放时可在「详情」→「动态照片」核对实际纹理格式。播放结束后恢复原图。
 
@@ -36,9 +36,13 @@ $preview = .\rust\package-msix.ps1
 
 在「更多选项」中打开「批量导出」。可以多选图片，或把图片和文件夹拖入独立窗口。选好格式和输出目录，点击「开始导出」。支持 SDR PNG、JPEG、16 位 SDR TIFF、HDR PQ 和 HLG PNG（批量 HLG 固定 1000 尼特）、PQ 的 JPEG XL、AVIF 和 HEIC，线性浮点 TIFF、OpenEXR 和 JPEG XR，以及原文件副本。JPEG、HEIC 和 AVIF 的增益图选项默认使用单色。导出为 HDR 需要源图有 HDR 数据。同名文件自动编号，失败不影响后续文件。取消或关闭批量窗口时保留已完成的文件，窗口仍打开时可点「重试未完成」。Ctrl 或 Shift 配合点击可多选，Ctrl+A 全选，Delete 只从队列中移除。
 
-点击标题栏的「裁剪」后，拖动选区或八个手柄可移动和调整裁剪框。按 Esc 取消，选择「另存为」导出选区，原图不变。窄窗口下部分命令收进「更多选项」，裁剪控件显示在图片下方。
+窗口缩小时，标题栏会按顺序把放不下的命令移入「更多选项」。最小窗口为 420 × 320 DIP，包含边框。胶片栏、显示模式和全屏仍可分别用 B、G、F11 操作。
 
-按 **I** 显示或隐藏信息栏。选择「详情」可查文件、解码器、HDR 信号、拍摄参数及显示设置。拍摄参数按需读取，受系统安装的元数据组件影响。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
+选择「裁剪」后，拖动选区或八个手柄调整裁剪框。输出选项按原图支持的能力提供 SDR 预览、保留原增益图、转为 Ultra HDR 和单层 HDR 转换。单层 HDR 默认使用 PQ，选择 HLG 后可以调峰值。EXR、浮点 TIFF 和 JPEG XR 使用线性输出。选择「完成」后指定另存位置，按 Esc 取消，原图不变。
+
+窄窗口下裁剪控件显示在图片下方。可以在面板内滚动查看选区尺寸、坐标、重置和全选。调整窗口时保留原图像素坐标。裁剪期间底栏显示文件位置和适应窗口的缩放比例，暂时停用翻图、缩放和全屏。
+
+按 **I** 显示或隐藏信息栏，打开图片后也可以用 **Alt+Enter**。选择「详情」可查文件、解码器、HDR 信号、拍摄参数及显示设置。拍摄参数按需读取，受系统安装的元数据组件影响。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
 
 选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。开启亮度热图可查看八档亮度分布。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。「色域」页显示预览的 CIE 1931 xy 分布，可切换 sRGB、Display P3 和 BT.2020 边界，查看指针位置对应的 xy 坐标、亮度和色域归属。可选择忽略低于 0.01、0.1 或 1 尼特的像素。红叉代表光谱边界外的非物理色度。筛选只影响色度统计。对于含可渲染增益图的图片，开启叠加可分别查看青色 SDR、橙色 HDR 和灰色重叠区域。重叠表示处于同一个色度网格，两层亮度可能不同。按 F 或 F11 切换全屏，Esc 退出全屏。
 
@@ -78,7 +82,7 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml
 cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Cargo.toml -- -D warnings
 ```
 
-默认测试包括 D3D11 纹理回读、四种显示模式、PQ 和 HLG 亮度、线性光缩小、缩放、滚轮、文件导航、缓存预算和解码边界。桌面交互回归另需 Windows App Development CLI、PowerShell 7 和正式版集成测试样片。请在简体中文桌面依次运行，脚本会启动测试窗口并发送鼠标和键盘输入。测试样片与偏好使用独立临时目录。单图导出测试通过系统保存对话框输出文件，检查整图哈希、裁剪后的增益图和三个重建强度的 PQ 亮度。裁剪验证需要仓库里的 ultrahdr_app.exe。
+默认测试包括 D3D11 纹理回读、四种显示模式、PQ 和 HLG 亮度、线性光缩小、缩放、滚轮、文件导航、缓存预算和解码边界。桌面交互回归另需 Windows App Development CLI、PowerShell 7 和正式版集成测试样片。请在简体中文桌面依次运行，脚本会启动测试窗口并发送鼠标和键盘输入。测试样片与偏好使用独立临时目录。单图导出测试通过系统保存对话框输出文件，检查整图哈希、保留与重新生成的增益图裁剪、HLG PNG 的位深和色彩标记、三个重建强度的 PQ 亮度。裁剪验证需要仓库里的 ultrahdr_app.exe。
 
 ```powershell
 .\rust\test-ui.ps1 -Integration .\artifacts\integration-1.0.50
@@ -89,6 +93,14 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 .\rust\test-motion.ps1
 # 还需要 Windows HEVC 解码器、带 libx265 的新版 FFmpeg，SDR 显示器加 -SdrDisplay
 .\rust\test-hdr-motion.ps1
+```
+
+[窗口对照测试](test-layout.ps1)需要已解压的正式版 1.0.50.0 x64 便携包。在没有运行正式版的情况下执行下列命令，脚本使用各自独立的设置和样片副本。
+
+```powershell
+$sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Hash
+$official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
+.\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 ```
 
 批量和动态照片测试还需要本地 FFmpeg。所有桌面测试脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
@@ -120,7 +132,7 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 
 ### 本机对照结果
 
-下面保留最初的 HEIF 预览对照。含 JPEG XL、PNG、EXR 以及复用缓冲后的两轮全尺寸对照见[最新测试结果](PARITY.md#解码和上传性能)。
+[桌面性能对照](PARITY.md#窄窗口和裁剪界面更新后)记录了 PNG、HEIC、AVIF 和 JPEG XL 从启动或按键到桌面出现目标图片的耗时。下面保留最初的 HEIF 预览对照。含 JPEG XL、PNG、EXR 以及复用缓冲后的两轮全尺寸对照见[最新测试结果](PARITY.md#解码和上传性能)。
 
 Ryzen 7 9850X3D、RTX 5080，两张 4000 × 3000 合成测试图，每种预热 3 次后交替测量 15 次。下表是从开始解码到 D3D11 纹理及视图创建完成的 CPU 端耗时中位数。C# 基准调用 1.0.50 发布程序集的 `DecodeDocumentAsync`，使用预先探测的文档，再通过 Vortice 创建同格式不可变纹理。两端使用相同的 libheif。未计入启动、UI 排队、实际绘制、GPU 完成或屏幕刷新。
 
