@@ -113,6 +113,8 @@ foreach ($name in 'ultrahdr-Rgb.jpg', 'ultrahdr-Monochrome.jpg', 'alternate.jpg'
 cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --include-ignored --nocapture --test-threads=1
 ```
 
+上面的 `--include-ignored` 还会读取主屏 EDID，需要主屏连接单独的显示目标并可读取 EDID。在远程会话、复制屏幕或缺少 EDID 的设备上，可追加 `--skip primary_monitor_descriptor` 跳过这项实机检查。默认测试包含合成数据的回退阈值和损坏输入检查。
+
 ### 本机对照结果
 
 下面保留最初的 HEIF 预览对照。含 JPEG XL、PNG、EXR 以及复用缓冲后的两轮全尺寸对照见[最新测试结果](PARITY.md#解码和上传性能)。

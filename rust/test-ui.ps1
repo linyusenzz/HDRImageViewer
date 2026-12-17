@@ -18,6 +18,7 @@ $null = New-Item -ItemType Directory -Path $root
 $gain = Join-Path $root 'a.jpg'
 $pq = Join-Path $root 'b.png'
 $broken = Join-Path $root 'aa.jpg'
+$badPath = Join-Path $root 'bad.png'
 $process = $null
 
 if(!('ProbeSize' -as [type])){ Add-Type -TypeDefinition @'
@@ -70,9 +71,6 @@ try {
     Close-TestViewer
 
     # A failed command-line open must also leave a usable empty window.
-    $invalid = Join-Path $root 'invalid'
-    $null = New-Item -ItemType Directory -Path $invalid
-    $badPath = Join-Path $invalid 'bad.png'
     [IO.File]::WriteAllBytes($badPath, [byte[]](1,2,3))
     Start-TestViewer $badPath
     Assert-ViewerText '未打开图片'
@@ -81,6 +79,7 @@ try {
     Invoke-ViewerInput invoke InspectorAnalysisTab
     Assert-ViewerText 'HistogramEmptyText'
     Close-TestViewer
+    Remove-Item -LiteralPath $badPath
 
     Start-TestViewer $pq
     Assert-ViewerText '16 bit · PQ'
@@ -383,7 +382,7 @@ try {
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $oldSettings
     Close-TestViewer
-    foreach ($file in @($gain, $pq, $broken, (Join-Path $root 'viewer.ini'))) {
+    foreach ($file in @($gain, $pq, $broken, $badPath, (Join-Path $root 'viewer.ini'))) {
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
     }
     if (!(Get-ChildItem -LiteralPath $root -Force)) { [IO.Directory]::Delete($root, $false) }
