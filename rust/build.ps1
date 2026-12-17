@@ -59,6 +59,10 @@ if ($CompileShader) {
     $shader = Join-Path $PSScriptRoot 'shaders\Heif.PS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E HeifPSMain /Fo $shader $source
     if ($LASTEXITCODE -ne 0) { throw 'HEIF shader compilation failed.' }
+    $source = Join-Path $PSScriptRoot 'shaders\Export.hlsl'
+    $shader = Join-Path $PSScriptRoot 'shaders\Export.PS.cso'
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /Gfa /T ps_5_0 /E ExportPSMain /Fo $shader $source
+    if ($LASTEXITCODE -ne 0) { throw 'HDR output shader compilation failed.' }
     $source = Join-Path $repo 'Rendering\Shaders\GainMap.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Gain.PS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /D NATIVE_GAIN_PLANES=1 /T ps_5_0 /E PSMain /Fo $shader $source

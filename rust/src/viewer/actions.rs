@@ -1,5 +1,5 @@
 use super::*;
-use crate::files::actions as file;
+use crate::{files::actions as file, renderer::output::Transfer};
 use std::time::Duration;
 use windows::Storage::Streams::InMemoryRandomAccessStream;
 
@@ -14,6 +14,7 @@ pub enum Command {
 }
 
 pub enum Update {
+    Transfer(Option<usize>),
     Closed(ContentDialogResult),
     Picked(
         Key,
@@ -32,6 +33,7 @@ pub(super) struct FileActions {
     busy: bool,
     stream: Option<InMemoryRandomAccessStream>,
     pub notice: Option<String>,
+    pub transfer: Transfer,
     timer: Option<ComponentTimer>,
 }
 
@@ -80,6 +82,20 @@ impl Viewer {
             }),
         )
     }
+    pub(super) fn output_selector(&self, ctx: &ViewContext<Self>) -> View {
+        if !self.hdr {
+            return inspector::caption("SDR PNG · sRGB · 不透明").into();
+        }
+        let t = self.file_actions.transfer;
+        ComboBox::new()
+            .automation_id("ExportFormatSelector")
+            .automation_name(format!("输出格式 · {}", t.label()))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .items_source(Transfer::ALL.into_iter().map(Transfer::label))
+            .selected_index(t as usize)
+            .on_selection_changed(ctx.callback(|i| Message::File(Update::Transfer(i))))
+            .into()
+    }
     pub(super) fn file_dialog(&self, ctx: &ViewContext<Self>) -> ContentDialog {
         let dialog = ContentDialog::new()
             .is_open(self.file_actions.modal())
@@ -103,8 +119,12 @@ impl Viewer {
                         .text_wrapping(TextWrapping::Wrap),
                 )
         } else {
-            dialog.title("导出图片").primary_button_text("原文件副本").secondary_button_text("SDR PNG")
-                .content(TextBlock::new().text(format!("{name}\n\n原文件副本保留原始图像和元数据。SDR PNG 按原始尺寸转换为 sRGB，使用不透明背景。")).text_wrapping(TextWrapping::Wrap))
+            dialog.title("导出图片").primary_button_text("原文件副本").secondary_button_text("导出 PNG")
+                .content(StackPanel::new().spacing(12.).children((
+                    TextBlock::new().text(format!("{name}\n\n原文件副本保留图像和元数据。导出 PNG 使用原图尺寸，不保留透明度。")).text_wrapping(TextWrapping::Wrap),
+                    self.output_selector(ctx),
+                    inspector::caption(if self.hdr {"SDR 为 8 位 sRGB。HDR 为 16 位 BT.2020，HLG 使用 1000 尼特参考峰值。"} else {"输出为 8 位 sRGB。"}),
+                )))
         }
     }
 
@@ -176,8 +196,9 @@ impl Viewer {
         png: bool,
         rect: Option<[u32; 4]>,
     ) {
+        let transfer = png.then_some(self.file_actions.transfer);
         self.file_actions.busy = ctx.run_window(move |window| {
-            let result = file::choose_destination(window.as_raw() as isize, &key.path, png)
+            let result = file::choose_destination(window.as_raw() as isize, &key.path, transfer)
                 .map_err(|e| format!("无法选择保存位置。{e}"));
             Message::File(Update::Picked(key, rect, result))
         });
@@ -189,6 +210,13 @@ impl Viewer {
         update: Update,
     ) -> Result<(), String> {
         match update {
+            Update::Transfer(index) => {
+                if self.hdr
+                    && let Some(&t) = index.and_then(|i| Transfer::ALL.get(i))
+                {
+                    self.file_actions.transfer = t;
+                }
+            }
             Update::ClearNotice => {
                 self.file_actions.notice = None;
                 self.file_actions.timer = None;
@@ -230,12 +258,12 @@ impl Viewer {
                 {
                     return Err("当前图片已更改，已取消导出".into());
                 }
-                let image = if dest.png {
+                let image = if let Some(transfer) = dest.transfer {
                     Some(
                         self.renderer
                             .as_ref()
                             .unwrap()
-                            .sdr_region(rect)
+                            .output_region(rect, transfer)
                             .map_err(|e| e.to_string())?,
                     )
                 } else {

@@ -290,7 +290,7 @@ impl Viewer {
             .height(if full { 0. } else { 48. })
             .content(
                 Grid::new()
-                    .width((self.chrome.width - 212.).max(206.))
+                    .width((self.chrome.width - 296.).max(122.))
                     .columns([GridLength::Auto, GridLength::STAR])
                     .children((commands.vertical_alignment(VerticalAlignment::Center), name)),
             )

@@ -1,7 +1,10 @@
 //! File operations shared by the title bar, shortcuts and canvas menu.
 //! Only the pickers, Explorer and Clipboard publication run on the UI thread.
 use super::*;
-use crate::{cache::Key, renderer::output::Bitmap};
+use crate::{
+    cache::Key,
+    renderer::output::{Bitmap, Transfer},
+};
 use std::{
     fs,
     io::{self, Write},
@@ -111,20 +114,25 @@ pub fn delete(key: &Key) -> Result<(), String> {
 
 pub struct Destination {
     pub path: PathBuf,
-    pub png: bool,
+    pub transfer: Option<Transfer>,
 }
 
-pub fn choose_destination(owner: isize, path: &Path, png: bool) -> WinResult<Option<Destination>> {
+pub fn choose_destination(
+    owner: isize,
+    path: &Path,
+    transfer: Option<Transfer>,
+) -> WinResult<Option<Destination>> {
+    let png = transfer.is_some();
     let ext = path.extension().unwrap_or_default().to_string_lossy();
     let ending = if png { "png" } else { &ext };
-    let description = if png {
-        "SDR PNG".to_string()
+    let description = if let Some(t) = transfer {
+        t.label().to_string()
     } else {
         format!("原始文件 ({ext})")
     };
     let description = HSTRING::from(description);
     let pattern = HSTRING::from(format!("*.{ending}"));
-    let suffix = if png { "SDR" } else { "副本" };
+    let suffix = transfer.map_or("副本", Transfer::suffix);
     let name = format!(
         "{}-{suffix}.{ending}",
         path.file_stem().unwrap_or_default().to_string_lossy()
@@ -155,11 +163,48 @@ pub fn choose_destination(owner: isize, path: &Path, png: bool) -> WinResult<Opt
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let path = PathBuf::from(OsString::from_wide(name.as_wide()));
         CoTaskMemFree(Some(name.as_ptr().cast()));
-        Ok(Some(Destination { path, png }))
+        Ok(Some(Destination { path, transfer }))
     }
 }
 
+// GPU readback is RGBA16 little-endian. Stream RGB48 in PNG network byte
+// order with one row of scratch space instead of a second full-size image.
+fn write_hdr(output: &mut fs::File, image: Bitmap) -> Result<(), png::EncodingError> {
+    let mut writer = io::BufWriter::new(output);
+    let mut encoder = png::Encoder::new(&mut writer, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Sixteen);
+    encoder.set_compression(png::Compression::Fast);
+    let mut png = encoder.write_header()?;
+    let transfer = if image.transfer == Transfer::Pq {
+        16
+    } else {
+        18
+    };
+    png.write_chunk(png::chunk::ChunkType(*b"cICP"), &[9, transfer, 0, 1])?;
+    let mut stream = png.stream_writer_with_size(128 * 1024)?;
+    let mut row = vec![0; image.width as usize * 6];
+    for scan in image.pixels.chunks_exact(image.width as usize * 8) {
+        for (out, px) in row
+            .as_chunks_mut::<6>()
+            .0
+            .iter_mut()
+            .zip(scan.as_chunks::<8>().0)
+        {
+            out.copy_from_slice(&[px[1], px[0], px[3], px[2], px[5], px[4]]);
+        }
+        stream.write_all(&row)?;
+    }
+    stream.finish()?;
+    png.finish()?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn write_png(output: &mut fs::File, image: Bitmap) -> Result<(), String> {
+    if image.transfer != Transfer::Sdr {
+        return write_hdr(output, image).map_err(|e| e.to_string());
+    }
     fn read_png(image: Bitmap) -> WinResult<Vec<u8>> {
         let _apt = Apartment::enter()?;
         let stream = encode(image)?;
@@ -182,10 +227,10 @@ fn write_png(output: &mut fs::File, image: Bitmap) -> Result<(), String> {
 pub fn save(key: &Key, dest: Destination, image: Option<Bitmap>) -> Result<(), String> {
     unchanged(key)?;
     let path = dest.path;
-    if dest.png != image.is_some() {
+    if dest.transfer != image.as_ref().map(|b| b.transfer) {
         return Err("输出格式与像素数据不匹配".into());
     }
-    let expected = if dest.png {
+    let expected = if dest.transfer.is_some() {
         std::ffi::OsStr::new("png")
     } else {
         key.path.extension().unwrap_or_default()
@@ -242,6 +287,7 @@ mod tests {
     use super::*;
     fn image() -> Bitmap {
         Bitmap {
+            transfer: Transfer::Sdr,
             width: 2,
             height: 1,
             pixels: vec![0, 0, 255, 255, 0, 255, 0, 255],
@@ -257,9 +303,9 @@ mod tests {
         let copy = dir.join("copy.png");
         fs::write(&source, b"source").unwrap();
         let key = Key::read(source.clone())?;
-        let destination = |path: &Path, png| Destination {
+        let destination = |path: &Path, png: bool| Destination {
             path: path.to_owned(),
-            png,
+            transfer: png.then_some(Transfer::Sdr),
         };
         assert!(save(&key, destination(&source, true), Some(image())).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"source");

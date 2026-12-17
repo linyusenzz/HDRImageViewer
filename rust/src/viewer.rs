@@ -293,6 +293,9 @@ impl Viewer {
         self.loading = false;
         self.has_gain = texture.has_gain();
         self.hdr = texture.is_hdr();
+        if !self.hdr {
+            self.file_actions.transfer = Default::default();
+        }
         self.apple = texture.apple();
         self.info = texture.info();
         self.signal = texture.signal();
@@ -1006,7 +1009,7 @@ impl Component for Viewer {
         }];
         if let Some(crop) = &self.crop {
             content.push(crop.overlay(ctx, self.viewport));
-            content.push(crop.panel(ctx, self.chrome.wide()));
+            content.push(crop.panel(ctx, self));
         } else if loaded {
             if let Some(position) = self.tools.split {
                 content.push(self.divider(ctx, position));

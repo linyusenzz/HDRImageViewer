@@ -197,7 +197,8 @@ impl Crop {
             .into()
     }
 
-    pub fn panel(&self, ctx: &ViewContext<Viewer>, wide: bool) -> View {
+    pub fn panel(&self, ctx: &ViewContext<Viewer>, viewer: &Viewer) -> View {
+        let wide = viewer.chrome.wide();
         let [x, y, w, h] = self.rect;
         let info = StackPanel::new().spacing(12.).children((
             TextBlock::new()
@@ -226,7 +227,7 @@ impl Crop {
             TextBlock::new()
                 .text("输出格式")
                 .font_weight(FontWeight::SEMI_BOLD),
-            caption("SDR PNG · sRGB · 不透明"),
+            viewer.output_selector(ctx),
         ));
         let info = if wide {
             info
@@ -234,7 +235,7 @@ impl Crop {
             StackPanel::new().spacing(6.).children((
                 TextBlock::new()
                     .automation_id("CropSize")
-                    .text(format!("裁剪   {w} × {h} px    ·    SDR PNG"))
+                    .text(format!("裁剪   {w} × {h} px"))
                     .font_weight(FontWeight::SEMI_BOLD),
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
@@ -251,6 +252,7 @@ impl Crop {
                         caption(format!("X {x}    Y {y}"))
                             .vertical_alignment(VerticalAlignment::Center),
                     )),
+                viewer.output_selector(ctx),
             ))
         };
         let actions = Grid::new()
@@ -300,7 +302,7 @@ impl Crop {
                 .width(chrome::INSPECTOR_WIDTH - 20.)
                 .into()
         } else {
-            panel.grid_row(1).max_height(184.).into()
+            panel.grid_row(1).max_height(204.).into()
         }
     }
 }

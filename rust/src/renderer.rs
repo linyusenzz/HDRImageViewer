@@ -251,6 +251,7 @@ struct Scene {
     controls: Controls,
     split: Option<f32>,
     clean: bool,
+    export: Option<(ID3D11PixelShader, output::Transfer)>,
 }
 
 pub struct Renderer {
@@ -797,13 +798,16 @@ impl Renderer {
                 controls: self.controls,
                 split: self.split,
                 clean,
+                export: None,
             },
         );
     }
 
     fn render_to(&self, target: &ID3D11RenderTargetView, texture: &Texture, scene: Scene) {
         let (width, height) = (scene.size.0 as f32, scene.size.1 as f32);
-        let shader = if texture.has_gain() {
+        let shader = if let Some((shader, _)) = &scene.export {
+            shader
+        } else if texture.has_gain() {
             &self.gain_shader
         } else if matches!(
             texture.encoding,
@@ -823,7 +827,10 @@ impl Renderer {
             constants.viewer_tools[..3].copy_from_slice(&[
                 start,
                 end,
-                u8::from(scene.clean) as f32,
+                scene
+                    .export
+                    .as_ref()
+                    .map_or(u8::from(scene.clean) as f32, |(_, t)| t.flag()),
             ]);
             // The constant buffer is exactly size_of::<Constants>() bytes.
             unsafe {
@@ -1122,6 +1129,89 @@ mod tests {
         assert!((red(&r) - base * 2.).abs() < 0.005);
     }
 
+    fn assert_hdr_roundtrip(r: &Renderer, area: Option<[u32; 4]>, expected: &[[f32; 3]]) {
+        use crate::{
+            cache::Key,
+            color::Color,
+            files::actions::{Destination, save},
+        };
+        use output::Transfer;
+        use std::fs;
+        let dir =
+            std::env::temp_dir().join(format!("hdr-png-{}-{}", std::process::id(), expected.len()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("source.bin");
+        fs::write(&source, b"source").unwrap();
+        let key = Key::read(source.clone()).unwrap();
+        for (transfer, cicp) in [(Transfer::Pq, 16), (Transfer::Hlg, 18)] {
+            let image = r.output_region(area, transfer).unwrap();
+            let (w, h) = (image.width, image.height);
+            assert_eq!(expected.len(), (w * h) as usize);
+            let path = dir.join(format!("{transfer:?}.png"));
+            save(
+                &key,
+                Destination {
+                    path: path.clone(),
+                    transfer: Some(transfer),
+                },
+                Some(image),
+            )
+            .unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(&bytes[24..26], &[16, 2]);
+            assert_eq!(&bytes[37..41], b"cICP");
+            assert_eq!(&bytes[41..45], &[9, cicp, 0, 1]);
+            let decoded = crate::decode::load(&path).unwrap();
+            assert_eq!((decoded.width, decoded.height), (w, h));
+            assert!(matches!(decoded.pixels,Pixels::Encoded16(_,c) if c == Color::cicp(9,cicp)));
+            let mut actual = reference_renderer(w, h);
+            actual.load(&decoded).unwrap();
+            for (i, (pixel, target)) in readback(&actual).unwrap().iter().zip(expected).enumerate()
+            {
+                let rgb = pixel.map(half);
+                for (value, reference) in rgb.iter().zip(target) {
+                    assert!(
+                        (value - reference).abs() < 0.002 + reference.abs() * 0.002,
+                        "{transfer:?} pixel {i}: {rgb:?} vs {target:?}"
+                    );
+                }
+            }
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn hdr_roundtrip_linear_full_and_cropped() {
+        let values = [
+            [0.; 3],
+            [0.1; 3],
+            [1.; 3],
+            [5., 3., 2.],
+            [11.; 3],
+            [0.08, 1.75, 4.],
+        ];
+        let mut r = Renderer::new(40, 10).unwrap();
+        r.load(&Image {
+            width: 3,
+            height: 2,
+            pixels: Pixels::ScRgb(values.iter().map(|&[r, g, b]| [r, g, b, 1.]).collect()),
+        })
+        .unwrap();
+        r.controls.prefs.mode = Mode::Sdr;
+        r.controls.display = test_display();
+        r.set_heatmap(true);
+        r.split = Some(0.5);
+        r.pan_by(0.2, 0.2);
+        assert_hdr_roundtrip(&r, None, &values);
+        assert_hdr_roundtrip(
+            &r,
+            Some([1, 0, 2, 2]),
+            &[values[1], values[2], values[4], values[5]],
+        );
+    }
+
     #[test]
     fn gain_modes_reuse_texture_pair_and_apply_per_channel_boost() {
         use crate::gain::{Metadata, Pair};
@@ -1148,6 +1238,11 @@ mod tests {
         renderer.load(&image).unwrap();
         let white = 203.0 / 80.0;
         let mid = 128.0 / 255.0;
+        assert_hdr_roundtrip(
+            &renderer,
+            None,
+            &[[2.0 * white, 2f32.powf(2.0 * mid) * white, white]],
+        );
         for (mode, expected) in [
             (2, [2.0 * white, 2f32.powf(2.0 * mid) * white, white]),
             (0, [1.0; 3]),

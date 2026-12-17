@@ -114,6 +114,11 @@ try {
     Assert-ViewerText 'CropSize Text "461 × 230 px"'
     Invoke-ViewerInput drag CropTopLeftThumb CropFrame
     Assert-ViewerText 'CropSize Text "461 × 230 px"' -Absent
+    Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · SDR PNG"'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 250
+    Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
+    Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · HDR PNG (HLG)"'
     Invoke-ViewerInput invoke CropAll
     Assert-ViewerText 'CropSize Text "640 × 320 px"'
     Invoke-ViewerInput invoke CropReset
@@ -180,7 +185,8 @@ try {
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x1b'
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
     Assert-ViewerText 'PrimaryButton Button "原文件副本"'
-    Assert-ViewerText 'SecondaryButton Button "SDR PNG"'
+    Assert-ViewerText 'SecondaryButton Button "导出 PNG"'
+    Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · SDR PNG"'
     Invoke-ViewerInput invoke CloseButton
     Assert-ViewerText 'PrimaryButton Button "原文件副本"' -Absent
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x2e'
@@ -193,6 +199,13 @@ try {
     Assert-ViewerText 'InspectorSectionSelector' -Absent
     Assert-ViewerText 'ZoomSlider' -Absent
     Assert-ViewerText 'ZoomOutButton' -Absent
+    Invoke-ViewerInput invoke ViewerMoreButton
+    Assert-ViewerText 'MenuItem "裁剪"'
+    Invoke-ViewerInput invoke '裁剪' --type MenuItem
+    Assert-ViewerText 'ApplyCropButton'
+    Assert-ViewerText 'ExportFormatSelector'
+    Invoke-ViewerInput invoke CancelCropButton
+    Assert-ViewerText 'CropFrame' -Absent
     Invoke-ViewerInput invoke TopInspectorToggleButton
     Assert-ViewerText 'InspectorSectionSelector'
     Invoke-ViewerInput invoke ExifExpander

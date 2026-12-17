@@ -6,6 +6,7 @@ rust-version = "1.95"
 publish = false
 
 [dependencies]
+png = "0.18.1"
 roxmltree = "0.21.2"
 windows-collections = "=0.101.0"
 windows-reactor = "=0.101.0"

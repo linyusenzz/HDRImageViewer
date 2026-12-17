@@ -1,10 +1,43 @@
-//! Full-resolution SDR output. Do not capture the window or inherit the
+//! Full-resolution output. Do not capture the window or inherit the
 //! current zoom, comparison split, heatmap, desktop white point or overlays.
 use super::*;
 use crate::settings::Mode;
 use windows::Win32::Foundation::E_OUTOFMEMORY;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
+}
+impl Transfer {
+    pub const ALL: [Self; 3] = [Self::Sdr, Self::Pq, Self::Hlg];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR PNG",
+            Self::Pq => "HDR PNG (PQ)",
+            Self::Hlg => "HDR PNG (HLG)",
+        }
+    }
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR",
+            Self::Pq => "PQ",
+            Self::Hlg => "HLG",
+        }
+    }
+    pub(super) fn flag(self) -> f32 {
+        match self {
+            Self::Sdr => 1.,
+            Self::Pq => 2.,
+            Self::Hlg => 3.,
+        }
+    }
+}
+
 pub struct Bitmap {
+    pub transfer: Transfer,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
@@ -17,16 +50,18 @@ impl Renderer {
     }
 
     pub fn sdr_bitmap(&self) -> WinResult<Bitmap> {
-        self.sdr_region(None)
+        self.output_region(None, Transfer::Sdr)
     }
     pub fn image_size(&self) -> Option<(u32, u32)> {
         self.texture.as_ref().map(Texture::dimensions)
     }
-    pub fn sdr_region(&self, area: Option<[u32; 4]>) -> WinResult<Bitmap> {
+    pub fn output_region(&self, area: Option<[u32; 4]>, transfer: Transfer) -> WinResult<Bitmap> {
         let texture = self.texture.as_ref().ok_or(E_POINTER)?;
         let (w, h) = texture.dimensions();
+        let hdr = transfer != Transfer::Sdr;
         let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
-        if left >= w
+        if (hdr && !texture.is_hdr())
+            || left >= w
             || top >= h
             || width == 0
             || height == 0
@@ -43,7 +78,7 @@ impl Renderer {
             -(left as f32) / width as f32,
             -(top as f32) / height as f32,
         ];
-        let stride = width as usize * 4;
+        let stride = width as usize * if hdr { 8 } else { 4 };
         let mut pixels = Vec::new();
         pixels
             .try_reserve_exact(stride * height as usize)
@@ -51,7 +86,11 @@ impl Renderer {
         let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+            Format: if hdr {
+                DXGI_FORMAT_R16G16B16A16_UNORM
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            },
             ArraySize: 1,
             MipLevels: 1,
             SampleDesc: SAMPLE,
@@ -59,9 +98,21 @@ impl Renderer {
             ..Default::default()
         };
         let mut controls = Controls::default();
-        controls.prefs.mode = Mode::Sdr;
-        controls.prefs.clip = self.controls.prefs.clip;
+        controls.prefs.mode = if hdr { Mode::Alternate } else { Mode::Sdr };
+        controls.prefs.clip = !hdr && self.controls.prefs.clip;
         unsafe {
+            let export = if hdr {
+                let shader = created(|out| {
+                    self.device.CreatePixelShader(
+                        include_bytes!("../../shaders/Export.PS.cso"),
+                        None,
+                        Some(out),
+                    )
+                })?;
+                Some((shader, transfer))
+            } else {
+                None
+            };
             let buffer = created(|out| self.device.CreateTexture2D(&desc, None, Some(out)))?;
             let target =
                 created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
@@ -74,6 +125,7 @@ impl Renderer {
                     controls,
                     split: None,
                     clean: true,
+                    export,
                 },
             );
             desc.Usage = D3D11_USAGE_STAGING;
@@ -93,6 +145,7 @@ impl Renderer {
         Ok(Bitmap {
             width,
             height,
+            transfer,
             pixels,
         })
     }
@@ -101,6 +154,64 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION with original C# EXR + PNG exports"]
+    fn hdr_codes_match_release_exports() {
+        let base = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
+        let mut r = Renderer::new(1, 1).unwrap();
+        for (source, target, transfer) in [
+            (
+                "synthetic-seed.exr",
+                "synthetic-hdr-pq-640x320.png",
+                Transfer::Pq,
+            ),
+            (
+                "thumbnails/appearance-scene.exr",
+                "thumbnails/appearance-Pq.png",
+                Transfer::Pq,
+            ),
+            (
+                "thumbnails/appearance-scene.exr",
+                "thumbnails/appearance-Hlg.png",
+                Transfer::Hlg,
+            ),
+        ] {
+            let input = crate::decode::load(&base.join(source)).unwrap();
+            let reference = crate::decode::load(&base.join(target)).unwrap();
+            assert_eq!(
+                (input.width, input.height),
+                (reference.width, reference.height)
+            );
+            r.load(&input).unwrap();
+            let out = r.output_region(None, transfer).unwrap();
+            let Pixels::Encoded16(codes, _) = reference.pixels else {
+                panic!("missing reference codes")
+            };
+            assert_eq!(out.pixels.len(), codes.len() * 2);
+            let mut max = 0;
+            let mut squared = 0.0;
+            for (a, b) in out
+                .pixels
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(codes.as_chunks::<4>().0)
+            {
+                for i in 0..3 {
+                    let raw = u16::from_le_bytes([a[2 * i], a[2 * i + 1]]);
+                    let diff = raw.abs_diff(b[i]);
+                    squared += f64::from(diff).powi(2);
+                    max = max.max(diff);
+                }
+            }
+            let rms = (squared / (input.width * input.height * 3) as f64).sqrt();
+            println!(
+                "{target} {}x{}: code RMS {rms:.3}, max {max}",
+                input.width, input.height
+            );
+            assert!(rms < 4. && max <= 16, "{target}: RMS {rms}, max {max}");
+        }
+    }
     #[test]
     fn output_is_native_size_and_ignores_view_transforms() {
         let mut r = Renderer::new(40, 10).unwrap();
@@ -117,9 +228,13 @@ mod tests {
         let image = r.sdr_bitmap().unwrap();
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(image.pixels, [0, 0, 255, 255, 0, 255, 0, 255]);
-        let green = r.sdr_region(Some([1, 0, 1, 1])).unwrap();
+        let green = r.output_region(Some([1, 0, 1, 1]), Transfer::Sdr).unwrap();
         assert_eq!(green.pixels, [0, 255, 0, 255]);
-        assert!(r.sdr_region(Some([1, 0, u32::MAX, 1])).is_err());
+        assert!(
+            r.output_region(Some([1, 0, u32::MAX, 1]), Transfer::Sdr)
+                .is_err()
+        );
+        assert!(r.output_region(None, Transfer::Pq).is_err());
         assert!(r.heatmap);
         assert_eq!(r.split, Some(0.25));
     }
