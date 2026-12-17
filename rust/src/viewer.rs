@@ -141,6 +141,7 @@ pub struct Viewer {
     file_actions: actions::FileActions,
     error: Option<String>,
     loading: bool,
+    opening_at_launch: bool,
     pending: Option<PathBuf>,
     steps: i32,
     magnification: Zoom,
@@ -1029,6 +1030,7 @@ impl Component for Viewer {
             visuals,
             _observation: Some(observation),
             pending: path.first().cloned(),
+            opening_at_launch: !path.is_empty(),
             explicit: (path.len() > 1).then(|| Arc::from(path.clone())),
             ..Self::default()
         }
@@ -1042,6 +1044,9 @@ impl Component for Viewer {
                 self.skipped.clear();
             }
             self.error = Some(message);
+        }
+        if self.current.is_some() || self.error.is_some() {
+            self.opening_at_launch = false;
         }
         self.sync_analysis(ctx);
         if self.inspector_visible()
@@ -1078,7 +1083,7 @@ impl Component for Viewer {
         let loaded = self.current.is_some();
         let mut surface = vec![View::from(SwapChainPanel::new().element_ref(&self.panel))];
         let viewing = self.page == Page::Image;
-        if viewing && !loaded && !self.loading {
+        if viewing && !loaded && !self.loading && !self.opening_at_launch {
             let intro = StackPanel::new()
                 .spacing(8.0)
                 .max_width(420.)
@@ -1173,6 +1178,19 @@ impl Component for Viewer {
         } else if let Some(crop) = &self.crop {
             content.push(crop.overlay(ctx, self.viewport));
             content.push(crop.panel(ctx, self));
+        } else if self.opening_at_launch {
+            // With a file argument, the empty inspector and zoom menu would
+            // be replaced as soon as the first image arrives. Reserve their
+            // space so the swap chain is already sized for the image.
+            if self.inspector_visible() && self.chrome.wide() {
+                content.push(
+                    Border::new()
+                        .grid_column(1)
+                        .width(chrome::INSPECTOR_WIDTH)
+                        .into(),
+                );
+            }
+            content.push(Border::new().grid_row(2).height(44.).into());
         } else {
             if loaded {
                 if let Some(overlay) = self.live_overlay(ctx) {

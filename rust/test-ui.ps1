@@ -69,6 +69,19 @@ try {
     Assert-ViewerText 'FileExpander'
     Close-TestViewer
 
+    # A failed command-line open must also leave a usable empty window.
+    $invalid = Join-Path $root 'invalid'
+    $null = New-Item -ItemType Directory -Path $invalid
+    $badPath = Join-Path $invalid 'bad.png'
+    [IO.File]::WriteAllBytes($badPath, [byte[]](1,2,3))
+    Start-TestViewer $badPath
+    Assert-ViewerText '未打开图片'
+    Assert-ViewerText 'ZoomLevelText Text "—"'
+    Assert-ViewerText 'FolderPositionText Text "0 / 0"'
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    Assert-ViewerText 'HistogramEmptyText'
+    Close-TestViewer
+
     Start-TestViewer $pq
     Assert-ViewerText '16 bit · PQ'
     Assert-ViewerText 'SidePreviousImageButton'
