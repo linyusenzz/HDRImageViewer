@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
@@ -110,6 +110,21 @@ pub fn selection(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+// Reactor drops expose only the item's name and path. Match the release's
+// StorageFile filter without reading file contents or opening cloud items.
+// Run attribute lookups on a worker, since a path can be on a network share.
+pub fn dropped(paths: Vec<PathBuf>, cancelled: impl Fn() -> bool) -> Vec<PathBuf> {
+    let mut images = selection(paths);
+    images.retain(|path| {
+        if cancelled() {
+            return false;
+        }
+        let attributes = unsafe { GetFileAttributesW(&HSTRING::from(path.as_os_str())) };
+        attributes != INVALID_FILE_ATTRIBUTES && attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0
+    });
+    images
+}
+
 pub(crate) fn local(attributes: u32) -> bool {
     let excluded = FILE_ATTRIBUTE_OFFLINE
         | FILE_ATTRIBUTE_RECALL_ON_OPEN
@@ -171,6 +186,30 @@ mod tests {
         ] {
             assert!(!local(attr.0));
         }
+    }
+
+    #[test]
+    fn drop_ignores_folders_with_image_suffixes_and_preserves_file_order() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("hdr-drop-test-{}.jpg", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let first = dir.join("图片3.png");
+        let second = dir.join("图片1.heic");
+        std::fs::write(&first, [])?;
+        std::fs::write(&second, [])?;
+        let paths = vec![
+            dir.clone(),
+            first.clone(),
+            dir.join("图片3.PNG"),
+            second.clone(),
+        ];
+        let actual = dropped(paths.clone(), || false);
+        assert!(dropped(paths, || true).is_empty());
+        assert!(dropped(vec![dir.clone()], || false).is_empty());
+        std::fs::remove_file(&first)?;
+        std::fs::remove_file(&second)?;
+        std::fs::remove_dir(&dir)?;
+        assert_eq!(actual, [first, second]);
+        Ok(())
     }
 
     #[test]

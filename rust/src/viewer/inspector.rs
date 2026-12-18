@@ -212,12 +212,20 @@ impl Viewer {
             ] {
                 fields.push(self.field(label, &text));
             }
-            let status = self
+            let mut status = self
                 .renderer
                 .as_ref()
                 .filter(|_| still.is_some())
                 .map(|r| r.render_status(self.zoom()))
                 .unwrap_or_else(|| tr!(WorkspaceWaiting).into());
+            match self.drop_count {
+                Some(0) => status = tr!(StatusDragDropNoSupportedFiles).into(),
+                Some(n) if n > 1 && !self.loading && self.error.is_none() => {
+                    status.push_str("; ");
+                    status.push_str(&tr!(StatusDragDropLoadedCountFormat, n));
+                }
+                _ => {}
+            }
             fields.push(
                 self.shortcut_scope(
                     FocusKind::Text,

@@ -121,6 +121,8 @@ pub enum Message {
     Attached(Result<(), String>),
     Action(Action),
     Selected(Result<Vec<PathBuf>, String>),
+    DropFiles(Vec<PathBuf>),
+    DropReady(Vec<PathBuf>),
     Located(Result<Option<Key>, String>, Vec<PathBuf>),
     Neighbours((files::Album, Vec<Key>)),
     Strip(filmstrip::Update),
@@ -165,6 +167,8 @@ pub struct Viewer {
     strip: filmstrip::Strip,
     explicit: Option<Arc<[PathBuf]>>,
     active_explicit: Option<Arc<[PathBuf]>>,
+    drop_task: Option<ComponentTask>,
+    drop_count: Option<usize>,
     reload: bool,
     skipped: Vec<PathBuf>,
     retry: i32,
@@ -351,6 +355,22 @@ impl Viewer {
             self.binding = Some(binding);
         }
         self.draw()
+    }
+
+    fn open_files(&mut self, ctx: &ComponentContext<Self>, paths: Vec<PathBuf>) {
+        if let Some(path) = paths.first().cloned() {
+            // An explicit open can target the current image again.
+            // Reload it and reset zoom even when its file key matches.
+            self.reload = true;
+            self.explicit = (paths.len() > 1).then(|| Arc::from(paths));
+            self.steps = 0;
+            self.skipped.clear();
+            if self.loading || self.binding.is_none() {
+                self.pending = Some(path);
+            } else {
+                self.start(ctx, path, 0);
+            }
+        }
     }
 
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
@@ -588,6 +608,27 @@ impl Viewer {
     }
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        // A slow shell drop must not supersede a later open, navigation or
+        // page change. ComponentTask cancellation also discards queued results.
+        if matches!(
+            message,
+            Message::DropFiles(_)
+                | Message::Selected(_)
+                | Message::Action(
+                    Action::Open | Action::Step(_) | Action::Reload | Action::Page(_)
+                )
+                | Message::Strip(filmstrip::Update::Jump(_))
+        ) {
+            if let Some(task) = self.drop_task.take() {
+                task.cancel();
+            }
+            self.drop_count = None;
+        }
+        if matches!(message, Message::DropFiles(_) | Message::DropReady(_))
+            && (self.page != Page::Image || self.file_actions.modal() || self.file_actions.busy())
+        {
+            return Ok(());
+        }
         // The export overlay owns interaction until the temporary file is closed.
         // Keep window, display and background completion events flowing.
         if self.file_actions.exporting()
@@ -885,21 +926,16 @@ impl Viewer {
                     return Err(tr!(PickerError).into());
                 }
             }
-            Message::Selected(result) => {
-                let paths = files::selection(result?);
-                if let Some(path) = paths.first().cloned() {
-                    // An explicit open can target the current image again.
-                    // Reload it and reset zoom even when its file key matches.
-                    self.reload = true;
-                    self.explicit = (paths.len() > 1).then(|| Arc::from(paths));
-                    self.steps = 0;
-                    self.skipped.clear();
-                    if self.loading || self.binding.is_none() {
-                        self.pending = Some(path);
-                    } else {
-                        self.start(ctx, path, 0);
-                    }
-                }
+            Message::Selected(result) => self.open_files(ctx, files::selection(result?)),
+            Message::DropFiles(paths) => {
+                self.drop_task = Some(ctx.spawn_background(move |cancel| {
+                    Message::DropReady(files::dropped(paths, || cancel.is_cancelled()))
+                }));
+            }
+            Message::DropReady(paths) => {
+                self.drop_task = None;
+                self.drop_count = Some(paths.len());
+                self.open_files(ctx, paths);
             }
             Message::Action(Action::Fullscreen | Action::Escape)
                 if self.current.is_some()
@@ -1762,16 +1798,13 @@ impl Component for Viewer {
             ))
             .on_drop(ctx.callback(|data| {
                 let paths = match data {
-                    DroppedData::StorageItems(items) => {
-                        files::selection(items.into_iter().map(|item| PathBuf::from(item.path)))
-                    }
+                    DroppedData::StorageItems(items) => items
+                        .into_iter()
+                        .map(|item| PathBuf::from(item.path))
+                        .collect(),
                     _ => Vec::new(),
                 };
-                Message::Selected(if paths.is_empty() {
-                    Err(tr!(NoInput).into())
-                } else {
-                    Ok(paths)
-                })
+                Message::DropFiles(paths)
             }))
             .content(
                 Grid::new()
