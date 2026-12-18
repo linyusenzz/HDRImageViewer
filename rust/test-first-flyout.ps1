@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$Integration,
     [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
     [ValidateSet('click','invoke','cached')][string]$Action = 'click',
-    [ValidateRange(6000,60000)][int[]]$DelayMs = @(8200,11000)
+    [ValidateRange(6000,60000)][int[]]$DelayMs = @(8200,11000),
+    [ValidateRange(0,10000)][int]$FirstProbeDelayMs = 0
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'bench/AnalysisUi.ps1')
@@ -50,6 +51,11 @@ function Test-Opening([string]$Build, [int]$Delay, [int]$Index) {
         $at = $timer.ElapsedMilliseconds
         if ($Action -eq 'cached') { $pattern.Invoke() } else { Open-Control 'AnalysisAboutValuesButton' }
         $returned = $timer.ElapsedMilliseconds
+        # Leave the automation tree alone after Invoke to check whether
+        # querying it immediately contributes to focus loss. Keep the same
+        # observation window after the pause. It can miss brief openings.
+        $probeAt = $returned + $FirstProbeDelayMs
+        if ($FirstProbeDelayMs) { Wait-At $probeAt }
         # Sample times are upper bounds on the first visible frame and the
         # first subsequent dismissal. A slow Invoke can miss either event.
         $firstVisible = $null
@@ -63,11 +69,12 @@ function Test-Opening([string]$Build, [int]$Delay, [int]$Index) {
                 $firstMissing = $timer.ElapsedMilliseconds - $at
             }
             Start-Sleep -Milliseconds 25
-        } while ($timer.ElapsedMilliseconds -lt $returned + 1150)
+        } while ($timer.ElapsedMilliseconds -lt $probeAt + 1150)
         [pscustomobject]@{
             Build = $Build
             Action = $Action
             TargetMs = $Delay
+            FirstProbeDelayMs = $FirstProbeDelayMs
             StartMs = $at
             ReturnedMs = $returned
             FirstVisibleMs = $firstVisible

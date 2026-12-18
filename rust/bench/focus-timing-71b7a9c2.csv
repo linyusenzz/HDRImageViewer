@@ -1,0 +1,4 @@
+Build,Action,FirstProbeDelayMs,FocusFromCommandMs,FirstVisibleMs,FirstMissingAfterOpenMs,Observed,OpenAtEnd
+diagnostic,cached,0,33,23,76,True,False
+diagnostic,invoke,0,-5,34,,True,True
+diagnostic,cached,1200,24,,,False,False
