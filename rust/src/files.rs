@@ -1,6 +1,6 @@
 pub mod actions;
 mod index;
-pub use index::{Album, Catalog};
+pub use index::{Album, Catalog, retry_direction};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -235,7 +235,11 @@ mod tests {
             std::fs::write(path, [])?;
         }
         let catalog = Catalog::default();
-        let navigate = |p: &Path, step| catalog.navigate(p, step, &None, || false);
+        let navigate = |p: &Path, step| {
+            catalog
+                .navigate(p, step, &None, || false, |p| Some(p.to_owned()))
+                .unwrap()
+        };
         let adjacent = |p: &Path| {
             catalog.album(p, &None, false, || false).map(|a| {
                 let [prev, next] = a.available();

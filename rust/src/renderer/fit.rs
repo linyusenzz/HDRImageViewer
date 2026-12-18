@@ -90,16 +90,22 @@ impl Renderer {
         if !self.has_fit_frame() || self.image_size() != Some(prepared.texture.dimensions()) {
             return Err(tr!(FileChanged).into());
         }
+        self.clear_previews();
         self.texture = Some(self.finish(prepared));
         Ok(())
     }
 
     pub fn cache_active_fit(&mut self) {
-        if self.video.is_some() || self.heatmap || self.split.is_some() {
+        if !self.can_cache_active() || self.video.is_some() || self.heatmap || self.split.is_some()
+        {
             return;
         }
         if let Some(mut texture) = self.texture.take() {
-            self.cache_fit(&mut texture);
+            // The existing panorama reduction is valid for the same upload.
+            // Release it only once the compact frame has taken its place.
+            if self.cache_fit(&mut texture) {
+                self.clear_previews();
+            }
             // Avoid waking an idle window repeatedly if allocation or geometry
             // prevents compaction. A future upload can opt in again.
             if texture.can_cache_fit() {

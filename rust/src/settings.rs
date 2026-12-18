@@ -192,10 +192,8 @@ impl Preferences {
         result
     }
     pub fn save(self) -> io::Result<()> {
-        if let Some(path) = Self::path() {
-            self.write(&path)?;
-        }
-        Ok(())
+        let path = Self::path().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        self.write(&path)
     }
     fn write(self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
@@ -224,8 +222,11 @@ impl Preferences {
                 self.pinch,
                 self.language.tag()
             ),
-        )?;
-        fs::rename(temp, path)
+        )
+        .and_then(|()| fs::rename(&temp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
     }
 }
 
@@ -249,6 +250,20 @@ mod tests {
         assert_eq!(mode.effective(true, true), Mode::Gain);
         assert_eq!(Mode::Sdr.next(false), Mode::Alternate);
     }
+    #[test]
+    fn failed_replacement_cleans_up_the_staged_settings() {
+        let path =
+            std::env::temp_dir().join(format!("hdr-viewer-{}-blocked.ini", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        assert!(Preferences::default().write(&path).is_err());
+        assert!(
+            !path
+                .with_extension(format!("{}.tmp", std::process::id()))
+                .exists()
+        );
+        fs::remove_dir(path).unwrap();
+    }
+
     #[test]
     fn settings_round_trip_and_corrupt_values() {
         let path = std::env::temp_dir().join(format!("hdr-viewer-{}-test.ini", std::process::id()));

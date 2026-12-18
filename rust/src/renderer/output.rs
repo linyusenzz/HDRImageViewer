@@ -265,6 +265,7 @@ pub struct Bitmap {
 
 impl Renderer {
     pub fn clear(&mut self) {
+        self.clear_previews();
         self.texture = None;
         self.center();
     }

@@ -13,7 +13,8 @@ param(
     [ValidateSet('png', 'avif', 'heic', 'jxl')][string]$Codec = 'png',
     [ValidateRange(25, 60000)][int]$InitialDwellMs = 1100,
     [ValidateRange(2, 100)][int]$SequenceCount = 2,
-    [switch]$GpuMemory
+    [switch]$GpuMemory,
+    [switch]$KeepVisible
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,6 +44,7 @@ function Get-ViewerDedicatedMiB([int]$ProcessId) {
 $code = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'bench\ScreenProbe.cs.txt') -Raw
 Add-Type -TypeDefinition $code
 [ViewerProbe]::Panorama = $Panorama.IsPresent
+[ViewerProbe]::KeepVisible = $KeepVisible.IsPresent
 $root = Join-Path $PSScriptRoot ('target\screen-probe\' + [guid]::NewGuid().ToString('N'))
 $folder = Join-Path $root 'pictures'
 $null = New-Item -ItemType Directory -Path $folder

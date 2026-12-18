@@ -14,6 +14,8 @@ use std::{
 pub(super) struct Tools {
     pub heatmap: bool,
     pub split: Option<f32>,
+    hidden_split: Option<f32>,
+    divider_drag: Rc<Cell<Option<u32>>>,
     pub dirty: bool,
     active: bool,
     compare_requested: bool,
@@ -109,7 +111,7 @@ impl Tools {
         self.error = None;
         self.clear_probe();
     }
-    fn clear_probe(&mut self) {
+    pub(super) fn clear_probe(&mut self) {
         self.pointer.take();
         self.last = None;
         self.probe_timer = None;
@@ -120,7 +122,7 @@ impl Tools {
         visible: bool,
         ctx: &ViewContext<Viewer>,
     ) -> Option<impl Fn(f64, f64) + use<>> {
-        if !visible || self.snapshot.is_none() {
+        if !visible || !self.active || self.comparing {
             return None;
         }
         let pointer = self.pointer.clone();
@@ -159,7 +161,12 @@ impl Viewer {
         let light = self.light();
         let t = &mut self.tools;
         t.set_layers(Layers { light, ..t.layers });
-        let comparing = active && self.tab == 2 && self.has_gain && t.compare_requested;
+        // A document without a gain map clears the request even when the
+        // gamut tab is hidden. Switching tabs alone must keep it.
+        if !self.has_gain || self.current.is_none() {
+            t.compare_requested = false;
+        }
+        let comparing = active && self.tab == 2 && t.compare_requested;
         if comparing != t.comparing {
             t.dirty = true;
             t.comparing = comparing;
@@ -169,7 +176,13 @@ impl Viewer {
                 t.clear();
             }
         } else if !t.active || t.dirty {
+            // A pan can invalidate the frame before its queued pointer event.
+            // Preserve only an unconsumed position for this document.
+            let point = t.pointer.take();
             t.clear();
+            if t.active && !t.comparing {
+                t.pointer.set(point);
+            }
             t.timer = Some(ctx.set_timeout(
                 Duration::from_millis(160),
                 Message::Tools(Update::Capture(t.version)),
@@ -187,8 +200,10 @@ impl Viewer {
         let t = &mut self.tools;
         match update {
             Update::ResetAssist => {
+                t.divider_drag.take();
                 t.heatmap = false;
                 t.split = None;
+                t.hidden_split = None;
                 self.draw()?;
             }
             Update::Heat(v) if t.heatmap != v => {
@@ -199,7 +214,12 @@ impl Viewer {
                 t.error = Some(tr!(AnalysisSdrNotSupported).into());
             }
             Update::Compare(v) if v != t.split.is_some() => {
-                t.split = v.then_some(0.5);
+                t.divider_drag.take();
+                if v {
+                    t.split = Some(t.hidden_split.take().unwrap_or(0.5));
+                } else {
+                    t.hidden_split = t.split.take();
+                }
                 self.draw()?;
             }
             Update::Position(v) if t.split.is_some_and(|s| (s - v).abs() > 0.0001) => {
@@ -295,6 +315,9 @@ impl Viewer {
                 t.snapshot = snapshot;
                 if let Some(s) = &mut t.snapshot {
                     s.set_layers(t.layers);
+                    if t.pointer.get().is_some() {
+                        return self.update_analysis(ctx, Update::Probe);
+                    }
                 }
             }
             Update::Probe => {
@@ -308,10 +331,10 @@ impl Viewer {
                     t.probe_timer = Some(ctx.set_timeout(delay, Message::Tools(Update::Probe)));
                     return Ok(());
                 }
-                t.pointer.take();
                 let Some(snapshot) = &t.snapshot else {
                     return Ok(());
                 };
+                t.pointer.take();
                 t.last = Some(Instant::now());
                 t.probe = match snapshot.sample_at((x, y), self.viewport_scale) {
                     None => Probe::Outside,
@@ -335,39 +358,95 @@ impl Viewer {
     }
 
     pub(super) fn divider(&self, ctx: &ViewContext<Self>, position: f32) -> View {
-        let width = self.viewport.0.max(1.);
+        let Some(rect) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.comparison_rect(self.zoom()))
+        else {
+            return Grid::new().into();
+        };
+        let (width, height) = self.viewport;
+        let left = width * f64::from(rect.left);
+        let right = width * f64::from(rect.right);
+        let top = height * f64::from(rect.top);
+        let bottom_margin = height * (1. - f64::from(rect.bottom));
+        let center = width * f64::from(rect.divider(position));
+        let marker_left = center - 16.;
         let sender = ctx.sender();
-        let center = (width * position as f64).clamp(0., width);
+        let arrow = |glyph: &'static str| {
+            FontIcon::new()
+                .foreground(Color::argb(255, 255, 255, 255))
+                .glyph(glyph)
+                .font_size(10.)
+        };
+        let pressed = self.tools.divider_drag.clone();
+        let moving = pressed.clone();
+        let released = pressed.clone();
+        let lost = pressed.clone();
+        let canceled = pressed.clone();
         let marker = Border::new()
             .width(32.)
             .horizontal_alignment(HorizontalAlignment::Left)
             .background(Color::argb(1, 0, 0, 0))
             .capture_pointer_on_press(true)
-            .margin(Thickness::new(center - 16., 0., 0., 0.))
+            .margin(Thickness::new(marker_left, top, 0., bottom_margin))
             .automation_id("ComparisonDivider")
             .automation_name(tr!(AnalysisComparisonSlider))
+            .on_double_tapped(ctx.callback(|()| Message::Tools(Update::Position(0.5))))
+            // The pointer object can change across WinUI events for one
+            // contact. Track its stable ID after CapturePointer succeeds.
+            .on_pointer_pressed(RoutedCallback::new(move |p: PointerEventInfo| {
+                if p.is_left_button_pressed && p.capture_succeeded == Some(true) {
+                    pressed.set(Some(p.pointer_id));
+                    return true;
+                }
+                false
+            }))
+            .on_pointer_released(RoutedCallback::new(move |p: PointerEventInfo| {
+                if released.get() == Some(p.pointer_id) {
+                    released.take();
+                    return true;
+                }
+                false
+            }))
+            .on_pointer_capture_lost(move || {
+                lost.take();
+            })
+            .on_pointer_canceled(move || {
+                canceled.take();
+            })
             .on_pointer_moved(move |p: PointerEventInfo| {
-                if p.is_left_button_pressed {
-                    _ = sender.send(Message::Tools(Update::Position(
-                        (p.window_x / width) as f32,
-                    )));
+                if moving.get() == Some(p.pointer_id) && p.is_left_button_pressed {
+                    // The canvas starts at the window's left edge. A rapid drag
+                    // can deliver another move before the handle is laid out.
+                    let x = p.window_x - left;
+                    let fraction = (x / (right - left).max(1.)).clamp(0., 1.);
+                    _ = sender.send(Message::Tools(Update::Position(fraction as f32)));
                 }
             })
             .content(
                 Grid::new().children((
                     Border::new()
-                        .width(2.)
-                        .background(Color::argb(228, 255, 255, 255)),
+                        .width(3.)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .background(Color::argb(102, 0, 0, 0)),
                     Border::new()
-                        .width(26.)
-                        .height(36.)
-                        .corner_radius(9.)
-                        .background(Color::argb(205, 38, 38, 40))
+                        .width(1.)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .background(Color::argb(230, 255, 255, 255)),
+                    Border::new()
+                        .height(32.)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .corner_radius(16.)
+                        .border_thickness(1.)
+                        .border_brush(Color::argb(217, 255, 255, 255))
+                        .background(Color::argb(240, 32, 33, 36))
                         .content(
-                            FontIcon::new()
-                                .foreground(Color::argb(255, 255, 255, 255))
-                                .glyph("\u{e7f2}")
-                                .font_size(14.),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .spacing(4.)
+                                .children((arrow("\u{e76b}"), arrow("\u{e76c}"))),
                         ),
                 )),
             );
@@ -375,7 +454,7 @@ impl Viewer {
             Border::new()
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Top)
-                .margin(Thickness::new(x, 12., 0., 0.))
+                .margin(Thickness::new(x, top + 12., 0., 0.))
                 .background(Color::argb(204, 32, 33, 36))
                 .padding(Thickness::xy(8., 4.))
                 .corner_radius(4.)
@@ -387,11 +466,11 @@ impl Viewer {
                         .font_size(12.),
                 )
         };
-        let mut items = vec![View::from(marker)];
-        if center >= 60. {
-            items.push(badge(center - 57., "SDR").into());
+        let mut items = vec![marker.tooltip(tr!(ComparisonDividerToolTip))];
+        if center - left >= 64. {
+            items.push(badge(center - 56., "SDR").into());
         }
-        if center <= width - 60. {
+        if right - center >= 64. {
             items.push(badge(center + 16., "HDR").into());
         }
         Grid::new().children(items).into()
@@ -423,24 +502,27 @@ impl Viewer {
                 .tooltip(tr!(GamutComparisonHelp)),
         );
         items.push(
-            ComboBox::new()
-                .automation_id("GamutDarkFilter")
-                .header(tr!(GamutDarkFilter_Header))
-                .automation_name(format!(
-                    "{} · {}",
-                    tr!(GamutDarkFilter_Header),
-                    choices[layers.filter]
-                ))
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .items_source(choices)
-                .selected_index(layers.filter)
-                .on_selection_changed(ctx.callback(move |i: Option<usize>| {
-                    Message::Tools(Update::Layers(Layers {
-                        filter: i.unwrap_or(layers.filter),
-                        ..layers
-                    }))
-                }))
-                .into(),
+            self.shortcut_scope(
+                FocusKind::Adjust,
+                ComboBox::new()
+                    .automation_id("GamutDarkFilter")
+                    .header(tr!(GamutDarkFilter_Header))
+                    .automation_name(format!(
+                        "{} · {}",
+                        tr!(GamutDarkFilter_Header),
+                        choices[layers.filter]
+                    ))
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .items_source(choices)
+                    .selected_index(layers.filter)
+                    .on_selection_changed(ctx.callback(move |i: Option<usize>| {
+                        Message::Tools(Update::Layers(Layers {
+                            filter: i.unwrap_or(layers.filter),
+                            ..layers
+                        }))
+                    })),
+            )
+            .into(),
         );
         items.push(
             CheckBox::new()
@@ -629,11 +711,12 @@ impl Viewer {
                     TextBlock::new()
                         .text(tr!(GamutRecentSampleTitle_Text))
                         .font_weight(FontWeight::SEMI_BOLD),
-                    TextBlock::new()
-                        .text(note)
-                        .text_wrapping(TextWrapping::Wrap)
-                        .is_text_selection_enabled(true)
-                        .automation_id("ChromaticitySampleText"),
+                    self.selectable_text(
+                        TextBlock::new()
+                            .text(note)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .automation_id("ChromaticitySampleText"),
+                    ),
                     caption(membership).automation_id("ChromaticityGamutText"),
                 ))
                 .into(),
@@ -844,17 +927,22 @@ impl Viewer {
                     .into(),
             );
             items.push(
-                Slider::new()
-                    .automation_id("ComparisonSlider")
-                    .automation_name(tr!(AnalysisComparisonSlider))
-                    .minimum(0.)
-                    .maximum(100.)
-                    .value((v * 100.) as f64)
-                    .step_frequency(1.)
-                    .on_value_changed(
-                        ctx.callback(|v: f64| Message::Tools(Update::Position(v as f32 / 100.))),
-                    )
-                    .into(),
+                self.shortcut_scope(
+                    FocusKind::Adjust,
+                    Slider::new()
+                        .automation_id("ComparisonSlider")
+                        .automation_name(tr!(AnalysisComparisonSlider))
+                        .minimum(0.)
+                        .maximum(100.)
+                        .value((v * 100.) as f64)
+                        .step_frequency(1.)
+                        .on_value_changed(
+                            ctx.callback(|v: f64| {
+                                Message::Tools(Update::Position(v as f32 / 100.))
+                            }),
+                        ),
+                )
+                .into(),
             );
         }
         let sample = match &t.probe {
@@ -873,16 +961,12 @@ impl Viewer {
                     TextBlock::new()
                         .text(tr!(AnalysisPixelSamplingTitle_Text))
                         .font_weight(FontWeight::SEMI_BOLD),
-                    Border::new()
-                        .padding(12.)
-                        .background(ThemeBrush::CardBackground)
-                        .corner_radius(4.)
-                        .content(
-                            caption(sample)
-                                .automation_id("PixelSampleText")
-                                .opacity(1.)
-                                .is_text_selection_enabled(true),
-                        ),
+                    self.selectable_text(
+                        caption(sample).automation_id("PixelSampleText").opacity(1.),
+                    )
+                    .padding(12.)
+                    .background(ThemeBrush::CardBackground)
+                    .corner_radius(4.),
                 ))
                 .into(),
             self.histogram_about(),

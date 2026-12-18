@@ -9,7 +9,8 @@ pub(super) const INSPECTOR_WIDTH: f64 = 352.;
 pub(super) struct Chrome {
     pub width: f64,
     pub height: f64,
-    pub overlay: bool,
+    pub(super) narrow_inspector_requested: bool,
+    pub(super) restart_dismissed: bool,
     pub(super) restored: Option<(WINDOWPLACEMENT, isize)>,
 }
 
@@ -21,6 +22,12 @@ impl Chrome {
 
     pub fn wide(&self) -> bool {
         self.width >= 920.
+    }
+    // The saved preference alone should never cover the image on startup.
+    // An explicit request survives resizing and visiting another page.
+    pub fn set_inspector(&mut self, prefs: &mut Preferences, show: bool) {
+        self.narrow_inspector_requested = show;
+        prefs.inspector = show;
     }
     pub fn fullscreen(&self) -> bool {
         self.restored.is_some()
@@ -172,11 +179,8 @@ impl Viewer {
         self.page == Page::Image
             && self.crop.is_none()
             && !self.chrome.fullscreen()
-            && if self.chrome.wide() {
-                self.controls.prefs.inspector
-            } else {
-                self.chrome.overlay
-            }
+            && self.controls.prefs.inspector
+            && (self.chrome.wide() || self.chrome.narrow_inspector_requested)
     }
 
     pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> TitleBar {
@@ -465,6 +469,38 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_request_survives_resize_and_settings_but_not_restart() {
+        let mut viewer = Viewer::default();
+        viewer.chrome.width = 919.;
+        assert!(viewer.controls.prefs.inspector);
+        assert!(!viewer.inspector_visible());
+        viewer
+            .chrome
+            .set_inspector(&mut viewer.controls.prefs, true);
+        assert!(viewer.inspector_visible());
+        viewer.page = Page::Settings;
+        assert!(!viewer.inspector_visible());
+        viewer.page = Page::Image;
+        assert!(viewer.inspector_visible());
+        viewer
+            .chrome
+            .set_inspector(&mut viewer.controls.prefs, false);
+        viewer.chrome.width = 920.;
+        assert!(!viewer.controls.prefs.inspector);
+        assert!(!viewer.inspector_visible());
+        viewer
+            .chrome
+            .set_inspector(&mut viewer.controls.prefs, true);
+        viewer.chrome.width = 419.;
+        assert!(viewer.inspector_visible());
+        viewer.controls.prefs.inspector = false;
+        assert!(!viewer.inspector_visible());
+        viewer.controls.prefs.inspector = true;
+        viewer.chrome = Chrome::default();
+        assert!(!viewer.inspector_visible());
+    }
 
     #[test]
     fn title_bar_reserves_the_menu_and_filename_at_every_width() {

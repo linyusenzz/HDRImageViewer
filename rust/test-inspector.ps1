@@ -185,10 +185,32 @@ try {
         Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [on]','预览亮度（尼特）','1,000–<2,000')
         Invoke-ViewerInput invoke ComparisonToggle
         Confirm-Details @('ComparisonSlider','分屏对比时暂停亮度热图。') @('预览亮度（尼特）')
+        Invoke-ViewerInput set-value ComparisonSlider 31
+        Confirm-Details @('SDR 31% · HDR 69%')
         Invoke-ViewerInput invoke ComparisonToggle
         Confirm-Details @('预览亮度（尼特）') @('ComparisonSlider','分屏对比时暂停亮度热图。')
+        Invoke-ViewerInput invoke ComparisonToggle
+        Confirm-Details @('ComparisonSlider','SDR 31% · HDR 69%')
+        if ($build -eq 'rust') {
+            Invoke-ViewerInput send-keys --target ComparisonSlider --via send-input 'RIGHT'
+            Confirm-Details @('0-synthetic-hdr-pq-640x320.png','SDR 32% · HDR 68%','ComparisonDivider')
+            Invoke-ViewerInput click ComparisonDivider --double
+            Confirm-Details @('SDR 50% · HDR 50%')
+            Invoke-ViewerInput set-value ComparisonSlider 31
+            Confirm-Details @('SDR 31% · HDR 69%')
+            Invoke-ViewerInput drag ComparisonDivider '图片查看区' --hold-ms 150 --dwell-ms 120
+            Confirm-Details @('SDR 50% · HDR 50%')
+            Invoke-ViewerInput set-value ComparisonSlider 31
+            Confirm-Details @('SDR 31% · HDR 69%')
+        }
+        Invoke-ViewerInput invoke ComparisonToggle
+        Confirm-Details @('预览亮度（尼特）') @('ComparisonSlider')
         Invoke-ViewerInput invoke ResetViewerToolsButton
         Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [off]') @('ComparisonDivider')
+        Invoke-ViewerInput invoke ComparisonToggle
+        Confirm-Details @('ComparisonSlider','SDR 50% · HDR 50%')
+        Invoke-ViewerInput invoke ComparisonToggle
+        Confirm-Details @('AnalysisSummary') @('ComparisonSlider')
         Invoke-ViewerInput invoke InspectorGamutTab
         Confirm-Details @('CIE 1931 xy','Text "D65"','Text "0.8"','SrgbBoundaryToggle','P3BoundaryToggle','Bt2020BoundaryToggle','GamutSummaryText','GamutAboutButton')
         Invoke-ViewerInput invoke GamutAboutButton
@@ -211,10 +233,30 @@ try {
         throw 'Reported offset and length do not delimit the secondary image'
     }
     Write-Output "Verified embedded JPEG from byte $start to $end"
+    # Preserve the overlay across two gain-map images, even while Details is open.
+    Invoke-ViewerInput invoke InspectorGamutTab
+    Confirm-Details @('GamutComparisonToggle','可实现色度')
+    Invoke-ViewerInput invoke GamutComparisonToggle
+    Confirm-Details @('GamutOverlayImage','SDR: 可实现色度','HDR: 可实现色度')
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Confirm-Details @('JPEG @')
     Invoke-ViewerInput invoke NextImageButton
     Confirm-Details @('pitm 1','tmap 2','增益图 3','nclx 12/13/6/1','ISO 21496-1') @('JPEG @','EXIF orientation')
+    Invoke-ViewerInput invoke InspectorGamutTab
+    Confirm-Details @('GamutOverlayImage','SDR: 可实现色度','HDR: 可实现色度')
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Confirm-Details @('tmap 2')
+    # Visiting an image without a gain map clears the overlay in the hidden tab.
     Invoke-ViewerInput invoke NextImageButton
     Confirm-Details @('HLG (nclx)','10 bit','nclx 9/18/9/1') @('tmap 2','ISO 21496-1','log₂ max')
+    Invoke-ViewerInput invoke PreviousImageButton
+    Confirm-Details @('tmap 2','增益图 3')
+    Invoke-ViewerInput invoke InspectorGamutTab
+    Confirm-Details @('ChromaticitySampleText','可实现色度') @('GamutOverlayImage','SDR: 可实现色度')
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Confirm-Details @('tmap 2')
+    Invoke-ViewerInput invoke NextImageButton
+    Confirm-Details @('HLG (nclx)') @('tmap 2')
     Invoke-ViewerInput invoke NextImageButton
     Confirm-Details @('libjxl','IntensityTarget 10000','BT.2020') @('nclx','HLG (nclx)')
     Invoke-ViewerInput invoke NextImageButton

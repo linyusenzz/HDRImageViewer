@@ -57,6 +57,9 @@ try {
     Invoke-ViewerInput invoke LivePhotoButton
     Assert-VisibleFrame $true
     Assert-ViewerText '停止动态照片'
+    Send-CanvasKey '25'
+    Assert-VisibleFrame $true
+    Assert-ViewerText '停止动态照片'
     Invoke-ViewerInput invoke LivePhotoMuteToggle
     Assert-ViewerText 'LivePhotoMuteToggle Button "动态照片静音" [off]'
     # Wait for natural completion.

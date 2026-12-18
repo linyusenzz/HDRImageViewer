@@ -57,6 +57,8 @@ try {
     Invoke-ViewerInput invoke CloseInspectorButton
     Assert-ViewerText 'InspectorSectionSelector' -Absent
     Invoke-ViewerInput invoke TopInspectorToggleButton
+    Assert-ViewerText 'ChromaticityCanvas'
+    Invoke-ViewerInput invoke InspectorDetailsTab
     Assert-ViewerText 'FileExpander'
     Close-TestViewer
 
@@ -97,8 +99,15 @@ try {
     Assert-ViewerText '缩放 100%'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+0'
     Assert-ViewerText '缩放 100%'
-    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+0'
+    Invoke-ViewerInput send-keys --target ZoomInButton --via send-input 'CTRL+0'
     Assert-ViewerText '缩放 100%' -Absent
+    Invoke-ViewerInput invoke DiagnosticsExpander
+    Assert-ViewerText 'RenderStatusTextBox'
+    Invoke-ViewerInput send-keys --target RenderStatusTextBox --via send-input 'vk=0x2e'
+    Assert-ViewerText '删除“b.png”？' -Absent
+    Invoke-ViewerInput send-keys --target RenderStatusTextBox --via send-input 'vk=0x46'
+    Assert-ViewerText 'RenderStatusTextBox'
+    Invoke-ViewerInput invoke DiagnosticsExpander
     Invoke-ViewerInput invoke FilmstripItem1
     Assert-ViewerText 'FolderPositionText Text "1 / 2"'
     Invoke-ViewerInput invoke InspectorGamutTab
@@ -211,8 +220,26 @@ try {
     Invoke-ViewerInput invoke GamutNonPhysicalToggle
     Invoke-ViewerInput invoke InspectorAnalysisTab
     Assert-ViewerText 'AnalysisSummary'
+    Invoke-ViewerInput send-keys --target InspectorAnalysisTab --via send-input 'LEFT'
+    Assert-ViewerText 'ViewerFileName Text "b.png"'
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    Assert-ViewerText 'AnalysisSummary'
     Invoke-ViewerInput hover '图片查看区'
     Assert-ViewerText 'PixelSampleText Text "预览 ('
+    # When the image moves with the pointer the sampled source pixel should
+    # stay at the centre, even after the delayed histogram capture completes.
+    Invoke-ViewerInput set-value ZoomSlider 500
+    Assert-ViewerText '缩放 500%'
+    $tree = winapp ui inspect -a $process.Id --depth 16 | Out-String -Width 500
+    if ($tree -notmatch '图片查看区"[^\r\n]*?\((-?\d+),(-?\d+)\s+(\d+)x(\d+)\)') { throw 'Canvas bounds missing' }
+    $x = [int]$Matches[1] + [int]([int]$Matches[3] * 0.58)
+    $y = [int]$Matches[2] + [int]([int]$Matches[4] * 0.50)
+    Invoke-ViewerInput drag '图片查看区' "$x,$y"
+    Start-Sleep -Milliseconds 600
+    Assert-ViewerText 'PixelSampleText Text "预览 ('
+    $tree = winapp ui inspect -a $process.Id --depth 16 | Out-String -Width 500
+    if ($tree -notmatch 'PixelSampleText Text "预览 \((319|320), (159|160)\)') { throw 'Pan lost the sampled source pixel' }
+    Invoke-ViewerInput invoke ZoomFitButton
     Invoke-ViewerInput invoke FullScreenButton
     Assert-ViewerText '退出全屏 (Esc)'
     Assert-ViewerText 'InspectorSectionSelector' -Absent
@@ -241,9 +268,9 @@ try {
     Assert-ViewerText 'MenuItem "设置"'
     Invoke-ViewerInput invoke '设置' --type MenuItem
     Assert-ViewerText 'ThemeSelector ComboBox'
-    Assert-ViewerText 'TouchpadGesturesToggle Button "触控缩放" [on]'
+    Assert-ViewerText 'TouchpadGesturesToggle Button "触摸板 / 触控缩放" [on]'
     Invoke-ViewerInput invoke TouchpadGesturesToggle
-    Assert-ViewerText 'TouchpadGesturesToggle Button "触控缩放" [off]'
+    Assert-ViewerText 'TouchpadGesturesToggle Button "触摸板 / 触控缩放" [off]'
     Assert-ViewerText 'SkipCloudPlaceholdersToggle Button "避免下载云端文件" [on]'
     Assert-ViewerText 'PreloadAdjacentImagesToggle Button "预加载相邻图片" [on]'
     Invoke-ViewerInput invoke ThemeSelector
@@ -266,6 +293,18 @@ try {
     Invoke-ViewerInput invoke '切换 HDR 模式'
     Assert-ViewerText '完整 HDR'
     Close-TestViewer
+    # Explicit lists retain the chosen order even when a file disappears.
+    Copy-Item -LiteralPath $gain -Destination $broken -Force
+    Start-TestViewer $pq $broken $gain
+    Assert-ViewerText 'FolderPositionText Text "1 / 3"'
+    Remove-Item -LiteralPath $broken
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x27'
+    Assert-ViewerText 'FolderPositionText Text "3 / 3"'
+    Assert-ViewerText '已跳过 1 张'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x25'
+    Assert-ViewerText 'FolderPositionText Text "1 / 3"'
+    Assert-ViewerText '已跳过 1 张'
+    Close-TestViewer
     Start-TestViewer $pq $gain
     Assert-ViewerText 'FolderPositionText Text "1 / 2"'
     Assert-ViewerText '16 bit · PQ'
@@ -275,10 +314,15 @@ try {
     Assert-ViewerText '关闭信息面板'
     Invoke-ViewerInput invoke '切换增益图模式'
     Assert-ViewerText '自适应 HDR'
-    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+F10'
+    # Give keyboard focus to the canvas as a user would after changing mode.
+    # Avoid retargeting the flyout while WinUI queues pointer-release focus.
+    Invoke-ViewerInput click '图片查看区'
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput send-keys --via send-input 'SHIFT+F10'
     Assert-ViewerText '复制路径'
     Assert-ViewerText '在文件资源管理器中显示'
-    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x1b'
+    Invoke-ViewerInput send-keys --via send-input 'ESC'
+    Assert-ViewerText '复制路径' -Absent
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
     Assert-ViewerText 'PrimaryButton Button "原文件副本"'
     Assert-ViewerText 'SecondaryButton Button "导出 PNG"'

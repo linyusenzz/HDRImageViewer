@@ -5,6 +5,8 @@ use crate::decode::{Strip, strips};
 use windows::Win32::Foundation::RECT;
 
 pub(super) struct Strips {
+    // Identifies the upload across moves without keeping any source SRV alive.
+    pub(super) identity: std::sync::Arc<()>,
     pub(super) axis: usize,
     pub(super) size: [u32; 2],
     pub(super) parts: Vec<(Strip, ID3D11ShaderResourceView)>,
@@ -64,6 +66,7 @@ impl Uploader {
         texture.height = height as f32;
         texture.bytes = bytes;
         texture.strips = Some(Box::new(Strips {
+            identity: std::sync::Arc::new(()),
             axis,
             size: [width, height],
             parts,

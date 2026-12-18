@@ -30,7 +30,7 @@ function Confirm-Labels([string[]]$Labels) {
         $missing = @($Labels | Where-Object { !$text.Contains(($_ -replace '\s+', '')) })
         if (!$LASTEXITCODE -and !$missing) { return }
     } while ([datetime]::UtcNow -lt $end)
-    throw "Missing UI labels in $tag - $missing"
+    throw "Missing UI labels in $tag - $missing. Last UI tree: $tree"
 }
 function Restart-TestViewer {
     $previous = $process.Id
@@ -76,9 +76,37 @@ try {
         Confirm-Labels $items
         Write-Output "Verified $tag menu at 420 DIP"
 
+        if ($tag -eq 'zh-CN') {
+            Invoke-ViewerInput click $t['ViewerCommandInfo'] --type MenuItem
+            Confirm-Labels @('InspectorSectionSelector','CloseInspectorButton')
+            Invoke-ViewerInput click ViewerMoreButton
+            Confirm-Labels $items
+        }
+        if ($tag -in 'zh-CN','fr-FR') {
+            Invoke-ViewerInput invoke $t['NavAbout'] --type MenuItem
+            Confirm-Labels @('WeiboProfileLink',$t['AboutPageTitle.Text'],$t['AboutAppName.Text'],($t['AboutVersionFormat'] -f 'Rust Preview'))
+            Invoke-ViewerInput invoke SettingsBackButton
+            Confirm-Labels @('ViewerMoreButton')
+            if ($tag -eq 'zh-CN') {
+                # A narrow inspector survives page navigation. Closing it also
+                # changes the preference used by the next wide layout.
+                Confirm-Labels @('InspectorSectionSelector','CloseInspectorButton')
+                Invoke-ViewerInput invoke CloseInspectorButton
+                Assert-ViewerText 'InspectorSectionSelector' -Absent
+                if ('inspector=false' -notin (Get-Content -LiteralPath $ini)) { throw 'Narrow inspector close was lost' }
+                if (![ProbeSize]::Resize($process.MainWindowHandle, 1320, 840)) { throw 'Could not widen inspector test' }
+                Confirm-Labels @('TopInspectorToggleButton')
+                Assert-ViewerText 'InspectorSectionSelector' -Absent
+                Invoke-ViewerInput invoke TopInspectorToggleButton
+                Confirm-Labels @('InspectorSectionSelector')
+                if ('inspector=true' -notin (Get-Content -LiteralPath $ini)) { throw 'Wide inspector open was lost' }
+            }
+            Invoke-ViewerInput invoke ViewerMoreButton
+            Confirm-Labels @('MenuItem "' + $t['NavSettings'] + '"')
+        }
         Invoke-ViewerInput invoke $t['NavSettings'] --type MenuItem
         if (![ProbeSize]::Resize($process.MainWindowHandle, 1320, 840)) { throw "Could not expand window for $tag" }
-        Confirm-Labels @('LanguageSelector',$t['SettingsLanguageSelector.Header'],$t['SettingsThemeSelector.Header'])
+        Confirm-Labels @('LanguageSelector',$t['SettingsPageTitle.Text'],$t['SettingsLanguageSelector.Header'],$t['SettingsThemeSelector.Header'],$t['SettingsTouchpadGesturesToggle.Header'])
         if ($i + 1 -lt $tags.Count) {
             $next = $tags[$i+1]
             $choice = $languages[$next]
@@ -89,7 +117,7 @@ try {
         Invoke-ViewerInput invoke LanguageSelector
         Start-Sleep -Milliseconds 350
         Invoke-ViewerInput invoke $choice --type ListItem
-        Confirm-Labels @('RestartNowButton',$t['SettingsRestartNow.Content'])
+        Confirm-Labels @('RestartNowButton',$t['SettingsRestartNow.Content'],$t['SettingsLanguageRestartTip.Text'])
         if ("language=$next" -notin (Get-Content -LiteralPath $ini)) { throw 'Language selection was lost' }
         Write-Output "Verified $tag viewer, export and settings. Selected $next"
         Restart-TestViewer

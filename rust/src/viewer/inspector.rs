@@ -25,28 +25,33 @@ pub(super) fn row(name: &'static str, value: String) -> Grid {
         ))
 }
 
-// Like the release inspector, use a fixed label column for metadata and
-// keep short placeholder values next to their labels.
-fn field(label: &'static str, value: &str) -> View {
-    Grid::new()
-        .columns([GridLength::Auto, GridLength::STAR])
-        .children((
-            TextBlock::new()
-                .text(label)
-                .width(84.)
-                .margin(Thickness::new(0., 0., 12., 0.))
-                .text_wrapping(TextWrapping::Wrap)
-                .opacity(0.8),
-            TextBlock::new()
-                .text(value)
-                .grid_column(1)
-                .text_wrapping(TextWrapping::Wrap)
-                .is_text_selection_enabled(true),
-        ))
-        .into()
-}
-
 impl Viewer {
+    pub(super) fn selectable_text(&self, text: TextBlock) -> Border {
+        self.shortcut_scope(FocusKind::Selectable, text.is_text_selection_enabled(true))
+    }
+
+    // Like the release inspector, use a fixed label column for metadata and
+    // keep short placeholder values next to their labels.
+    fn field(&self, label: &'static str, value: &str) -> View {
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .children((
+                TextBlock::new()
+                    .text(label)
+                    .width(84.)
+                    .margin(Thickness::new(0., 0., 12., 0.))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .opacity(0.8),
+                self.selectable_text(
+                    TextBlock::new()
+                        .text(value)
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+                .grid_column(1),
+            ))
+            .into()
+    }
+
     pub(super) fn inspector(&self, ctx: &ViewContext<Self>) -> View {
         let tabs = [
             tr!(InspectorTabDetails_Text),
@@ -62,31 +67,34 @@ impl Viewer {
         let header = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .children((
-                SelectorBar::new()
-                    .automation_id("InspectorSectionSelector")
-                    .automation_name(tr!(InspectorSectionSelectorName))
-                    .items(
-                        tabs.into_iter()
-                            .enumerate()
-                            .map(|(i, name)| {
-                                View::from(
-                                    SelectorBarItem::new()
-                                        .text(name)
-                                        .is_selected(i == selected)
-                                        .automation_id(ids[i]),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .on_selected_text_changed(ctx.callback(
-                        move |name: Option<std::rc::Rc<str>>| {
-                            Message::Action(Action::Tab(
-                                tabs.iter()
-                                    .position(|&s| Some(s) == name.as_deref())
-                                    .unwrap_or(selected),
-                            ))
-                        },
-                    )),
+                self.shortcut_scope(
+                    FocusKind::Tabs,
+                    SelectorBar::new()
+                        .automation_id("InspectorSectionSelector")
+                        .automation_name(tr!(InspectorSectionSelectorName))
+                        .items(
+                            tabs.into_iter()
+                                .enumerate()
+                                .map(|(i, name)| {
+                                    View::from(
+                                        SelectorBarItem::new()
+                                            .text(name)
+                                            .is_selected(i == selected)
+                                            .automation_id(ids[i]),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .on_selected_text_changed(ctx.callback(
+                            move |name: Option<std::rc::Rc<str>>| {
+                                Message::Action(Action::Tab(
+                                    tabs.iter()
+                                        .position(|&s| Some(s) == name.as_deref())
+                                        .unwrap_or(selected),
+                                ))
+                            },
+                        )),
+                ),
                 chrome::icon(
                     "\u{e711}",
                     tr!(ViewerCloseInspector),
@@ -198,7 +206,7 @@ impl Viewer {
                     value(video.map(|v| v.format())),
                 ),
             ] {
-                fields.push(field(label, &text));
+                fields.push(self.field(label, &text));
             }
             let status = self
                 .renderer
@@ -207,16 +215,19 @@ impl Viewer {
                 .map(|r| r.render_status(self.zoom()))
                 .unwrap_or_else(|| tr!(WorkspaceWaiting).into());
             fields.push(
-                TextBox::new()
-                    .automation_id("RenderStatusTextBox")
-                    .automation_name(tr!(InspectorRenderStatus))
-                    .is_read_only(true)
-                    .accepts_return(true)
-                    .min_height(120.)
-                    .text_wrapping(TextWrapping::Wrap)
-                    .background(Color::argb(0, 0, 0, 0))
-                    .text(status)
-                    .into(),
+                self.shortcut_scope(
+                    FocusKind::Text,
+                    TextBox::new()
+                        .automation_id("RenderStatusTextBox")
+                        .automation_name(tr!(InspectorRenderStatus))
+                        .is_read_only(true)
+                        .accepts_return(true)
+                        .min_height(120.)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .background(Color::argb(0, 0, 0, 0))
+                        .text(status),
+                )
+                .into(),
             );
         }
         Expander::new()
@@ -321,16 +332,17 @@ impl Viewer {
                 "FileExpander",
                 true,
                 vec![
-                    TextBlock::new()
-                        .text(&filename)
-                        .margin(Thickness::new(0., 0., 0., 4.))
-                        .font_size(20.)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .text_wrapping(TextWrapping::WrapWholeWords)
-                        .is_text_selection_enabled(true)
-                        .tooltip(path.map(|p| p.to_string_lossy()).unwrap_or_default()),
-                    field(tr!(InspectorLabelFormat_Text), format),
-                    field(tr!(InspectorLabelDecoder_Text), decoder),
+                    self.selectable_text(
+                        TextBlock::new()
+                            .text(&filename)
+                            .font_size(20.)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .text_wrapping(TextWrapping::WrapWholeWords),
+                    )
+                    .margin(Thickness::new(0., 0., 0., 4.))
+                    .tooltip(path.map(|p| p.to_string_lossy()).unwrap_or_default()),
+                    self.field(tr!(InspectorLabelFormat_Text), format),
+                    self.field(tr!(InspectorLabelDecoder_Text), decoder),
                 ],
             ),
             Expander::new()
@@ -342,12 +354,11 @@ impl Viewer {
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Stretch)
                 .content(
-                    caption(self.exif.as_deref().unwrap_or(if loaded {
+                    self.selectable_text(caption(self.exif.as_deref().unwrap_or(if loaded {
                         tr!(ReadingExif)
                     } else {
                         tr!(WorkspaceNoImage)
-                    }))
-                    .is_text_selection_enabled(true),
+                    }))),
                 )
                 .into(),
             group(
@@ -356,19 +367,15 @@ impl Viewer {
                 true,
                 {
                     vec![
-                        field(tr!(InspectorLabelType_Text), kind),
-                        field(tr!(InspectorLabelCurve_Text), &curve),
-                        field(tr!(InspectorLabelColor_Text), &color),
+                        self.field(tr!(InspectorLabelType_Text), kind),
+                        self.field(tr!(InspectorLabelCurve_Text), &curve),
+                        self.field(tr!(InspectorLabelColor_Text), &color),
                     ]
                 },
             ),
         ];
         if let Some(clip) = &self.live.clip {
-            let mut info = vec![
-                caption(clip.source_label())
-                    .is_text_selection_enabled(true)
-                    .into(),
-            ];
+            let mut info = vec![self.selectable_text(caption(clip.source_label())).into()];
             if let Some(v) = &clip.video {
                 info.push(row(tr!(InspectorLabelVideo_Text), v.format()).into());
                 let signal = v.signal();
@@ -386,33 +393,36 @@ impl Viewer {
             details.push(group(tr!(Photo), "CompanionVideoExpander", true, info));
         }
         let mut items = vec![View::from(
-            ComboBox::new()
-                .automation_id("HdrPreviewModeSelector")
-                .automation_name(format!(
-                    "{} · {}",
-                    tr!(InspectorHdrDisplayMode),
-                    mode.label()
-                ))
-                .is_enabled(self.hdr || !loaded)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .items_source(
-                    [
-                        tr!(HdrPreviewModeSdr),
-                        tr!(HdrPreviewModeAdaptive),
-                        tr!(HdrPreviewModeAlternate),
-                        tr!(HdrPreviewModeGainMap),
-                    ]
-                    .into_iter()
-                    .take(if self.has_gain {
-                        4
-                    } else if self.hdr || !loaded {
-                        3
-                    } else {
-                        1
-                    }),
-                )
-                .selected_index(mode as usize)
-                .on_selection_changed(ctx.callback(|i| Message::Action(Action::Mode(i)))),
+            self.shortcut_scope(
+                FocusKind::Adjust,
+                ComboBox::new()
+                    .automation_id("HdrPreviewModeSelector")
+                    .automation_name(format!(
+                        "{} · {}",
+                        tr!(InspectorHdrDisplayMode),
+                        mode.label()
+                    ))
+                    .is_enabled(self.hdr || !loaded)
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .items_source(
+                        [
+                            tr!(HdrPreviewModeSdr),
+                            tr!(HdrPreviewModeAdaptive),
+                            tr!(HdrPreviewModeAlternate),
+                            tr!(HdrPreviewModeGainMap),
+                        ]
+                        .into_iter()
+                        .take(if self.has_gain {
+                            4
+                        } else if self.hdr || !loaded {
+                            3
+                        } else {
+                            1
+                        }),
+                    )
+                    .selected_index(mode as usize)
+                    .on_selection_changed(ctx.callback(|i| Message::Action(Action::Mode(i)))),
+            ),
         )];
         if loaded && mode.uses_white() {
             let reference = c.reference(self.apple);
@@ -464,38 +474,48 @@ impl Viewer {
             );
             if c.white_nits.is_some() {
                 items.push(
-                    Slider::new()
-                        .automation_id("SdrWhiteSlider")
-                        .minimum(80.)
-                        .maximum(600.)
-                        .step_frequency(1.)
-                        .value(nits as f64)
-                        .automation_name(tr!(WhiteNits))
-                        .on_value_changed(
-                            ctx.callback(|v: f64| Message::Action(Action::White(Some(v as f32)))),
-                        )
-                        .into(),
+                    self.shortcut_scope(
+                        FocusKind::Adjust,
+                        Slider::new()
+                            .automation_id("SdrWhiteSlider")
+                            .minimum(80.)
+                            .maximum(600.)
+                            .step_frequency(1.)
+                            .value(nits as f64)
+                            .automation_name(tr!(WhiteNits))
+                            .on_value_changed(
+                                ctx.callback(|v: f64| {
+                                    Message::Action(Action::White(Some(v as f32)))
+                                }),
+                            ),
+                    )
+                    .into(),
                 );
             }
         }
         if mode == Mode::Adaptive {
             items.push(
-                ComboBox::new()
-                    .automation_id("HdrHeadroomModeSelector")
-                    .automation_name(if loaded {
-                        tr!(PeakSource)
-                    } else {
-                        tr!(InspectorHeadroomSource)
-                    })
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .items_source([
-                        tr!(HdrHeadroomSystemAuto),
-                        tr!(HdrHeadroomManualOverride),
-                        tr!(HdrHeadroomAblSimulation),
-                    ])
-                    .selected_index(c.headroom as usize)
-                    .on_selection_changed(ctx.callback(|i| Message::Action(Action::Headroom(i))))
-                    .into(),
+                self.shortcut_scope(
+                    FocusKind::Adjust,
+                    ComboBox::new()
+                        .automation_id("HdrHeadroomModeSelector")
+                        .automation_name(if loaded {
+                            tr!(PeakSource)
+                        } else {
+                            tr!(InspectorHeadroomSource)
+                        })
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .items_source([
+                            tr!(HdrHeadroomSystemAuto),
+                            tr!(HdrHeadroomManualOverride),
+                            tr!(HdrHeadroomAblSimulation),
+                        ])
+                        .selected_index(c.headroom as usize)
+                        .on_selection_changed(
+                            ctx.callback(|i| Message::Action(Action::Headroom(i))),
+                        ),
+                )
+                .into(),
             );
             if c.headroom == Headroom::Manual {
                 let stops = format!("{:.2}", c.manual_stops());
@@ -506,17 +526,20 @@ impl Viewer {
                             Grid::new()
                                 .columns([GridLength::STAR, GridLength::Auto])
                                 .children((
-                                    Slider::new()
-                                        .automation_id("HdrGainSlider")
-                                        .min_width(90.)
-                                        .minimum(100.)
-                                        .maximum(4000.)
-                                        .step_frequency(10.)
-                                        .value(c.target() as f64)
-                                        .automation_name(tr!(TargetNits))
-                                        .on_value_changed(ctx.callback(|v: f64| {
-                                            Message::Action(Action::Target(Some(v as f32)))
-                                        })),
+                                    self.shortcut_scope(
+                                        FocusKind::Adjust,
+                                        Slider::new()
+                                            .automation_id("HdrGainSlider")
+                                            .min_width(90.)
+                                            .minimum(100.)
+                                            .maximum(4000.)
+                                            .step_frequency(10.)
+                                            .value(c.target() as f64)
+                                            .automation_name(tr!(TargetNits))
+                                            .on_value_changed(ctx.callback(|v: f64| {
+                                                Message::Action(Action::Target(Some(v as f32)))
+                                            })),
+                                    ),
                                     Button::new()
                                         .grid_column(1)
                                         .margin(Thickness::new(8., 0., 0., 0.))

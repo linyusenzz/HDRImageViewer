@@ -4,12 +4,14 @@
 pub mod analysis;
 mod diagnostics;
 mod fit;
+mod linear;
 pub mod output;
 mod samples;
 mod strips;
 pub mod thumbnail;
 mod tone;
 mod video;
+mod wide;
 use crate::{
     decode::{Image, Pixels},
     settings::Controls,
@@ -28,6 +30,7 @@ const PIXEL_SHADER: &[u8] = include_bytes!("../../Rendering/Shaders/BaseImage.PS
 const HEIF_SHADER: &[u8] = include_bytes!("../shaders/Heif.PS.cso");
 const GAIN_SHADER: &[u8] = include_bytes!("../shaders/Gain.PS.cso");
 const SURFACE: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+const PREVIEW_BUDGET: u64 = 64 * 1024 * 1024;
 const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
     Count: 1,
     Quality: 0,
@@ -281,12 +284,41 @@ struct Scene {
     export: Option<output::Pass>,
 }
 
+// The release positions its swap chain over just the visible part of the
+// image. Our swap chain includes the margins, so map the UI and both shader
+// passes through the same clipped image rectangle in viewport coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ComparisonRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl ComparisonRect {
+    fn from_layout([w, h, x, y]: [f32; 4]) -> Self {
+        Self {
+            left: x.clamp(0., 1.),
+            top: y.clamp(0., 1.),
+            right: (x + w).clamp(0., 1.),
+            bottom: (y + h).clamp(0., 1.),
+        }
+    }
+
+    pub fn divider(self, position: f32) -> f32 {
+        self.left + position.clamp(0., 1.) * (self.right - self.left)
+    }
+}
+
 pub struct Renderer {
     pub scratch: crate::decode::Scratch,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     chain: IDXGISwapChain3,
     constants: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    linear: linear::Linear,
+    wide: wide::Wide,
     base_shader: ID3D11PixelShader,
     heif_shader: ID3D11PixelShader,
     gain_shader: ID3D11PixelShader,
@@ -300,6 +332,19 @@ pub struct Renderer {
     pan: (f32, f32),
     texture: Option<Texture>,
     video: Option<video::Frame>,
+}
+
+fn sampler_desc() -> D3D11_SAMPLER_DESC {
+    D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_NEVER,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }
 }
 
 fn created<T>(create: impl FnOnce(*mut Option<T>) -> WinResult<()>) -> WinResult<T> {
@@ -362,16 +407,7 @@ impl Renderer {
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
         };
-        let sampler = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            MaxAnisotropy: 1,
-            ComparisonFunc: D3D11_COMPARISON_NEVER,
-            MaxLOD: f32::MAX,
-            ..Default::default()
-        };
+        let sampler = sampler_desc();
         // The immediate context retains the shader and sampler bindings. No
         // other component uses it, and the vertex shader uses SV_VertexID.
         unsafe {
@@ -391,7 +427,7 @@ impl Renderer {
             let sampler = created(|out| device.CreateSamplerState(&sampler, Some(out)))?;
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&vs, None);
-            context.PSSetSamplers(0, Some(&[Some(sampler)]));
+            context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             context.PSSetConstantBuffers(0, Some(&[Some(constants.clone())]));
             Ok(Self {
                 scratch: crate::decode::Scratch::default(),
@@ -399,6 +435,9 @@ impl Renderer {
                 context,
                 chain,
                 constants,
+                sampler,
+                linear: Default::default(),
+                wide: Default::default(),
                 base_shader,
                 heif_shader,
                 gain_shader,
@@ -444,6 +483,7 @@ impl Renderer {
         if width == 0 || height == 0 || self.size == (width, height) {
             return Ok(());
         }
+        self.clear_previews();
         // No back-buffer references survive render_frame.
         unsafe {
             self.chain
@@ -493,8 +533,14 @@ impl Renderer {
     }
 
     pub fn select(&mut self, texture: Texture) -> Option<Texture> {
+        self.clear_previews();
         self.center();
         self.texture.replace(texture)
+    }
+
+    fn clear_previews(&self) {
+        self.wide.clear();
+        self.linear.clear();
     }
 
     #[cfg(test)]
@@ -877,6 +923,12 @@ impl Renderer {
         [w, h, offset(w, self.pan.0), offset(h, self.pan.1)]
     }
 
+    pub(crate) fn comparison_rect(&self, zoom: f32) -> Option<ComparisonRect> {
+        Some(ComparisonRect::from_layout(
+            self.layout(self.still()?, zoom),
+        ))
+    }
+
     fn draw_scene(&self, zoom: f32, target: &ID3D11RenderTargetView, clean: bool) {
         let Some(texture) = &self.texture else {
             return;
@@ -898,7 +950,30 @@ impl Renderer {
     fn render_to(&self, target: &ID3D11RenderTargetView, texture: &Texture, scene: Scene) {
         debug_assert!(!texture.cached_frame());
         let (width, height) = (scene.size.0 as f32, scene.size.1 as f32);
-        let shader = if let Some(pass) = &scene.export {
+        // Each tile uses the same panel-space boundary, including gain-map tiles.
+        let split = scene
+            .split
+            .map(|position| ComparisonRect::from_layout(scene.layout).divider(position));
+        // Keep at most one kind of temporary preview resident, including
+        // when rendering a neighbour to compact it before insertion in cache.
+        let video_frame = self
+            .video
+            .as_ref()
+            .is_some_and(|frame| std::ptr::eq(&frame.texture, texture));
+        let (wide, linear) = if scene.export.is_some() || texture.has_gain() || video_frame {
+            (None, None)
+        } else if texture.strips.is_some() {
+            self.linear.clear();
+            (self.wide.prepare(self, texture, &scene), None)
+        } else {
+            self.wide.clear();
+            (None, self.linear.prepare(self, texture, &scene))
+        };
+        let shader = if let Some(p) = &wide {
+            p.shader
+        } else if let Some(p) = &linear {
+            p.shader
+        } else if let Some(pass) = &scene.export {
             &pass.shader
         } else if texture.has_gain() {
             &self.gain_shader
@@ -921,6 +996,12 @@ impl Renderer {
                 // sampling a single strip of a panoramic texture.
                 let mut constants = texture.constants(controls, scene.layout);
                 constants.image_layout = base.layout;
+                if let Some(p) = &linear {
+                    p.configure(&mut constants);
+                }
+                if let Some(p) = &wide {
+                    p.configure(&mut constants);
+                }
                 if let Some(gain) = gain {
                     for (parameter, v) in constants.gain_map.iter_mut().zip(base.map_to(gain)) {
                         parameter[3] = v;
@@ -951,6 +1032,10 @@ impl Renderer {
                 }
             };
         unsafe {
+            if let Some(p) = &linear {
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(p.sampler.clone())]));
+            }
             self.context.PSSetShader(shader, None);
             self.context
                 .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
@@ -960,19 +1045,32 @@ impl Renderer {
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
-            strips::draw(&self.context, texture, &scene, |base, gain| {
+            let present = |base: strips::Patch, gain: Option<strips::Patch>| {
                 self.context.PSSetShaderResources(
                     0,
                     Some(&[Some(base.view.clone()), gain.map(|g| g.view.clone())]),
                 );
-                if let Some(split) = scene.split {
+                if let Some(split) = split {
                     draw(crate::settings::Mode::Adaptive, split, 1., base, gain);
                     draw(crate::settings::Mode::Sdr, 0., split, base, gain);
                 } else {
                     draw(scene.controls.prefs.mode, 0., 1., base, gain);
                 }
-            });
+            };
+            if let Some(view) = wide
+                .as_ref()
+                .map(|p| &p.view)
+                .or_else(|| linear.as_ref().map(|p| &p.view))
+            {
+                present(strips::Patch::full(view, &scene), None);
+            } else {
+                strips::draw(&self.context, texture, &scene, present);
+            }
             self.context.PSSetShaderResources(0, Some(&[None, None]));
+            if linear.is_some() {
+                self.context
+                    .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            }
             self.context.OMSetRenderTargets(None, None);
         }
     }
@@ -1129,6 +1227,24 @@ mod tests {
         r.controls.headroom = crate::settings::Headroom::Abl;
         let abl = red(&r);
         assert!(abl > 0. && abl < 11.99, "ABL {abl}");
+    }
+
+    #[test]
+    fn gpu_comparison_excludes_the_margin_from_the_sdr_fraction() {
+        let mut r = Renderer::new(12, 8).unwrap();
+        r.controls.display = test_display();
+        r.load(&Image {
+            width: 1,
+            height: 2,
+            pixels: Pixels::Half([0x4c00, 0x4c00, 0x4c00, 0x3c00].repeat(2), 0.),
+        })
+        .unwrap();
+        r.split = Some(0.31);
+        let pixels = readback(&r).unwrap();
+        // The visible image occupies columns 4..8. Only the first is SDR.
+        let row = &pixels[4 * 12..5 * 12];
+        assert!((half(row[4][0]) - 2.).abs() < 0.02);
+        assert!((half(row[5][0]) - 8.).abs() < 0.02);
     }
 
     #[test]
@@ -1716,6 +1832,23 @@ mod tests {
         assert_eq!((w, x), (498. / 800., 151. / 800.));
         let [w, h, x, y] = fit_rect((7, 8), (7., 8.), (20003, 1));
         assert_eq!([w, h, x, y], [1., 0.125, 0., 0.375]);
+    }
+
+    #[test]
+    fn comparison_uses_only_the_visible_image_for_fit_and_pan() {
+        // orientation-6.jpg at 31% must retain all 170 SDR columns when
+        // the same portrait image is centered on a wider canvas.
+        for width in [549, 995] {
+            let layout = fit_rect((width, 1098), (width as f64, 1098.), (549, 1098));
+            let rect = ComparisonRect::from_layout(layout);
+            let sdr_columns = (rect.divider(0.31) - rect.left) * width as f32;
+            assert_eq!(sdr_columns.round(), 170.);
+            assert_eq!(rect.divider(0.), rect.left);
+            assert_eq!(rect.divider(1.), rect.right);
+        }
+        let rect = ComparisonRect::from_layout([1.5, 0.5, -0.4, 0.25]);
+        assert_eq!((rect.top, rect.bottom), (0.25, 0.75));
+        assert_eq!(rect.divider(0.31), 0.31);
     }
 
     #[test]

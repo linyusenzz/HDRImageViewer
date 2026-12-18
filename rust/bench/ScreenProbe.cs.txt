@@ -11,6 +11,7 @@ using System.Threading;
 public static class ViewerProbe
 {
     public static bool Panorama { get; set; }
+    public static bool KeepVisible { get; set; }
     public static int Width => Panorama ? 20003 : 4000;
     public static int Height => Panorama ? 1408 : 3000;
 
@@ -24,6 +25,8 @@ public static class ViewerProbe
         public Rect CaretRect;
     }
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32")] static extern bool SetWindowPos(IntPtr window, IntPtr after,
+        int x, int y, int width, int height, uint flags);
     [DllImport("user32")] static extern IntPtr WindowFromPoint(long point);
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32")] static extern IntPtr GetDC(IntPtr handle);
@@ -152,6 +155,7 @@ public static class ViewerProbe
         {
             IntPtr handle = IntPtr.Zero;
             uint color = 0;
+            bool sampled = false;
             while (Stopwatch.GetElapsedTime(start).TotalSeconds < 8)
             {
                 if (process.HasExited) throw new Exception("Viewer exited: " + process.ExitCode);
@@ -159,6 +163,15 @@ public static class ViewerProbe
                 {
                     process.Refresh();
                     handle = process.MainWindowHandle;
+                    // Both builds get the same placement. Never activate another app
+                    // or send global input. The test process closes after each round.
+                    if (KeepVisible && handle != IntPtr.Zero && process.Id != pinnedPid)
+                    {
+                        if (GetWindowThreadProcessId(handle, out int owner) == 0 || owner != process.Id ||
+                            !SetWindowPos(handle, (IntPtr)(-1), 0, 0, 0, 0, 0x0013))
+                            throw new Exception("Cannot place test viewer above other windows");
+                        pinnedPid = process.Id;
+                    }
                 }
                 if (handle != IntPtr.Zero && GetWindowRect(handle, out Rect r))
                 {
@@ -177,6 +190,7 @@ public static class ViewerProbe
                             continue;
                         }
                         color = GetPixel(dc, x, y);
+                        sampled = true;
                         int red = (int)(color & 255), g = (int)(color >> 8 & 255);
                         if ((green ? g - red : red - g) > 75)
                             return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
@@ -185,10 +199,14 @@ public static class ViewerProbe
                 Thread.Sleep(1);
             }
             if (detail) throw new Exception("No fine colour detail visible at 100%");
+            if (!sampled) throw new Exception(handle == IntPtr.Zero ?
+                "No visible main window for test viewer" : "Test viewer sample point obscured");
             throw new Exception($"No visible {(green ? "green" : "red")} frame. Last COLORREF {color:x8}");
         }
         finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); timeEndPeriod(1); }
     }
+
+    static int pinnedPid;
 
     public static double Step(Process process, bool next, bool edges)
         => Step(process, next, edges, next);

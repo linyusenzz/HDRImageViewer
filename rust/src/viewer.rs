@@ -21,9 +21,47 @@ use crate::{
     settings::{Controls, Headroom, Mode, Preferences},
     wheel,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use windows_reactor::*;
 use zoom::Zoom;
+
+// PreviewKeyDown tunnels from the window to the control synchronously.
+// GotFocus/LostFocus are queued and can lag the first key after a focus change.
+#[derive(Clone, Copy, PartialEq)]
+enum FocusKind {
+    Ordinary,
+    Adjust,
+    Tabs,
+    Text,
+    Selectable,
+}
+
+impl FocusKind {
+    fn allows(self, action: Action, viewing: bool) -> bool {
+        if !viewing {
+            return matches!(action, Action::Escape);
+        }
+        match action {
+            // Space belongs to the focused button. The canvas handles it locally.
+            Action::PlayMotion => false,
+            Action::Escape => true,
+            Action::Step(_) => matches!(self, Self::Ordinary | Self::Selectable),
+            Action::Scale(_) | Action::Zoom(_) => {
+                matches!(self, Self::Ordinary | Self::Selectable | Self::Tabs)
+            }
+            Action::File(actions::Command::Copy) => !matches!(self, Self::Selectable | Self::Text),
+            _ => self != Self::Text,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -54,6 +92,7 @@ pub enum Action {
 }
 
 pub enum Message {
+    Shortcut(Action, Arc<AtomicBool>),
     Live(u64, live::Update),
     Preference(pages::Change),
     Restart,
@@ -72,7 +111,7 @@ pub enum Message {
     Attached(Result<(), String>),
     Action(Action),
     Selected(Result<Vec<PathBuf>, String>),
-    Located(Result<Key, String>),
+    Located(Result<Option<Key>, String>, Vec<PathBuf>),
     Neighbours((files::Album, Vec<Key>)),
     Strip(filmstrip::Update),
     Tools(analysis::Update),
@@ -90,6 +129,7 @@ pub enum Message {
 
 #[derive(Default)]
 pub struct Viewer {
+    pending_key: Rc<Cell<Option<Arc<AtomicBool>>>>,
     live: live::Live,
     batch: crate::batch::Handle,
     renderer: Option<Renderer>,
@@ -154,6 +194,20 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    fn shortcut_scope(&self, kind: FocusKind, control: impl Into<View>) -> Border {
+        let pending = self.pending_key.clone();
+        Border::new()
+            .on_preview_key_down(RoutedCallback::new(move |key| {
+                if let Some(allowed) = pending.take()
+                    && shortcut(key).is_some_and(|a| !kind.allows(a, true))
+                {
+                    allowed.store(false, Ordering::Relaxed);
+                }
+                false // let the focused control handle its own editing keys
+            }))
+            .content(control)
+    }
+
     fn draw(&mut self) -> Result<(), String> {
         let zoom = self.zoom();
         if let Some(renderer) = &mut self.renderer {
@@ -216,8 +270,6 @@ impl Viewer {
     }
 
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
-        self.restore.cancel();
-        _ = self.stop_live();
         self.loading = true;
         self.settle_jump = None;
         self.strip.stop();
@@ -227,19 +279,20 @@ impl Viewer {
             job.cancel();
         }
         self.direction = if steps < 0 { -1 } else { 1 };
-        self.retry = match steps {
-            i32::MIN => 1,
-            i32::MAX => -1,
-            _ => steps.signum(),
-        };
+        self.retry = files::retry_direction(steps);
         let catalog = self.catalog.clone();
         let explicit = self.explicit.clone();
         ctx.spawn_background(move |cancel| {
-            Message::Located(
-                catalog
-                    .navigate(&path, steps, &explicit, || cancel.is_cancelled())
-                    .and_then(Key::read),
-            )
+            let mut skipped = Vec::new();
+            let key = Key::locate(
+                &catalog,
+                path,
+                steps,
+                &explicit,
+                || cancel.is_cancelled(),
+                &mut skipped,
+            );
+            Message::Located(key, skipped)
         });
     }
 
@@ -376,6 +429,7 @@ impl Viewer {
         let path = key.path.clone();
         let compact = self.can_cache_current();
         let old = self.current.replace(key);
+        self.tools.clear_probe();
         self.magnification = Zoom::Fit;
         self.contacts = Default::default();
         _ = self.canvas.request_focus();
@@ -458,6 +512,11 @@ impl Viewer {
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match message {
+            Message::Shortcut(action, allowed) => {
+                if allowed.load(Ordering::Relaxed) && !self.file_actions.modal() {
+                    return self.handle(Message::Action(action), ctx);
+                }
+            }
             Message::Restored(id, key, result) => self.finish_restore(ctx, id, key, result)?,
             Message::Action(
                 a @ (Action::Crop
@@ -532,9 +591,6 @@ impl Viewer {
                 if size.width > 0. {
                     self.chrome.width = size.width;
                     self.chrome.height = size.height;
-                    if self.chrome.wide() {
-                        self.chrome.overlay = false;
-                    }
                 }
             }
             Message::Window(window) => {
@@ -637,7 +693,9 @@ impl Viewer {
                 }
             }
             Message::Action(Action::PlayMotion) => self.toggle_live(ctx)?,
-            Message::Action(Action::Escape) if self.live.active() => self.stop_live()?,
+            Message::Action(Action::Escape) if self.live.active() && !self.chrome.fullscreen() => {
+                self.stop_live()?
+            }
             Message::Action(Action::Batch) => self.batch.open(ctx)?,
             Message::Action(Action::Open) => {
                 self.stop_live()?;
@@ -693,17 +751,29 @@ impl Viewer {
             }
             Message::Action(Action::Step(direction)) => {
                 if self.loading {
-                    self.steps = self.steps.saturating_add(direction);
+                    self.steps = queued_step(self.steps, direction);
                 } else if let Some(path) = self.current.as_ref() {
                     self.start(ctx, path.path.clone(), direction);
                 }
             }
-            Message::Located(result) => {
-                if self.redirect(ctx, result.as_ref().ok().map(|k| &k.path)) {
+            Message::Located(result, skipped) => {
+                if self.redirect(
+                    ctx,
+                    result
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .map(|k| &k.path),
+                ) {
                     return Ok(());
                 }
+                self.skipped.extend(skipped);
                 let key = match result {
-                    Ok(key) => key,
+                    Ok(Some(key)) => key,
+                    Ok(None) => {
+                        self.loading = false;
+                        return Err(tr!(SkippedEnd, self.skipped.len()));
+                    }
                     Err(error) => {
                         self.loading = false;
                         return Err(error);
@@ -721,7 +791,14 @@ impl Viewer {
                     // A step beyond the end keeps the active texture and zoom.
                     self.loading = false;
                     self.schedule_neighbours(ctx, key.path);
-                } else if let Some(texture) = self.cache.take(&key) {
+                    if !self.skipped.is_empty() {
+                        return Err(tr!(SkippedEnd, self.skipped.len()));
+                    }
+                    return Ok(());
+                }
+                self.restore.cancel();
+                _ = self.stop_live();
+                if let Some(texture) = self.cache.take(&key) {
                     self.cancel_worker();
                     self.show(ctx, key, texture)?;
                 } else {
@@ -751,6 +828,9 @@ impl Viewer {
                         return Ok(());
                     }
                     filmstrip::Update::Jump(path) => {
+                        if !self.loading && self.current.as_ref().is_some_and(|k| k.path == path) {
+                            return Ok(());
+                        }
                         self.steps = 0;
                         if self.loading {
                             self.pending = Some(path);
@@ -900,7 +980,7 @@ impl Viewer {
                 let previous = self.controls;
                 let mode = self.mode();
                 match action {
-                    Action::Filmstrip if self.current.is_some() => {
+                    Action::Filmstrip => {
                         self.controls.prefs.filmstrip = !previous.prefs.filmstrip;
                         if self.strip_visible() {
                             let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
@@ -913,12 +993,10 @@ impl Viewer {
                     }
                     Action::Inspector | Action::Analysis if !self.chrome.fullscreen() => {
                         let show = matches!(action, Action::Analysis) || !self.inspector_visible();
-                        self.tab = usize::from(matches!(action, Action::Analysis));
-                        if self.chrome.wide() {
-                            self.controls.prefs.inspector = show;
-                        } else {
-                            self.chrome.overlay = show;
+                        if matches!(action, Action::Analysis) {
+                            self.tab = 1;
                         }
+                        self.chrome.set_inspector(&mut self.controls.prefs, show);
                         if !show {
                             _ = self.canvas.request_focus();
                         }
@@ -975,6 +1053,17 @@ impl Viewer {
             Message::Drag(event) => self.contact(ctx, event)?,
         }
         Ok(())
+    }
+}
+
+fn queued_step(previous: i32, next: i32) -> i32 {
+    // Home/End are absolute destinations, not offsets to add to a pending step.
+    if matches!(next, i32::MIN | i32::MAX) {
+        next
+    } else if matches!(previous, i32::MIN | i32::MAX) {
+        previous
+    } else {
+        previous.saturating_add(next)
     }
 }
 
@@ -1040,6 +1129,41 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
         }
         _ => None,
     }
+}
+
+#[test]
+fn preview_shortcuts_respect_editing_and_page_focus() {
+    use FocusKind::*;
+    let delete = Action::File(actions::Command::Delete);
+    for action in [delete, Action::Open, Action::Fullscreen, Action::Inspector] {
+        assert!(Ordinary.allows(action, true));
+        assert!(!Text.allows(action, true));
+        assert!(!Ordinary.allows(action, false));
+    }
+    for action in [
+        Action::Step(1),
+        Action::Zoom(-1),
+        Action::Scale(Zoom::Fit),
+        Action::Scale(Zoom::Pixels(1.)),
+    ] {
+        assert!(Ordinary.allows(action, true));
+        assert!(!Text.allows(action, true));
+        assert!(!Adjust.allows(action, true));
+    }
+    assert!(Adjust.allows(Action::File(actions::Command::Copy), true));
+    assert!(!Tabs.allows(Action::Step(1), true));
+    assert!(Tabs.allows(Action::Scale(Zoom::Fit), true));
+    assert!(!Selectable.allows(Action::File(actions::Command::Copy), true));
+    assert!(!Ordinary.allows(Action::PlayMotion, true));
+    assert!(Text.allows(Action::Escape, false));
+}
+
+#[test]
+fn absolute_jump_supersedes_pending_steps_and_keeps_retry_direction() {
+    assert_eq!(queued_step(2, -1), 1);
+    assert_eq!(queued_step(-1, i32::MAX), i32::MAX);
+    assert_eq!(queued_step(i32::MAX, i32::MIN), i32::MIN);
+    assert_eq!(queued_step(i32::MIN, 1), i32::MIN);
 }
 
 pub(crate) fn window_visuals() -> WindowVisuals {
@@ -1202,9 +1326,17 @@ impl Component for Viewer {
             .tools
             .sampler(loaded && self.inspector_visible() && self.tab != 0, ctx);
         let nav = ctx.sender();
+        let modal = self.file_actions.modal_guard.clone();
         let canvas = Border::new()
             .on_preview_key_down(RoutedCallback::new(move |key| {
-                shortcut(key).is_some_and(|action| nav.send(Message::Action(action)))
+                if modal.get() || !viewing {
+                    return false;
+                }
+                match shortcut(key) {
+                    Some(Action::PlayMotion) => nav.send(Message::Action(Action::PlayMotion)),
+                    Some(_) => true, // already queued by the window
+                    None => false,
+                }
             }))
             .element_ref(&self.canvas)
             .is_tab_stop(viewing)
@@ -1223,7 +1355,8 @@ impl Component for Viewer {
             .on_pointer_moved(move |p: PointerEventInfo| {
                 if p.is_left_button_pressed {
                     _ = move_sender.send(Message::Drag(Contact::Move(p.pointer_id, (p.x, p.y))));
-                } else if let Some(sample) = &sampler {
+                }
+                if let Some(sample) = &sampler {
                     sample(p.x, p.y);
                 }
             })
@@ -1283,32 +1416,25 @@ impl Component for Viewer {
             }
         }
         let key_sender = ctx.sender();
-        let modal = self.file_actions.modal();
+        let modal = self.file_actions.modal_guard.clone();
+        let pending = self.pending_key.clone();
+        let cropping = self.crop.is_some();
+        let keys = RoutedCallback::new(move |key| {
+            pending.take();
+            if !modal.get()
+                && let Some(a) = shortcut(key)
+                && (!cropping || matches!(a, Action::Escape | Action::File(actions::Command::Save)))
+                && FocusKind::Ordinary.allows(a, viewing)
+            {
+                // Queue one decision per key, so a later key or focus change
+                // cannot overwrite an earlier event's routing result.
+                let allowed = Arc::new(AtomicBool::new(true));
+                pending.set(Some(allowed.clone()));
+                _ = key_sender.send(Message::Shortcut(a, allowed));
+            }
+            false
+        });
         let body = Border::new()
-            .on_preview_key_down(RoutedCallback::new(move |key| {
-                !modal
-                    && shortcut(key).is_some_and(|a| {
-                        matches!(
-                            a,
-                            Action::Inspector
-                                | Action::Page(_)
-                                | Action::Fullscreen
-                                | Action::Escape
-                                | Action::Filmstrip
-                                | Action::Reload
-                                | Action::GainMode
-                                | Action::Open
-                                | Action::File(
-                                    actions::Command::Delete
-                                        | actions::Command::Info
-                                        | actions::Command::Save
-                                        | actions::Command::Path
-                                        | actions::Command::Reveal
-                                )
-                                | Action::Scale(Zoom::Pixels(_))
-                        ) && key_sender.send(Message::Action(a))
-                    })
-            }))
             .drop_policy(DragDropPolicy::new().storage_items(
                 DragDropAction::new(DragDropOperation::Copy).caption(tr!(ToolbarOpenImage)),
             ))
@@ -1331,18 +1457,22 @@ impl Component for Viewer {
                     .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
                     .children(content),
             );
-        Grid::new()
-            .rows([GridLength::Auto, GridLength::STAR])
-            .children((
-                if viewing {
-                    self.title_bar(ctx)
-                } else {
-                    self.page_title(ctx)
-                },
-                Border::new()
-                    .grid_row(1)
-                    .content(body.content_dialog(self.file_dialog(ctx))),
-            ))
+        Border::new()
+            .on_preview_key_down(keys)
+            .content(
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::STAR])
+                    .children((
+                        if viewing {
+                            self.title_bar(ctx)
+                        } else {
+                            self.page_title(ctx)
+                        },
+                        Border::new()
+                            .grid_row(1)
+                            .content(body.content_dialog(self.file_dialog(ctx))),
+                    )),
+            )
             .into()
     }
 }

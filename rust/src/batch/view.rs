@@ -224,15 +224,27 @@ impl Batch {
             "after",
             Border::new().height((count - last) as f64 * ROW),
         ));
-        ScrollView::new()
+        let list = ScrollView::new()
             .element_ref(&self.scroll)
-            .grid_row(1)
             .automation_id("QueueList")
             .automation_name(tr!(BatchExportQueueList))
             .content_orientation(ScrollingContentOrientation::Vertical)
             .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
             .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
-            .content(StackPanel::new().keyed_children(rows))
+            .content(StackPanel::new().keyed_children(rows));
+        let sender = ctx.sender();
+        Border::new()
+            .grid_row(1)
+            .on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
+                match (key.key, key.modifiers) {
+                    (VirtualKey(0x2e), InputModifiers::NONE) if !key.status.was_down => {
+                        sender.send(Message::Remove)
+                    }
+                    (VirtualKey(0x41), InputModifiers::CONTROL) => sender.send(Message::SelectAll),
+                    _ => false,
+                }
+            }))
+            .content(list)
             .into()
     }
 
@@ -463,21 +475,7 @@ impl Batch {
             .grid_row(1)
             .columns([GridLength::STAR, GridLength::Auto])
             .children((list, self.settings(ctx)));
-        let sender = ctx.sender();
-        let mut body =
-            Border::new()
-                .background(self.ink(0))
-                .on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
-                    match (key.key, key.modifiers) {
-                        (VirtualKey(0x2e), InputModifiers::NONE) if !key.status.was_down => {
-                            sender.send(Message::Remove)
-                        }
-                        (VirtualKey(0x41), InputModifiers::CONTROL) => {
-                            sender.send(Message::SelectAll)
-                        }
-                        _ => false,
-                    }
-                }));
+        let mut body = Border::new().background(self.ink(0));
         if !self.busy() {
             body = body
                 .drop_policy(DragDropPolicy::new().storage_items(

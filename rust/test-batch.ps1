@@ -54,12 +54,19 @@ try {
     }
     Write-Output 'Verified no replacement and retry of failed files only'
     Invoke-ViewerInput invoke QueueItem1 -w $batch
+    Assert-BatchText '已选择'
+    # Ctrl+A outside the queue must leave just the first row selected.
+    Invoke-ViewerInput send-keys --target FormatSelector --via send-input 'ctrl+a' -w $batch
     Invoke-ViewerInput invoke RemoveButton -w $batch
     Assert-BatchText '完成 2 / 2'
     Invoke-ViewerInput send-keys --target QueueItem1 --via send-input 'ctrl+a' -w $batch
     Assert-BatchText '已选择'
+    Invoke-ViewerInput send-keys --target FolderButton --via send-input 'vk=0x2e' -w $batch
+    Assert-BatchText '完成 2 / 2'
+    Assert-BatchText '已选择'
     Invoke-ViewerInput send-keys --target QueueItem1 --via send-input 'vk=0x2e' -w $batch
     Assert-BatchText '准备就绪'
+    Write-Output 'Verified Ctrl+A and Delete are limited to the batch queue'
     Select-BatchFormat '保留原格式'
     Add-BatchFiles @('a.jpg')
     Assert-BatchText '完成 0 / 1'

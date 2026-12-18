@@ -111,7 +111,15 @@ fn adjacent_texture_switch() -> Result<(), String> {
     for round in 0..18 {
         for step in [1, -1] {
             let start = Instant::now();
-            let target = Key::read(catalog.navigate(&current.path, step, &None, || false)?)?;
+            let target = Key::locate(
+                &catalog,
+                current.path.clone(),
+                step,
+                &None,
+                || false,
+                &mut Vec::new(),
+            )?
+            .ok_or("Expected an adjacent target")?;
             let found = Instant::now();
             let texture = cache
                 .take(&target)

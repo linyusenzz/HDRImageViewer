@@ -14,6 +14,7 @@ pub enum Page {
 pub enum Change {
     Theme(Option<usize>),
     Language(Option<usize>),
+    DismissRestart(crate::i18n::Language),
     Wheel(Option<usize>),
     Pinch(bool),
     Inspector(bool),
@@ -21,6 +22,7 @@ pub enum Change {
     Gamut(Option<usize>),
     Preload(bool),
     Radius(Option<f64>),
+    RadiusPage(isize),
     SkipCloud(bool),
 }
 
@@ -49,7 +51,6 @@ impl Viewer {
         }
         self.page = page;
         self.contacts = Default::default();
-        self.chrome.overlay = false;
         self.navigation.reset_wheel();
         if page == Page::Image {
             if let Some(key) = &self.current
@@ -71,6 +72,14 @@ impl Viewer {
     }
 
     pub(super) fn change_preference(&mut self, change: Change) -> Result<(), String> {
+        self.change_preference_with(change, Preferences::save)
+    }
+
+    fn change_preference_with(
+        &mut self,
+        change: Change,
+        save: impl FnOnce(Preferences) -> std::io::Result<()>,
+    ) -> Result<(), String> {
         let mut p = self.controls.prefs;
         match change {
             Change::Theme(Some(i)) if i < THEMES.len() => p.theme = THEMES[i],
@@ -79,6 +88,12 @@ impl Viewer {
                     p.language = lang;
                 }
             }
+            Change::DismissRestart(language) => {
+                if language == p.language {
+                    self.chrome.restart_dismissed = true;
+                }
+                return Ok(());
+            }
             Change::Wheel(Some(i)) => p.wheel_zoom = i == 1,
             Change::Pinch(v) => p.pinch = v,
             Change::Inspector(v) => p.inspector = v,
@@ -86,7 +101,14 @@ impl Viewer {
             Change::Gamut(Some(i)) => p.clip = i == 1,
             Change::Preload(v) => p.loading.preload = v,
             Change::Radius(Some(v)) if v.is_finite() => {
-                p.loading.radius = v.round().clamp(1., MAX_RADIUS as f64) as usize
+                p.loading.radius = v.round_ties_even().clamp(1., MAX_RADIUS as f64) as usize
+            }
+            Change::RadiusPage(delta) => {
+                p.loading.radius = p
+                    .loading
+                    .radius
+                    .saturating_add_signed(delta)
+                    .clamp(1, MAX_RADIUS)
             }
             Change::SkipCloud(v) => p.loading.skip_cloud = v,
             _ => return Ok(()),
@@ -94,17 +116,23 @@ impl Viewer {
         if p == self.controls.prefs {
             return Ok(());
         }
-        if p.loading.skip_cloud != self.controls.prefs.loading.skip_cloud || !p.filmstrip {
+        // Keep the current viewer, thumbnails and batch window consistent if
+        // the settings file is locked or the directory cannot be written.
+        save(p).map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
+        if p.language != self.controls.prefs.language {
+            self.chrome.restart_dismissed = false;
+        }
+        if p.loading.skip_cloud != self.controls.prefs.loading.skip_cloud
+            || (self.controls.prefs.filmstrip && !p.filmstrip)
+        {
             self.strip.hide();
         }
-        if !p.loading.preload {
+        if self.controls.prefs.loading.preload && !p.loading.preload {
             self.cache = Cache::default()
         }
         if p.theme != self.controls.prefs.theme {
             self.batch.theme(p.theme);
         }
-        p.save()
-            .map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
         self.controls.prefs = p;
         self.error = None;
         Ok(())
@@ -133,13 +161,19 @@ impl Viewer {
 
     pub(super) fn page_view(&self, ctx: &ViewContext<Self>) -> View {
         let wide = self.chrome.width >= 720.;
-        let padding = if wide { 32. } else { 16. };
+        let padding = if self.page == Page::About {
+            Thickness::xy(24., 16.)
+        } else if wide {
+            Thickness::new(32., 12., 32., 32.)
+        } else {
+            Thickness::new(16., 12., 16., 24.)
+        };
         let mut groups = vec![View::from(
             TextBlock::new()
                 .text(if self.page == Page::About {
-                    tr!(NavAbout)
+                    tr!(AboutPageTitle_Text)
                 } else {
-                    tr!(NavSettings)
+                    tr!(SettingsPageTitle_Text)
                 })
                 .font_size(28.)
                 .font_weight(FontWeight::SEMI_BOLD),
@@ -152,24 +186,32 @@ impl Viewer {
                     .horizontal_alignment(HorizontalAlignment::Left)
                     .children((
                         TextBlock::new()
-                            .text(tr!(AppTitle))
+                            .text(tr!(AboutAppName_Text))
                             .font_size(20.)
                             .font_weight(FontWeight::SEMI_BOLD),
                         TextBlock::new()
-                            .text(format!(
-                                "Rust Preview {} · Windows x64",
-                                env!("CARGO_PKG_VERSION")
+                            .text(tr!(
+                                AboutVersionFormat,
+                                concat!(
+                                    "Rust Preview ",
+                                    env!("CARGO_PKG_VERSION"),
+                                    " · Windows x64"
+                                )
                             ))
+                            .text_wrapping(TextWrapping::WrapWholeWords)
                             .opacity(0.75),
                         TextBlock::new()
                             .text(tr!(AboutDescription_Text))
-                            .text_wrapping(TextWrapping::Wrap),
+                            .text_wrapping(TextWrapping::WrapWholeWords),
                         HyperlinkButton::new()
                             .automation_id("WeiboProfileLink")
                             .content(tr!(AboutWeiboLink_Content))
                             .navigate_uri("https://weibo.com/u/6864619718")
                             .expect("valid built-in URI"),
-                        inspector::caption(tr!(AboutAdobeNotice_Text)),
+                        TextBlock::new()
+                            .text(tr!(AboutAdobeNotice_Text))
+                            .text_wrapping(TextWrapping::WrapWholeWords)
+                            .opacity(0.75),
                     ))
                     .into(),
             );
@@ -309,18 +351,20 @@ impl Viewer {
                     ),
                 ],
             ));
-            if p.language != crate::i18n::preference() {
+            if p.language != crate::i18n::preference() && !self.chrome.restart_dismissed {
                 groups.push(
                     StackPanel::new()
                         .spacing(8.)
-                        .automation_id("LanguageRestartInfoBar")
                         .children((
                             InfoBar::new()
+                                .automation_id("LanguageRestartInfoBar")
                                 .is_open(true)
-                                .is_closable(false)
+                                .is_closable(true)
+                                .on_closed(ctx.callback(move |()| {
+                                    Message::Preference(Change::DismissRestart(p.language))
+                                }))
                                 .message(tr!(SettingsLanguageRestartTip_Text)),
                             Button::new()
-                                .style(ButtonStyle::Accent)
                                 .automation_id("RestartNowButton")
                                 .content(tr!(SettingsRestartNow_Content))
                                 .on_click(ctx.callback(|()| Message::Restart)),
@@ -344,12 +388,12 @@ impl Viewer {
                         ),
                     ),
                     card(
-                        "\u{eda4}",
-                        tr!(TouchLabel),
+                        "\u{e7c9}",
+                        tr!(SettingsTouchpadGesturesToggle_Header),
                         tr!(SettingsTouchDescription),
                         toggle(
                             "TouchpadGesturesToggle",
-                            tr!(TouchLabel),
+                            tr!(SettingsTouchpadGesturesToggle_Header),
                             p.pinch,
                             Change::Pinch,
                         ),
@@ -371,7 +415,7 @@ impl Viewer {
                         ),
                     ),
                     card(
-                        "\u{e8b9}",
+                        "\u{e7aa}",
                         tr!(SettingsShowFilmstripToggle_Header),
                         tr!(SettingsFilmstripDescription),
                         toggle(
@@ -382,7 +426,7 @@ impl Viewer {
                         ),
                     ),
                     card(
-                        "\u{e2b1}",
+                        "\u{e790}",
                         tr!(SettingsColorGamutMappingModeSelector_Header),
                         tr!(SettingsGamutDescription),
                         select(
@@ -395,6 +439,7 @@ impl Viewer {
                     ),
                 ],
             ));
+            let sender = ctx.sender();
             groups.push(section(
                 tr!(SettingsPerformanceExpander_Header),
                 vec![
@@ -413,18 +458,32 @@ impl Viewer {
                         "\u{e8f1}",
                         tr!(SettingsAdjacentPreloadRadiusBox_Header),
                         tr!(SettingsRadiusDescription),
-                        NumberBox::new()
-                            .width(160.)
-                            .automation_name(tr!(SettingsAdjacentPreloadRadiusBox_Header))
-                            .automation_id("AdjacentPreloadRadiusBox")
-                            .minimum(1.)
-                            .maximum(MAX_RADIUS as f64)
-                            .small_change(1.)
-                            .value(p.loading.radius as f64)
-                            .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
-                            .is_enabled(p.loading.preload)
-                            .on_value_changed(
-                                ctx.callback(|v| Message::Preference(Change::Radius(v))),
+                        // Reactor does not expose NumberBox.LargeChange.
+                        Border::new()
+                            .on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
+                                let delta = match (key.key, key.modifiers) {
+                                    (VirtualKey::PAGE_UP, InputModifiers::NONE) => 2,
+                                    (VirtualKey::PAGE_DOWN, InputModifiers::NONE) => -2,
+                                    _ => return false,
+                                };
+                                sender.send(Message::Preference(Change::RadiusPage(delta)))
+                            }))
+                            .content(
+                                NumberBox::new()
+                                    .width(160.)
+                                    .automation_name(tr!(SettingsAdjacentPreloadRadiusBox_Header))
+                                    .automation_id("AdjacentPreloadRadiusBox")
+                                    .minimum(1.)
+                                    .maximum(MAX_RADIUS as f64)
+                                    .small_change(1.)
+                                    .value(p.loading.radius as f64)
+                                    .spin_button_placement_mode(
+                                        NumberBoxSpinButtonPlacementMode::Inline,
+                                    )
+                                    .is_enabled(p.loading.preload)
+                                    .on_value_changed(
+                                        ctx.callback(|v| Message::Preference(Change::Radius(v))),
+                                    ),
                             )
                             .into(),
                     ),
@@ -444,12 +503,23 @@ impl Viewer {
             groups.push(section(
                 tr!(SettingsSystemExpander_Header),
                 vec![card(
-                    "\u{e713}",
+                    "\u{e8a7}",
                     tr!(SettingsDefaultAppsText_Text),
                     tr!(SettingsDefaultAppsDescription),
                     HyperlinkButton::new()
                         .automation_id("OpenDefaultAppsSettingsButton")
-                        .content(tr!(SettingsOpenDefaultAppsButton_AutomationProperties_Name))
+                        .automation_name(tr!(
+                            SettingsOpenDefaultAppsButton_AutomationProperties_Name
+                        ))
+                        .content(
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.)
+                                .children((
+                                    TextBlock::new().text(tr!(SettingsDefaultAppsText_Text)),
+                                    FontIcon::new().font_size(12.).glyph("\u{e8a7}"),
+                                )),
+                        )
                         .navigate_uri("ms-settings:defaultapps")
                         .expect("valid built-in URI")
                         .into(),
@@ -472,11 +542,72 @@ impl Viewer {
                     .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
                     .content(
                         StackPanel::new()
-                            .margin(Thickness::new(padding, 12., padding, 32.))
-                            .spacing(24.)
+                            .margin(padding)
+                            .spacing(if self.page == Page::About { 16. } else { 24. })
                             .children(groups),
                     ),
             )
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn radius_matches_number_box_rounding_and_page_steps() {
+        let mut viewer = Viewer::default();
+        for (change, expected) in [
+            (Change::Radius(Some(2.5)), 2),
+            (Change::Radius(Some(3.5)), 4),
+            (Change::Radius(Some(f64::NAN)), 4),
+            (Change::RadiusPage(2), 6),
+            (Change::Radius(Some(12.6)), 12),
+            (Change::RadiusPage(2), 12),
+            (Change::Radius(Some(1.5)), 2),
+            (Change::RadiusPage(-2), 1),
+        ] {
+            viewer.change_preference_with(change, |_| Ok(())).unwrap();
+            assert_eq!(viewer.controls.prefs.loading.radius, expected);
+        }
+    }
+
+    #[test]
+    fn failed_save_preserves_preload_and_cache() {
+        let mut viewer = Viewer::default();
+        let key = Key::read(std::env::current_exe().unwrap()).unwrap();
+        viewer.cache.remember_size(&key, cache::BUDGET + 1);
+        let result = viewer.change_preference_with(Change::Preload(false), |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(result.is_err());
+        assert!(viewer.controls.prefs.loading.preload);
+        assert!(!viewer.cache.fits(&key, &[]));
+        viewer
+            .change_preference_with(Change::Preload(false), |_| Ok(()))
+            .unwrap();
+        assert!(!viewer.controls.prefs.loading.preload);
+        assert!(viewer.cache.fits(&key, &[]));
+    }
+
+    #[test]
+    fn dismiss_restart_applies_only_to_the_last_saved_language() {
+        let mut viewer = Viewer::default();
+        viewer
+            .change_preference_with(Change::Language(Some(1)), |_| Ok(()))
+            .unwrap();
+        let first = viewer.controls.prefs.language;
+        viewer
+            .change_preference_with(Change::DismissRestart(first), |_| unreachable!())
+            .unwrap();
+        assert!(viewer.chrome.restart_dismissed);
+        viewer
+            .change_preference_with(Change::Language(Some(2)), |_| Ok(()))
+            .unwrap();
+        viewer
+            .change_preference_with(Change::DismissRestart(first), |_| unreachable!())
+            .unwrap();
+        assert!(!viewer.chrome.restart_dismissed);
     }
 }

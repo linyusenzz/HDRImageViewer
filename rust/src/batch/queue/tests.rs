@@ -56,6 +56,31 @@ impl Drop for Sandbox {
 }
 
 #[test]
+fn dropped_roots_keep_input_order_for_duplicate_output_names() {
+    let temp = Sandbox::new();
+    let first = temp.put("z/nested/图.png", b"first");
+    let second = temp.put("a/图.png", b"second");
+    let third = temp.put("m/图.png", b"third");
+    let mut queue = Queue::default();
+    let roots = ["z", "a", "m"].map(|name| temp.0.join(name));
+    queue.add(collect(roots.into(), || false));
+    assert_eq!(queue.jobs(), vec![(0, first), (1, second), (2, third)]);
+
+    temp.execute(&mut queue, None);
+    assert_eq!(queue.counts.completed, 3);
+    for (name, expected) in [
+        ("图-export.png", "first"),
+        ("图-export-2.png", "second"),
+        ("图-export-3.png", "third"),
+    ] {
+        assert_eq!(
+            fs::read(temp.out().join(name)).unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn nested_folders_dedup_and_reserve_names_in_input_order() {
     let temp = Sandbox::new();
     let a = temp.put("a/图.png", b"first");

@@ -6,7 +6,7 @@ use crate::{
     renderer::{Prepared, Texture, Uploader},
     settings::{Loading, MAX_RADIUS},
 };
-use std::{path::PathBuf, time::SystemTime};
+use std::{path::PathBuf, sync::Arc, time::SystemTime};
 
 pub const BUDGET: u64 = 256 * 1024 * 1024;
 
@@ -18,6 +18,33 @@ pub struct Key {
 }
 
 impl Key {
+    pub fn locate(
+        catalog: &files::Catalog,
+        path: PathBuf,
+        steps: i32,
+        explicit: &Option<Arc<[PathBuf]>>,
+        cancelled: impl Fn() -> bool,
+        skipped: &mut Vec<PathBuf>,
+    ) -> Result<Option<Self>, String> {
+        // Direct opens, reloads and clicks must report the requested file's error.
+        if steps == 0 {
+            return Self::read(path).map(Some);
+        }
+        catalog.navigate(
+            &path,
+            steps,
+            explicit,
+            cancelled,
+            |candidate| match Self::read(candidate.to_owned()) {
+                Ok(key) => Some(key),
+                Err(_) => {
+                    skipped.push(candidate.to_owned());
+                    None
+                }
+            },
+        )
+    }
+
     pub fn read(path: PathBuf) -> Result<Self, String> {
         let metadata = path.metadata().map_err(|e| e.to_string())?;
         Ok(Self {
@@ -239,6 +266,73 @@ mod tests {
         decode::{Image, Pixels},
         renderer::Renderer,
     };
+    #[test]
+    fn explicit_navigation_skips_missing_metadata_once_in_either_direction() {
+        let dir = std::env::temp_dir().join(format!("hdr-nav-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths: Arc<[PathBuf]> = (0..6).map(|n| dir.join(format!("{n}.png"))).collect();
+        for i in [1, 4] {
+            std::fs::write(&paths[i], [0]).unwrap();
+        }
+        let catalog = files::Catalog::default();
+        let explicit = Some(paths.clone());
+        for (start, step, target, missing) in [
+            (1, 1, Some(4), vec![2, 3]),
+            (4, -1, Some(1), vec![3, 2]),
+            (4, i32::MIN, Some(1), vec![0]),
+            (1, i32::MAX, Some(4), vec![5]),
+            (1, -1, None, vec![0]),
+            (4, 1, None, vec![5]),
+        ] {
+            let mut skipped = Vec::new();
+            let key = Key::locate(
+                &catalog,
+                paths[start].clone(),
+                step,
+                &explicit,
+                || false,
+                &mut skipped,
+            )
+            .unwrap();
+            assert_eq!(key.map(|k| k.path), target.map(|i: usize| paths[i].clone()));
+            assert_eq!(
+                skipped,
+                missing
+                    .iter()
+                    .map(|&i: &usize| paths[i].clone())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut skipped = Vec::new();
+        assert!(
+            Key::locate(
+                &catalog,
+                paths[2].clone(),
+                0,
+                &explicit,
+                || false,
+                &mut skipped
+            )
+            .is_err()
+        );
+        assert!(
+            Key::locate(
+                &catalog,
+                paths[1].clone(),
+                1,
+                &explicit,
+                || true,
+                &mut skipped
+            )
+            .is_err()
+        );
+        assert!(skipped.is_empty());
+        for i in [1, 4] {
+            std::fs::remove_file(&paths[i]).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn nearest_first_without_duplicates_at_album_edges() {
         let dir = std::env::temp_dir().join(format!("hdr-neighbours-{}", std::process::id()));

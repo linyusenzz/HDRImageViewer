@@ -121,12 +121,24 @@ float4 SampleTextureFiltered(Texture2D tex, float2 uv, float2 duvDx, float2 duvD
     uint texW = 1;
     uint texH = 1;
     tex.GetDimensions(texW, texH);
+#if defined(LINEAR_VIEW_TILE)
+    // A magnified view may contain only the visible tile plus a sampling halo.
+    // Keep filter weights in original-image pixels, then translate each tap.
+    float2 tileSize = float2(texW, texH);
+    texW = uint(GainMapMin.x);
+    texH = uint(GainMapMin.y);
+#endif
     float2 texSize = max(float2((float)texW, (float)texH), 1.0f);
     float2 dxTexels = duvDx * texSize;
     float2 dyTexels = duvDy * texSize;
     float texelsPerPixel = max(length(dxTexels), length(dyTexels));
 
+#if defined(LINEAR_VIEW_TILE)
+    float4 trilinear = SanitizeFinite4(tex.SampleGrad(LinearClampSampler,
+        (uv * texSize - GainMapMin.zw) / tileSize, dxTexels / tileSize, dyTexels / tileSize));
+#else
     float4 trilinear = SanitizeFinite4(tex.SampleGrad(LinearClampSampler, uv, duvDx, duvDy));
+#endif
     float4 result = trilinear;
     if (texelsPerPixel < 1.0f)
     {
@@ -157,7 +169,11 @@ float4 SampleTextureFiltered(Texture2D tex, float2 uv, float2 duvDx, float2 duvD
             for (int jx = 0; jx < 4; jx++)
             {
                 int ix = clamp(baseTexel.x + jx - 1, 0, maxTexel.x);
-                float4 tap = SanitizeFinite4(tex.Load(int3(ix, iy, 0)));
+                int2 coord = int2(ix, iy);
+#if defined(LINEAR_VIEW_TILE)
+                coord -= int2(GainMapMin.zw);
+#endif
+                float4 tap = SanitizeFinite4(tex.Load(int3(coord, 0)));
                 rowSum += tap * wxArr[jx];
 
                 if (jy == 1 && jx == 1) c00 = tap;
@@ -784,7 +800,12 @@ float3 UnpremultiplyIfNeeded(float3 rgb, float alpha)
 {
     if (Orientation.z > 0.5f && alpha < 0.9999f)
     {
+#if defined(LINEAR_VIEW)
+        // Preserve isolated HDR highlights even at sub-pixel coverage.
+        return alpha > 0.0f ? (rgb / alpha) : 0.0f;
+#else
         return alpha > 0.00001f ? (rgb / alpha) : 0.0f;
+#endif
     }
 
     return rgb;
@@ -897,10 +918,8 @@ float4 BaseImagePSMain(VertexOutput input) : SV_TARGET
     return ApplyViewerTools(mapped, baseSample.a, input.TexCoord, input.Position.xy);
 }
 
-float4 LinearizeSourcePSMain(VertexOutput input) : SV_TARGET
+float4 LinearizeSource(float4 encodedSample)
 {
-    int2 texel = int2(input.Position.xy);
-    float4 encodedSample = SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0)));
     float3 encoded = encodedSample.rgb;
     float transfer = SourceEncoding.x;
     float gamut = SourceEncoding.y;
@@ -942,6 +961,12 @@ float4 LinearizeSourcePSMain(VertexOutput input) : SV_TARGET
     }
 
     return float4(linearRgb, alpha);
+}
+
+float4 LinearizeSourcePSMain(VertexOutput input) : SV_TARGET
+{
+    int2 texel = int2(input.Position.xy);
+    return LinearizeSource(SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0))));
 }
 
 cbuffer LuminanceHeatmapConstants : register(b1)

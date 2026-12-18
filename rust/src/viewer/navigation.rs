@@ -36,18 +36,20 @@ impl Navigation {
         self.wheel_delta = 0;
     }
     pub fn wheel(&mut self, delta: i32, ctrl: bool, zoom: bool) -> Wheel {
+        if delta == 0 {
+            return Wheel::Pending;
+        }
         if ctrl || zoom {
-            self.reset_wheel();
             return Wheel::Zoom;
         }
         self.wheel_delta = self.wheel_delta.saturating_add(delta);
-        let steps = -(self.wheel_delta / 120);
-        self.wheel_delta %= 120;
-        if steps == 0 {
-            Wheel::Pending
-        } else {
-            Wheel::Step(steps)
+        if self.wheel_delta.unsigned_abs() < 120 {
+            return Wheel::Pending;
         }
+        // HomePage consumes the whole event, including any excess, for one step.
+        let direction = -self.wheel_delta.signum();
+        self.reset_wheel();
+        Wheel::Step(direction)
     }
     pub fn set_top(&self, top: f64) {
         self.origin.set(Some((0., top)));
@@ -202,11 +204,21 @@ mod tests {
         let mut nav = Navigation::default();
         assert_eq!(nav.wheel(30, false, false), Wheel::Pending);
         assert_eq!(nav.wheel(90, false, false), Wheel::Step(-1));
-        assert_eq!(nav.wheel(-240, false, false), Wheel::Step(2));
         assert_eq!(nav.wheel(-90, false, false), Wheel::Pending);
         assert_eq!(nav.wheel(120, true, false), Wheel::Zoom);
-        assert_eq!(nav.wheel(-30, false, false), Wheel::Pending);
+        assert_eq!(nav.wheel(-30, false, false), Wheel::Step(1));
         assert_eq!(nav.wheel(-120, false, true), Wheel::Zoom);
+        assert_eq!(nav.wheel(0, true, true), Wheel::Pending);
+    }
+
+    #[test]
+    fn a_single_wheel_event_cannot_skip_images_or_leave_a_remainder() {
+        let mut nav = Navigation::default();
+        assert_eq!(nav.wheel(-240, false, false), Wheel::Step(1));
+        assert_eq!(nav.wheel(180, false, false), Wheel::Step(-1));
+        assert_eq!(nav.wheel(60, false, false), Wheel::Pending);
+        assert_eq!(nav.wheel(-60, false, false), Wheel::Pending);
+        assert_eq!(nav.wheel(i32::MIN, false, false), Wheel::Step(1));
     }
 
     #[test]

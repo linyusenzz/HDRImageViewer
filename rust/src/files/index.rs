@@ -30,11 +30,15 @@ impl Album {
     }
 
     pub fn target(&self, steps: i32) -> Option<&Path> {
-        let i = self
-            .index
+        self.paths
+            .get(self.target_index(steps))
+            .map(PathBuf::as_path)
+    }
+
+    fn target_index(&self, steps: i32) -> usize {
+        self.index
             .saturating_add_signed(steps as isize)
-            .min(self.paths.len().saturating_sub(1));
-        self.paths.get(i).map(PathBuf::as_path)
+            .min(self.paths.len().saturating_sub(1))
     }
 
     fn at(paths: Arc<[PathBuf]>, path: &Path, explicit: bool) -> Self {
@@ -221,21 +225,42 @@ impl Catalog {
         Ok(Album::at(paths, path, false))
     }
 
-    pub fn navigate(
+    // Walk one snapshot, even if several files disappeared since selection.
+    // A failed Home/End target is retried towards the interior of the album.
+    pub fn navigate<T>(
         &self,
         path: &Path,
         steps: i32,
         explicit: &Option<Arc<[PathBuf]>>,
         cancelled: impl Fn() -> bool,
-    ) -> Result<PathBuf, String> {
+        mut visit: impl FnMut(&Path) -> Option<T>,
+    ) -> Result<Option<T>, String> {
         if steps == 0 {
-            return Ok(path.to_owned());
+            return Ok(visit(path));
         }
-        Ok(self
-            .album(path, explicit, false, cancelled)?
-            .target(steps)
-            .unwrap_or(path)
-            .to_owned())
+        let album = self.album(path, explicit, false, &cancelled)?;
+        let mut i = album.target_index(steps);
+        while let Some(candidate) = album.paths.get(i) {
+            if cancelled() {
+                return Err(tr!(LoadingCancelled).into());
+            }
+            if let Some(item) = visit(candidate) {
+                return Ok(Some(item));
+            }
+            let Some(next) = i.checked_add_signed(retry_direction(steps) as isize) else {
+                break;
+            };
+            i = next;
+        }
+        Ok(None)
+    }
+}
+
+pub fn retry_direction(steps: i32) -> i32 {
+    match steps {
+        i32::MIN => 1,
+        i32::MAX => -1,
+        _ => steps.signum(),
     }
 }
 

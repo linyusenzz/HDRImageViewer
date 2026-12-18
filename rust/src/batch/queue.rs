@@ -174,6 +174,9 @@ pub fn collect(paths: Vec<PathBuf>, canceled: impl Fn() -> bool) -> Vec<PathBuf>
             found.push(path);
         }
     }
+    // The stack must drain each dropped root in input order. That order also
+    // decides which source gets the unsuffixed name when file names collide.
+    dirs.reverse();
     let mut seen = HashSet::new();
     while let Some(dir) = dirs.pop() {
         if canceled() {
