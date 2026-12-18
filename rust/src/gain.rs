@@ -1,5 +1,6 @@
 //! Gain metadata in the same log2 units as Rendering/Shaders/GainMap.hlsl.
 mod encode;
+mod icc;
 use crate::apple;
 use crate::decode::{Image, Pixels};
 pub use encode::{encode, pack_jpeg};
@@ -207,6 +208,7 @@ fn read_byte(input: &mut impl Read) -> Option<u8> {
 // Parse markers up to the first scan, so embedded EXIF thumbnails are skipped.
 fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<Header> {
     let mut h = Header::default();
+    let mut icc = icc::Profile::default();
     if read_byte(input)? != 0xff || read_byte(input)? != 0xd8 {
         return None;
     }
@@ -223,7 +225,13 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
         data.resize(len as usize, 0);
         input.read_exact(&mut data).ok()?;
         match id {
-            0xda => return Some(h),
+            0xda => {
+                if let Some(color) = icc.color() {
+                    h.gamut = Some(color.gamut);
+                    h.rec709 = color.transfer == 1.0;
+                }
+                return Some(h);
+            }
             0xe1 if data.starts_with(b"Exif\0\0") => {
                 h.ratio = h.ratio.or_else(|| apple::maker(&data));
             }
@@ -244,22 +252,20 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
                     h.ratio = h.ratio.or_else(|| apple::xmp(&data));
                 }
             }
-            0xe2 if data.starts_with(b"ICC_PROFILE\0") => {
+            0xe2 if data.starts_with(icc::SIGNATURE) => {
                 h.icc = true;
                 if let Some(out) = profile.as_deref_mut() {
                     // Preserve ICC APP2 segments including their sequence numbers.
-                    if out.len() + data.len() + 4 > 16 * 1024 * 1024 {
+                    if out.len() + data.len() + 4 > icc::LIMIT {
                         return None;
                     }
                     out.extend_from_slice(&[0xff, 0xe2]);
                     out.extend_from_slice(&(len + 2).to_be_bytes());
                     out.extend_from_slice(&data);
-                }
-                if data.get(12) == Some(&1)
-                    && let Some(color) = crate::color::icc(data.get(14..)?)
-                {
-                    h.gamut = Some(color.gamut);
-                    h.rec709 = color.transfer == 1.0;
+                } else {
+                    // The crop pass only needs the exact APP2s. jpeg_layout
+                    // has already assembled and parsed both color profiles.
+                    icc.add(&data[icc::SIGNATURE.len()..]);
                 }
             }
             0xe2 => {
