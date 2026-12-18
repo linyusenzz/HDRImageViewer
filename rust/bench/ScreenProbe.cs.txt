@@ -107,7 +107,7 @@ public static class ViewerProbe
         finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); }
     }
 
-    static bool Detail(Process process, IntPtr dc, int x, int y)
+    static bool Detail(Process process, IntPtr dc, int x, int y, uint[] pixels = null)
     {
         foreach (int pos in new[] { x, x + 31 })
         {
@@ -122,18 +122,20 @@ public static class ViewerProbe
         {
             if (!BitBlt(line, 0, 0, 32, 1, dc, x, y, 0x00CC0020))
                 throw new Exception("Cannot read zoom sample");
-            return IsStriped(line);
+            return IsStriped(line, pixels);
         }
         finally { SelectObject(line, saved); DeleteObject(bitmap); DeleteDC(line); }
     }
 
-    static bool IsStriped(IntPtr dc)
+    static bool IsStriped(IntPtr dc, uint[] pixels)
     {
         Span<int> sign = stackalloc int[32];
         int last = 0, changes = 0, opposed = 0;
         for (int i = 0; i < 32; i++)
         {
             uint pixel = GetPixel(dc, i, 0);
+            if (pixel == uint.MaxValue) throw new Exception("Cannot read zoom pixel");
+            if (pixels != null) pixels[i] = pixel;
             int delta = (int)(pixel & 255) - (int)(pixel >> 8 & 255);
             sign[i] = Math.Abs(delta) > 75 ? Math.Sign(delta) : 0;
             int now = sign[i];
@@ -143,6 +145,89 @@ public static class ViewerProbe
             last = now;
         }
         return changes >= 7 && changes <= 8 && opposed >= 18;
+    }
+
+    // INPUT contains a union the size of MOUSEINPUT, eight bytes larger
+    // than KEYBDINPUT on both 32-bit and 64-bit Windows.
+    [StructLayout(LayoutKind.Sequential)]
+    struct Keyboard
+    {
+        public ushort Key, Scan;
+        public uint Flags, Time;
+        public UIntPtr ExtraInfo;
+        public uint Padding1, Padding2;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Input
+    {
+        public uint Type;
+        public Keyboard Key;
+    }
+    [DllImport("user32")] static extern uint SendInput(uint count, Input[] inputs, int size);
+    [DllImport("user32")] static extern short GetAsyncKeyState(int key);
+
+    // Only the opt-in zoom test sends a chord. PostMessage cannot set
+    // the Ctrl modifier state seen by the focused XAML control.
+    static void CheckZoomFocus(Process process)
+    {
+        var info = new ThreadInfo { Size = Marshal.SizeOf<ThreadInfo>() };
+        if (process.HasExited || !GetGUIThreadInfo(0, ref info) ||
+            GetWindowThreadProcessId(info.Active, out int active) == 0 || active != process.Id ||
+            GetWindowThreadProcessId(info.Focus, out int focus) == 0 || focus != process.Id)
+            throw new Exception("Keyboard focus left the foreground test viewer");
+    }
+
+    public static double[] ZoomTimings(Process process, int rounds, int dwellMs)
+    {
+        static Input Key(ushort code, bool up) => new Input {
+            Type = 1, Key = new Keyboard { Key = code, Flags = up ? 2u : 0u }
+        };
+        var times = new double[rounds * 2];
+        var fit = new uint[32];
+        var current = new uint[32];
+        if (timeBeginPeriod(1) != 0) throw new Exception("Cannot request 1 ms polling");
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        var dc = GetDC(IntPtr.Zero);
+        try
+        {
+            CheckZoomFocus(process);
+            if (!GetWindowRect(process.MainWindowHandle, out Rect r))
+                throw new Exception("Cannot locate test viewer");
+            int x = r.Left + (r.Right - r.Left) * 3 / 8;
+            int y = (r.Top + r.Bottom) / 2 - (r.Bottom - r.Top) / 40;
+            if (Detail(process, dc, x, y, fit)) throw new Exception("Expected a downsampled fit view");
+            for (int i = 0; i < times.Length; i++)
+            {
+                bool actual = i % 2 == 0;
+                bool striped = Detail(process, dc, x, y, current);
+                if (actual ? !current.AsSpan().SequenceEqual(fit) : !striped)
+                    throw new Exception("Initial zoom frame changed");
+                ushort digit = (ushort)(actual ? 0x31 : 0x30);
+                Input[] chord = { Key(0x11, false), Key(digit, false), Key(digit, true), Key(0x11, true) };
+                int size = Marshal.SizeOf<Input>();
+                foreach (int key in new[] { 1, 2, 0x10, 0x11, 0x12, 0x5b, 0x5c, 0x30, 0x31 })
+                    if (GetAsyncKeyState(key) < 0) throw new Exception("Keyboard or pointer busy");
+                CheckZoomFocus(process);
+                long start = Stopwatch.GetTimestamp();
+                if (SendInput(4, chord, size) != 4) throw new Exception("Could not send zoom chord");
+                while (true)
+                {
+                    CheckZoomFocus(process);
+                    striped = Detail(process, dc, x, y, current);
+                    double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    if (actual ? striped : current.AsSpan().SequenceEqual(fit))
+                    {
+                        times[i] = elapsed;
+                        break;
+                    }
+                    if (elapsed >= 8000) throw new Exception(actual ? "No 100% stripes" : "Fit frame did not return");
+                    Thread.Sleep(1);
+                }
+                Thread.Sleep(dwellMs);
+            }
+            return times;
+        }
+        finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); timeEndPeriod(1); }
     }
 
     static double Wait(Process process, bool green, long start, bool detail)

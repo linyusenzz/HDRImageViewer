@@ -75,10 +75,13 @@ impl Viewer {
             self.error.get_or_insert_with(|| tr!(FileChanged).into());
             return;
         }
+        // Both retained views are exact. Reading the file again at centred
+        // 100% costs a full decode and can fail if another app has it locked.
+        // Pan, resize, pixel analysis and export still request the original.
         if self.restore.pending.is_none()
-            && self.magnification == Zoom::Fit
             && !self.analysis_visible()
-            && !renderer.fit_needs_source()
+            && self.crop.is_none()
+            && renderer.fit_exact(self.zoom())
         {
             return;
         }

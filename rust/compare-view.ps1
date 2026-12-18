@@ -28,18 +28,27 @@ $officialPath = (Get-Item -LiteralPath $Official).FullName
 $rustPath = (Get-Item -LiteralPath $Viewer).FullName
 if ($GpuMemory) {
     $gpuCategory = [Diagnostics.PerformanceCounterCategory]::new('GPU Process Memory')
-    $null = $gpuCategory.GetInstanceNames()
+    $null = $gpuCategory.ReadCategory()
 }
-function Get-ViewerDedicatedMiB([int]$ProcessId) {
-    # Sum this process across adapters. Fail rather than report a missing instance as zero.
-    $instances = @($gpuCategory.GetInstanceNames() | Where-Object { $_ -like "pid_${ProcessId}_*" })
+function Get-ViewerGpuMemory([int]$ProcessId) {
+    # One read-only snapshot covers both byte gauges on every adapter.
+    $snapshot = $gpuCategory.ReadCategory()
+    $dedicated = $snapshot['Dedicated Usage']
+    $shared = $snapshot['Shared Usage']
+    if (!$dedicated -or !$shared) { throw 'Missing dedicated or shared GPU memory counter' }
+    $instances = @($dedicated.Keys | Where-Object { $_ -like "pid_${ProcessId}_*" })
     if (!$instances.Count) { throw "No GPU memory counters for viewer PID $ProcessId" }
-    $bytes = 0L
+    $dedicatedBytes = 0L
+    $sharedBytes = 0L
     foreach ($instance in $instances) {
-        $counter = [Diagnostics.PerformanceCounter]::new('GPU Process Memory', 'Dedicated Usage', $instance)
-        try { $bytes += $counter.RawValue } finally { $counter.Dispose() }
+        if (!$shared.Contains($instance)) { throw "Missing shared GPU memory for $instance" }
+        $dedicatedBytes += $dedicated[$instance].RawValue
+        $sharedBytes += $shared[$instance].RawValue
     }
-    $bytes / 1MB
+    [PSCustomObject]@{
+        DedicatedMiB = $dedicatedBytes / 1MB
+        SharedMiB = $sharedBytes / 1MB
+    }
 }
 $code = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'bench\ScreenProbe.cs.txt') -Raw
 Add-Type -TypeDefinition $code
@@ -125,12 +134,12 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
             }
         }
         # Sample outside the timed steps. Working set and private bytes
-        # differ from the optional per-process dedicated GPU counter.
+        # differ from the optional per-process GPU memory counters.
         $process.Refresh()
         $activePrivate = $process.PrivateMemorySize64 / 1MB
         $activePeak = $process.PeakWorkingSet64 / 1MB
         $settle = [Diagnostics.Stopwatch]::StartNew()
-        if ($GpuMemory) { $activeGpu = Get-ViewerDedicatedMiB $process.Id }
+        if ($GpuMemory) { $activeGpu = Get-ViewerGpuMemory $process.Id }
         # Include deferred prefetches and allow the decoding scratch timer to run.
         Start-Sleep -Milliseconds ([Math]::Max(0L,3500L - $settle.ElapsedMilliseconds))
         $process.Refresh()
@@ -154,8 +163,11 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
             SettledPrivateMiB = $process.PrivateMemorySize64 / 1MB
         }
         if ($GpuMemory) {
-            $sample | Add-Member -NotePropertyName FinalDedicatedMiB -NotePropertyValue $activeGpu
-            $sample | Add-Member -NotePropertyName SettledDedicatedMiB -NotePropertyValue (Get-ViewerDedicatedMiB $process.Id)
+            $settledGpu = Get-ViewerGpuMemory $process.Id
+            $sample | Add-Member -NotePropertyName FinalDedicatedMiB -NotePropertyValue $activeGpu.DedicatedMiB
+            $sample | Add-Member -NotePropertyName SettledDedicatedMiB -NotePropertyValue $settledGpu.DedicatedMiB
+            $sample | Add-Member -NotePropertyName FinalSharedMiB -NotePropertyValue $activeGpu.SharedMiB
+            $sample | Add-Member -NotePropertyName SettledSharedMiB -NotePropertyValue $settledGpu.SharedMiB
         }
         $sample
     } finally {

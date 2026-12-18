@@ -177,7 +177,7 @@ impl Renderer {
             (layout[1] * height as f32).round() as u32,
         );
         let mut scratch = None;
-        let fit_view = self.render_cached_view(texture, layout, fit_size, &mut scratch)?;
+        let fit_view = self.render_cached_view(texture, layout, fit_size, &mut scratch, None)?;
         // Ctrl+1 and the actual-size menu are common immediately after a long
         // pause. Render exactly the same centred source view as either command.
         let fit = (self.size.0 as f32 / texture.width).min(self.size.1 as f32 / texture.height);
@@ -190,7 +190,13 @@ impl Renderer {
             width - 2 * (width.saturating_sub(iw) / 2),
             height - 2 * (height.saturating_sub(ih) / 2),
         );
-        let actual = self.render_cached_view(texture, actual_layout, actual_size, &mut scratch)?;
+        // The 1:1 snapshot is used only as a copy source at centred 100%.
+        // Let the driver put it in shared memory. Both copies
+        // stay on the immediate context, without Map or a CPU wait. Keep
+        // the fit view resident for navigation, resize and shader sampling.
+        let copy_only = self.scene_buffer(actual_size, true).ok();
+        let actual =
+            self.render_cached_view(texture, actual_layout, actual_size, &mut scratch, copy_only)?;
         let (view, shader) = unsafe {
             (
                 created(|out| {
@@ -226,6 +232,7 @@ impl Renderer {
         layout: [f32; 4],
         size: (u32, u32),
         scratch: &mut Option<ID3D11Texture2D>,
+        copy_only: Option<ID3D11Texture2D>,
     ) -> WinResult<StoredView> {
         // Rendering into a shifted viewport can perturb shader interpolation.
         // Render at exactly the on-screen coordinates, then make a GPU copy
@@ -250,10 +257,13 @@ impl Renderer {
             },
         );
         let origin = ((self.size.0 - size.0) / 2, (self.size.1 - size.1) / 2);
-        let buffer = if size == self.size {
+        let buffer = if size == self.size && copy_only.is_none() {
             canvas
         } else {
-            let cropped = self.scene_buffer(size, false)?;
+            let cropped = match copy_only {
+                Some(buffer) => buffer,
+                None => self.scene_buffer(size, false)?,
+            };
             let rect = D3D11_BOX {
                 left: origin.0,
                 top: origin.1,
@@ -519,6 +529,13 @@ mod tests {
                 unsafe { view.buffer.GetDesc(&mut desc) };
                 assert_eq!(desc.Format, SURFACE);
                 assert_eq!((desc.Width, desc.Height), expected);
+                if std::ptr::eq(view, &frame.actual) {
+                    assert_eq!(desc.Usage, D3D11_USAGE_STAGING);
+                    assert_eq!(desc.BindFlags, 0);
+                } else {
+                    assert_eq!(desc.Usage, D3D11_USAGE_DEFAULT);
+                    assert_ne!(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32, 0);
+                }
             }
             assert_eq!(
                 texture.cache_bytes(),
