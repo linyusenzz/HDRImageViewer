@@ -2,6 +2,8 @@
 
 这一分支保留仓库根目录的 C# 1.0.50，独立运行的 Rust 查看器在 `rust/` 下。它使用 Windows Reactor 0.101.0、WinUI 3、D3D11 和 FP16 scRGB 交换链。[正式版功能对照](PARITY.md)列出当前已验证的能力、限制和待迁移项。
 
+[最新桌面实测](PARITY.md#按文件头识别格式后的桌面复测)对比 1.0.50.0 和预览包 b624c5e8 的首帧、翻图、内存和显存。[文件头和 EXIF](PARITY.md#文件头解码和-exif)记录格式识别、改名回归和读取限制。
+
 ## 在 Windows x64 上运行
 
 需要 Rust MSVC 工具链、Visual Studio C++ 生成工具、Windows SDK 和兼容的 Windows App Runtime 2.x（Reactor 目标版本 2.6.4）。脚本默认使用 rustup 工具链 1.100.1，可通过 `-Toolchain stable` 指定已安装的其他兼容版本。以下命令在仓库根目录运行。
@@ -143,6 +145,7 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50 -Shortcuts
 .\rust\test-crop-zoom.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
+.\rust\test-exif.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-more-click.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-settings.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-save-dialog.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -156,7 +159,13 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 
 [入场动画对照](test-inspector-sections.ps1)需要启用系统动画并保持测试窗口无遮挡。传入 `-Integration` 时检查三个标签页、胶片栏、裁剪工具和分屏滑块。不传时仅检查标签页。输出的 `sections.json` 包含逐次偏移与匹配值。
 
+[详情栏 EXIF 对照](test-exif.ps1)在正式版和预览包中分别展开同一张照片，逐行检查文件信息和相机参数。它还生成带方向和拍摄参数的 JPEG，并核对三张源文件在操作前后的哈希。命令默认使用本地 Release 构建，`-Viewer` 可指定解压后的预览包程序。
+
+[PNG 传递函数对照](bench/verify-png-transfer.py)用 `python -X utf8 rust/bench/verify-png-transfer.py --rust` 运行。需要正式版便携包、集成样片和下文离屏对照的依赖。它单独生成 26 个输出，与默认 97 帧对照分开。
+
 [菜单首击对照](test-more-click.ps1)在 420 × 570 DIP 窗口中用右键打开图片菜单，Esc 收起，再用鼠标点击一次「更多选项」。默认交替顺序测试两轮。`-PreviewOnly -Keyboard` 只运行 Rust 版，用 Shift+F10 打开图片菜单。`-EndOnly` 在松开鼠标一秒后才检查菜单，`-LegacyPreview` 适配仍用 ViewerMoreButton 的旧包。脚本记录窗口命中区域、展开状态和设置项可见性。测试时请让出鼠标、键盘和前台窗口。
+
+`-CheckShortcut` 在 Rust 菜单展开后按 Esc，再直接按 I 确认可以打开详情栏。`-SkipExport` 和 `-SkipImageMenu` 可分别跳过导出对话框和图片菜单，以便单独复现。默认仍测试完整流程。结果中 `CanvasActivation` 表示启动时是否通过点击画布激活窗口。
 
 首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。最后一种操作在本机仍能复现说明自动收起，脚本会报告失败。 输出表中的 `FirstVisibleMs`、`FirstMissingAfterOpenMs` 记录从调用开始到第一次检测到打开、首次检测到随后关闭的时间，单位为毫秒。
 
