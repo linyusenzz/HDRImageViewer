@@ -611,16 +611,20 @@ impl Viewer {
                 self.file_actions.dialog = Some((key, command));
                 self.file_actions.modal_guard.set(true);
             }
-            Command::Info if self.crop.is_some() => {
-                // Alt+Enter changes the saved preference without opening the
-                // narrow overlay or displacing crop tools. I remains inactive.
+            Command::Info => {
+                // File Info (including Alt+Enter) flips only the saved setting.
+                // The I key separately requests the overlay on narrow windows.
+                // Keep that request across Info toggles and fullscreen changes.
+                let visible = self.inspector_visible();
                 self.controls.prefs.inspector = !self.controls.prefs.inspector;
+                if visible && !self.controls.prefs.inspector {
+                    _ = self.canvas.request_focus();
+                }
                 self.controls
                     .prefs
                     .save()
                     .map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
             }
-            Command::Info => return self.handle(Message::Action(Action::Inspector), ctx),
             Command::Path => {
                 let write = self.file_actions.begin_copy();
                 let copy = file::path_package(&key.path)

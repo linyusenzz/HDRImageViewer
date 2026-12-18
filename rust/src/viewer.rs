@@ -1214,8 +1214,10 @@ impl Viewer {
                     | Action::InspectorChecked(_)
                     | Action::CloseInspector
                     | Action::Analysis
-                        if !self.chrome.fullscreen() =>
+                        if !self.chrome.fullscreen() || matches!(action, Action::Inspector) =>
                     {
+                        // In fullscreen the I key can request the panel for
+                        // when the viewer returns to windowed mode.
                         let show = match action {
                             Action::InspectorChecked(checked) => {
                                 if checked == self.inspector_visible() {
