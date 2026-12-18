@@ -5,6 +5,7 @@ use std::{
     ffi::{CStr, CString, c_char, c_void},
     path::Path,
     ptr,
+    sync::Arc,
 };
 
 mod encode;
@@ -112,7 +113,14 @@ impl Drop for Owned {
 }
 
 pub struct Plane {
+    // Fields drop in declaration order. libheif 1.23.5 charges image memory
+    // to the address of its context's security limits. If that address is
+    // reused before image_release, the old image debits the new context.
+    // The handle retains the native context. Drop it after the image, then
+    // the input borrowed by read_from_memory_without_copy, shared with any map.
     _image: Owned,
+    handle: Owned,
+    input: Option<Arc<Vec<u8>>>,
     data: *const c_void,
     width: u32,
     height: u32,
@@ -127,8 +135,9 @@ pub struct Plane {
     bt709: bool,
 }
 
-// SAFETY: only the decoded, immutable, independently owned heif_image crosses
-// threads. No access to its decoder or input context is required to free it.
+// SAFETY: decoding and metadata access finish before handoff. Each plane
+// uniquely owns its image and handle. The handles share libheif's ref-counted
+// context and only release it after handoff. The shared input is immutable.
 unsafe impl Send for Plane {}
 
 impl Plane {
@@ -183,7 +192,7 @@ pub fn decode_for_view(
         if bytes.len() != len as usize {
             return Err(tr!(FileChanged).into());
         }
-        return read(path, Some(&bytes), origin);
+        return read(path, Some(bytes), origin);
     }
     drop(input);
     read(path, None, origin)
@@ -191,19 +200,20 @@ pub fn decode_for_view(
 
 fn read(
     path: &Path,
-    bytes: Option<&[u8]>,
+    bytes: Option<Vec<u8>>,
     origin: &mut crate::decode::Origin,
 ) -> Result<Image, String> {
     let api = Api::get()?;
-    // SAFETY: the input slice lives through destruction of the context and
-    // all its handles, including auxiliary image decoding. Only independently
-    // owned heif_image planes escape. The file API accepts UTF-8 on Windows.
+    let input = bytes.map(Arc::new);
+    // SAFETY: the input outlives the local context on every error path.
+    // Each returned plane retains the same buffer and its own image handle.
+    // The file API accepts UTF-8 on Windows.
     unsafe {
         let context = Owned::new((api.heif_context_alloc)(), api.heif_context_free)?;
         // libheif squares this value to limit total area. Keep the same
         // security limit even when a long side spans multiple textures.
         (api.heif_context_set_maximum_image_size_limit)(context.0, 16384);
-        if let Some(data) = bytes {
+        if let Some(data) = &input {
             (api.heif_context_read_from_memory_without_copy)(
                 context.0,
                 data.as_ptr().cast(),
@@ -219,11 +229,11 @@ fn read(
         let mut raw = ptr::null_mut();
         (api.heif_context_get_primary_image_handle)(context.0, &mut raw).check()?;
         let handle = Owned::new(raw, api.heif_image_handle_release)?;
-        let primary = decode_plane(api, &handle)?;
+        let primary = decode_plane(api, handle, &input)?;
         let Pixels::Heif(base) = &primary.pixels else {
             unreachable!()
         };
-        let id = (api.heif_image_handle_get_item_id)(handle.0);
+        let id = (api.heif_image_handle_get_item_id)(base.handle.0);
         *origin = crate::decode::Origin::Heif {
             primary: id,
             nclx: base.nclx,
@@ -232,7 +242,7 @@ fn read(
         };
         if !base.pq
             && !base.hlg
-            && let Some((map, mut meta, map_id, tmap)) = decode_map(api, &context, &handle, path)
+            && let Some((map, mut meta, map_id, tmap)) = decode_map(api, &context, base, path)
         {
             *origin = crate::decode::Origin::Heif {
                 primary: id,
@@ -257,17 +267,18 @@ fn read(
 fn decode_map(
     api: &Api,
     context: &Owned,
-    primary: &Owned,
+    base: &Plane,
     path: &Path,
 ) -> Option<(Image, crate::gain::Metadata, u32, Option<u32>)> {
-    // SAFETY: these handles remain live for the lifetime of all auxiliary
-    // lookups. Only the independently owned decoded plane escapes.
+    let primary = &base.handle;
+    // SAFETY: the primary handle remains live for all auxiliary lookups.
+    // Either type of auxiliary plane retains its own handle and shared input.
     unsafe {
         if let Some((item, id, mut meta)) = tmap(api, context, primary) {
             let mut raw = ptr::null_mut();
             if (api.heif_context_get_image_handle)(context.0, id, &mut raw).code == 0
                 && let Ok(aux) = Owned::new(raw, api.heif_image_handle_release)
-                && let Ok(map) = decode_plane(api, &aux)
+                && let Ok(map) = decode_plane(api, aux, &base.input)
             {
                 if !meta.use_base
                     && let Some(gamut) = properties::alternate(path, item)
@@ -306,7 +317,7 @@ fn decode_map(
                     .or_else(|| apple_headroom(api, &aux))
                     .unwrap_or(8.0);
                 return Some((
-                    decode_plane(api, &aux).ok()?,
+                    decode_plane(api, aux, &base.input).ok()?,
                     crate::apple::metadata(ratio),
                     id,
                     None,
@@ -410,8 +421,8 @@ fn tmap(api: &Api, context: &Owned, primary: &Owned) -> Option<(u32, u32, crate:
     None
 }
 
-fn decode_plane(api: &Api, handle: &Owned) -> Result<Image, String> {
-    // SAFETY: handle remains live until the independent image has been acquired.
+fn decode_plane(api: &Api, handle: Owned, input: &Option<Arc<Vec<u8>>>) -> Result<Image, String> {
+    // SAFETY: the handle remains live through destruction of its decoded image.
     unsafe {
         let depth = (api.heif_image_handle_get_luma_bits_per_pixel)(handle.0);
         let (chroma, size) = match depth {
@@ -464,6 +475,8 @@ fn decode_plane(api: &Api, handle: &Owned) -> Result<Image, String> {
         let [primaries, transfer, ..] = nclx.unwrap_or([2, 2, 2, 0]);
         let plane = Plane {
             _image: image,
+            handle,
+            input: input.clone(),
             nclx,
             data,
             width: width as u32,
@@ -530,6 +543,9 @@ mod tests {
         assert!(pair.meta.apple);
         assert_eq!(pair.meta.headroom, [0.0, 2.0]);
         assert_eq!(pair.map.width, pair.base.width);
+        // This test uses libheif's file reader. Releasing both native planes
+        // must close its input stream before the temporary file is removed.
+        drop(pair);
         fs::remove_file(avif).unwrap();
         fs::remove_file(xmp).unwrap();
         fs::remove_dir(folder).unwrap();
@@ -547,6 +563,63 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
+    fn overlapping_decodes_keep_native_accounting_and_input_alive() {
+        let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap())
+            .join("codecs");
+        let api = Api::get().unwrap();
+        let pq = dir.join("codec-Pq.avif");
+        let gain = dir.join("gainmap-Rgb.avif");
+        let input = Some(Arc::new(std::fs::read(&gain).unwrap()));
+        // Reproduce the order of a prefetched frame arriving during the next
+        // decode on one thread, without relying on worker timing. Releasing
+        // the PQ plane used to underflow the new context's allocation count.
+        let previous = decode(&pq).unwrap();
+        // SAFETY: input outlives the context, and each image has its own handle.
+        unsafe {
+            let ctx = Owned::new((api.heif_context_alloc)(), api.heif_context_free).unwrap();
+            let bytes = input.as_ref().unwrap();
+            (api.heif_context_read_from_memory_without_copy)(
+                ctx.0,
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                ptr::null_mut(),
+            )
+            .check()
+            .unwrap();
+            drop(previous);
+            let mut raw = ptr::null_mut();
+            (api.heif_context_get_primary_image_handle)(ctx.0, &mut raw)
+                .check()
+                .unwrap();
+            let handle = Owned::new(raw, api.heif_image_handle_release).unwrap();
+            decode_plane(api, handle, &input).unwrap();
+        }
+        // Either plane can outlive the other, even on a different thread.
+        for base_first in [false, true] {
+            let bytes = std::fs::read(&gain).unwrap();
+            let address = bytes.as_ptr();
+            let image = read(&gain, Some(bytes), &mut crate::decode::Origin::default()).unwrap();
+            let Pixels::Gain(pair) = image.pixels else {
+                panic!("missing gain map")
+            };
+            let (Pixels::Heif(base), Pixels::Heif(map)) = (pair.base.pixels, pair.map.pixels)
+            else {
+                panic!("expected two native planes")
+            };
+            let data = base.input.as_ref().unwrap();
+            assert_eq!(data.as_ptr(), address);
+            assert!(Arc::ptr_eq(data, map.input.as_ref().unwrap()));
+            let weak = Arc::downgrade(data);
+            let (first, last) = if base_first { (base, map) } else { (map, base) };
+            drop(first);
+            assert_eq!(weak.strong_count(), 1);
+            std::thread::spawn(move || drop(last)).join().unwrap();
+            assert_eq!(weak.strong_count(), 0);
+        }
+    }
+
+    #[test]
     #[ignore = "Set HDR_VIEWER_HEIF_SAMPLES to a directory with 10-bit pq.avif and hlg-test.heic"]
     fn native_planes_survive_decoder_and_worker() {
         let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_HEIF_SAMPLES").unwrap());
@@ -555,7 +628,7 @@ mod tests {
             let direct = decode(&path).unwrap();
             let image = std::thread::spawn(move || {
                 let data = std::fs::read(&path).unwrap();
-                read(&path, Some(&data), &mut crate::decode::Origin::default()).unwrap()
+                read(&path, Some(data), &mut crate::decode::Origin::default()).unwrap()
             })
             .join()
             .unwrap();
@@ -565,7 +638,7 @@ mod tests {
             assert_eq!((plane.pq, plane.hlg, plane.bt2020), (pq, !pq, true));
             assert_eq!(plane.bits, 10);
             assert!(plane.stride() >= plane.width() * 8);
-            // Check a real pixel after both the context and worker are gone.
+            // Check a real pixel after the worker and local context are gone.
             let sample = unsafe { ptr::read_unaligned(plane.data().cast::<[u16; 4]>()) };
             assert!(sample.iter().all(|v| *v <= 1023));
             assert_eq!(sample[3], 1023);
