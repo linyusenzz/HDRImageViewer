@@ -183,6 +183,7 @@ pub struct Viewer {
     controls: Controls,
     idle_mode: Option<Mode>,
     window: isize,
+    display_source: Option<display::advanced::Subscription>,
     display_task: Option<ComponentTask>,
     display_timer: Option<ComponentTimer>,
     display_known: bool,
@@ -580,8 +581,9 @@ impl Viewer {
         self.display_timer = None;
         let window = self.window;
         if window != 0 {
+            let info = self.display_source.as_ref().and_then(|s| s.read().ok());
             self.display_task =
-                Some(ctx.spawn_background(move |_| Message::Display(Display::query(window))));
+                Some(ctx.spawn_background(move |_| Message::Display(Display::query(window, info))));
         }
     }
 
@@ -749,6 +751,13 @@ impl Viewer {
                         .complete(Message::Wheel(delta, ctrl, position));
                 });
                 self.wheel = sub.ok();
+                let completion = ctx.completion();
+                self.display_source = display::advanced::Subscription::new(window, move || {
+                    _ = completion
+                        .clone()
+                        .complete(Message::WindowEvent(display::WindowEvent::Output));
+                })
+                .ok();
                 self.refresh(ctx);
             }
             Message::Wheel(delta, ctrl, position) => {

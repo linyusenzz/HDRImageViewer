@@ -1,5 +1,6 @@
 //! Per-window Windows HDR output information. Query DXGI on a worker and
 //! only repeat when the owning monitor or the display configuration changes.
+pub mod advanced;
 mod edid;
 
 use windows::{
@@ -103,7 +104,56 @@ impl Display {
         }
     }
 
-    pub fn query(window: isize) -> Option<Self> {
+    pub fn query(window: isize, info: Option<advanced::Reading>) -> Option<Self> {
+        // Like HomePage.CreateDisplayConfiguration, use the window's active
+        // color kind even when DXGI disagrees during a display transition.
+        let output = if info.is_none_or(|v| v.hdr) {
+            Self::output(window)
+        } else {
+            None
+        };
+        Self::from_sources(info, output.as_ref())
+    }
+
+    fn from_sources(
+        info: Option<advanced::Reading>,
+        output: Option<&DXGI_OUTPUT_DESC1>,
+    ) -> Option<Self> {
+        if let Some(info) = info {
+            if !info.hdr {
+                return Some(Self::default());
+            }
+            let (peak, full) = match output {
+                Some(d) if d.MaxLuminance.is_finite() && d.MaxLuminance > 0. => {
+                    (d.MaxLuminance, d.MaxFullFrameLuminance)
+                }
+                _ => (info.peak_nits, info.sustained_nits),
+            };
+            // DISPLAYCONFIG_SDR_WHITE_LEVEL uses 1000 units per 80 nits.
+            let white = if info.white_nits.is_finite() {
+                (info.white_nits * 12.5).round() as u32
+            } else {
+                1000
+            };
+            return Some(Self::resolve(white, peak, full, || {
+                let (_, target) = active_target(&output?.DeviceName)?;
+                edid::read(target?)
+            }));
+        }
+        let desc = output?;
+        if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+            return Some(Self::default());
+        }
+        let (white, target) = active_target(&desc.DeviceName).unwrap_or((1000, None));
+        Some(Self::resolve(
+            white,
+            desc.MaxLuminance,
+            desc.MaxFullFrameLuminance,
+            || target.and_then(edid::read),
+        ))
+    }
+
+    fn output(window: isize) -> Option<DXGI_OUTPUT_DESC1> {
         // Recreate the factory so DXGI doesn't serve the old output topology.
         unsafe {
             let monitor = MonitorFromWindow(HWND(window as _), MONITOR_DEFAULTTONEAREST);
@@ -117,19 +167,9 @@ impl Display {
                     let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|v| v.GetDesc1()) else {
                         continue;
                     };
-                    if desc.Monitor != monitor {
-                        continue;
+                    if desc.Monitor == monitor {
+                        return Some(desc);
                     }
-                    if desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-                        return Some(Self::default());
-                    }
-                    let (white, target) = active_target(&desc.DeviceName).unwrap_or((1000, None));
-                    return Some(Self::resolve(
-                        white,
-                        desc.MaxLuminance,
-                        desc.MaxFullFrameLuminance,
-                        || target.and_then(edid::read),
-                    ));
                 }
             }
         }
@@ -350,6 +390,47 @@ unsafe extern "system" fn watch_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_color_state_precedes_dxgi_and_keeps_windows_white() {
+        let mut reading = advanced::Reading {
+            hdr: true,
+            white_nits: 240.,
+            peak_nits: 720.,
+            sustained_nits: 340.,
+        };
+        let mut output = DXGI_OUTPUT_DESC1 {
+            MaxLuminance: 960.,
+            MaxFullFrameLuminance: 400.,
+            ..Default::default()
+        };
+        assert_eq!(
+            Display::from_sources(Some(reading), Some(&output)),
+            Some(Display::hdr(3000, 960., 400.))
+        );
+        // A slider adjustment on the same display changes available headroom.
+        reading.white_nits = 120.;
+        let adjusted = Display::from_sources(Some(reading), Some(&output)).unwrap();
+        assert_eq!(adjusted.stops(), 3.);
+        output.MaxLuminance = 0.;
+        for desc in [Some(&output), None] {
+            assert_eq!(
+                Display::from_sources(Some(reading), desc),
+                Some(Display::hdr(1500, 720., 340.))
+            );
+        }
+        reading.hdr = false;
+        output.ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        assert_eq!(
+            Display::from_sources(Some(reading), Some(&output)),
+            Some(Display::default())
+        );
+        assert_eq!(Display::from_sources(None, None), None);
+        assert_eq!(
+            Display::from_sources(None, Some(&DXGI_OUTPUT_DESC1::default())),
+            Some(Display::default())
+        );
+    }
 
     #[test]
     fn window_limits_scale_with_the_current_display() {
