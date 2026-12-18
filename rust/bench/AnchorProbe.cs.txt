@@ -1,0 +1,105 @@
+// Loaded by test-pan-anchor.ps1. Work in physical desktop pixels.
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class AnchorProbe
+{
+    [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(long point);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+    [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32")] static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32")] static extern bool BitBlt(IntPtr dst, int x, int y, int width, int height,
+        IntPtr src, int left, int top, uint op);
+    [DllImport("gdi32")] static extern uint GetPixel(IntPtr dc, int x, int y);
+
+    static bool Owned(Process p, IntPtr hwnd) =>
+        GetWindowThreadProcessId(hwnd, out int id) != 0 && id == p.Id;
+
+    static void Check(Process p, int x, int y)
+    {
+        if (p.HasExited || !Owned(p, GetForegroundWindow()) ||
+            !Owned(p, WindowFromPoint(((long)y << 32) | (uint)x)))
+            throw new Exception("Test viewer obscured or lost focus");
+    }
+
+    public static void CheckDrag(Process p, int x, int y, int dx, int dy)
+    {
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        try
+        {
+            for (int i = 0; i <= 10; i++) Check(p, x + dx*i/10, y + dy*i/10);
+        }
+        finally { SetThreadDpiAwarenessContext(old); }
+    }
+
+    // The left half has full red, the top half full green. Each scan is
+    // independent of the other axis, including when the two edges coincide.
+    static int FindEdge(Process p, IntPtr dc, int x, int y, int radius, bool horizontal)
+    {
+        int w = horizontal ? radius*2 : 1, h = horizontal ? 1 : radius*2;
+        var line = CreateCompatibleDC(dc);
+        var bitmap = CreateCompatibleBitmap(dc, w, h);
+        var saved = SelectObject(line, bitmap);
+        try
+        {
+            if (saved == IntPtr.Zero || saved == (IntPtr)(-1)) throw new Exception("Cannot create scanline");
+            for (int i = 0; i <= 16; i++) Check(p, x + i*(w-1)/16, y + i*(h-1)/16);
+            if (!BitBlt(line, 0, 0, w, h, dc, x, y, 0x00CC0020))
+                throw new Exception("Cannot read canvas pixels");
+            int Channel(int pos)
+            {
+                uint color = GetPixel(line, horizontal ? pos : 0, horizontal ? 0 : pos);
+                if (color == uint.MaxValue) throw new Exception("Missing scanline pixel");
+                return (int)(color >> (horizontal ? 0 : 8) & 255);
+            }
+            int high = Channel(0), low = Channel(2*radius-1);
+            string axis = horizontal ? "X" : "Y";
+            if (high - low < 75) throw new Exception($"Missing {axis} edge ({high} to {low})");
+            int edge = -1;
+            for (int i = 0; i < 2*radius; i++)
+            {
+                if (Channel(i)*2 < high + low)
+                {
+                    if (edge < 0) edge = i;
+                }
+                else if (edge >= 0) throw new Exception($"Multiple {axis} edges");
+            }
+            if (edge < 8 || edge >= 2*radius-8) throw new Exception($"{axis} edge at scan limit");
+            return edge - radius;
+        }
+        finally
+        {
+            if (saved != IntPtr.Zero && saved != (IntPtr)(-1)) SelectObject(line, saved);
+            DeleteObject(bitmap);
+            DeleteDC(line);
+        }
+    }
+
+    public static double[] Measure(Process p, int left, int top, int width, int height)
+    {
+        int x = left + width/2, y = top + height/2;
+        int rx = Math.Min(width/2 - 48, 740), ry = Math.Min(height/2 - 48, 440);
+        if (rx < 160 || ry < 110) throw new Exception("Insufficient canvas");
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        var dc = GetDC(IntPtr.Zero);
+        try
+        {
+            if (dc == IntPtr.Zero) throw new Exception("Cannot sample desktop");
+            // A boundary is between pixels. Use the exact viewport centre
+            // instead of rounding odd-sized canvases to an integer.
+            return new double[] {
+                FindEdge(p,dc,x-rx,y,rx,true) - (width % 2)*0.5,
+                FindEdge(p,dc,x,y-ry,ry,false) - (height % 2)*0.5
+            };
+        }
+        finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); }
+    }
+}

@@ -149,7 +149,7 @@ impl Viewer {
         ) / scales.0
     }
 
-    fn animations_enabled(&mut self) -> bool {
+    pub(super) fn animations_enabled(&mut self) -> bool {
         if self.motion_settings.is_none() {
             self.motion_settings = windows::UI::ViewManagement::UISettings::new().ok();
         }

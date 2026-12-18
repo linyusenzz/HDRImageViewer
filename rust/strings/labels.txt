@@ -56,7 +56,6 @@ GainMono|SaveAsGainMapMonoLabel|Gain Map · {}|增益图模式 · 单色
 ExportImage|ViewerCommandExport|{}|导出图片
 ExitCrop|CropExit|{}|退出裁剪
 ExitCropShortcut|CropExit|{} (Esc)|退出裁剪 (Esc)
-InspectorShortcut|ToolbarToggleInspector|{} (I)|
 ReloadShortcut|ToolbarReload|{} (F5)|刷新 (F5)
 ModeShortcut|InspectorSectionDisplayMode_Header|{} (G)|切换显示模式 (G)
 FullscreenShortcut|ToolbarFullScreen|{} (F11)|

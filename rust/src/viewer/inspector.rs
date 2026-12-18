@@ -102,7 +102,7 @@ impl Viewer {
                 )
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)
-                .on_click(ctx.callback(|()| Message::Action(Action::Inspector)))
+                .on_click(ctx.callback(|()| Message::Action(Action::CloseInspector)))
                 .tooltip(tr!(HideShortcut)),
             ));
         let items = if self.tab == 0 {
@@ -126,24 +126,25 @@ impl Viewer {
                     .spacing(if self.tab == 0 { 12. } else { 16. })
                     .children(items),
             );
+        let level = self.panels.inspector_level();
         Border::new()
+            .opacity(level)
+            .translation(24. * (1. - level), 0.)
+            .is_hit_test_visible(self.inspector_visible())
             .grid_column(usize::from(self.chrome.wide()) as _)
+            .grid_column_span(if self.chrome.wide() { 1 } else { 2 })
             .grid_row_span(2)
             .horizontal_alignment(HorizontalAlignment::Right)
             .width(if self.chrome.wide() {
                 chrome::INSPECTOR_WIDTH - 20.
             } else {
-                324.
+                (self.chrome.width - 32.).clamp(240., 324.)
             })
             .margin(Thickness::new(8., 8., 12., 8.))
             .padding(16.)
-            .background(if self.light() {
-                Color::argb(253, 249, 251, 253)
-            } else {
-                self.panel_color()
-            })
+            .background(self.inspector_fill())
             .corner_radius(8.)
-            .border_brush(self.ink(if self.light() { 55 } else { 32 }))
+            .border_brush(Color::argb(0x66, 117, 117, 117))
             .border_thickness(1.)
             .content(
                 Grid::new()

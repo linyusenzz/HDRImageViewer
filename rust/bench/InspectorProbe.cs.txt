@@ -1,0 +1,140 @@
+// Loaded only by test-inspector-motion.ps1 on an interactive x64 desktop.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class InspectorProbe
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct ThreadInfo
+    {
+        public int Size, Flags;
+        public IntPtr Active, Focus, Capture, Menu, Move, Caret;
+        public int Left, Top, Right, Bottom;
+    }
+    // The native x64 INPUT union occupies 32 bytes at offset 8.
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    struct Input
+    {
+        [FieldOffset(0)] public uint Type;
+        [FieldOffset(8)] public ushort Key;
+        [FieldOffset(12)] public uint Flags;
+    }
+    [DllImport("user32")] static extern bool GetGUIThreadInfo(uint id, ref ThreadInfo info);
+    [DllImport("user32")] static extern IntPtr WindowFromPoint(long point);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [DllImport("user32")] static extern uint SendInput(uint count, Input[] keys, int size);
+    [DllImport("user32")] static extern short GetAsyncKeyState(int key);
+    [DllImport("user32")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32")] static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int w, int h);
+    [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32")] static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32")] static extern bool BitBlt(IntPtr dst, int x, int y, int width, int height,
+        IntPtr src, int left, int top, uint op);
+    [DllImport("gdi32")] static extern uint GetPixel(IntPtr dc, int x, int y);
+    [DllImport("winmm")] static extern uint timeBeginPeriod(uint period);
+    [DllImport("winmm")] static extern uint timeEndPeriod(uint period);
+
+    public struct Sample
+    {
+        public double TimeMs;
+        public int? OffsetPx;
+        public int RedLoss;
+    }
+
+    // The narrow inspector slides over an opaque red image. Its neutral
+    // background attenuates red even if the animation or theme changes.
+    public static Sample[] Toggle(Process process, int edgeX, int y, double scale)
+    {
+        if (IntPtr.Size != 8) throw new PlatformNotSupportedException("Use x64 PowerShell");
+        int guard = (int)Math.Ceiling(10 * scale), count = (int)Math.Ceiling(52 * scale);
+        int x = edgeX - guard;
+        var red = new int[count];
+        var samples = new List<Sample>();
+        bool Owned(IntPtr hwnd) => GetWindowThreadProcessId(hwnd, out int owner) != 0 && owner == process.Id;
+        void CheckFocus()
+        {
+            var info = new ThreadInfo { Size = Marshal.SizeOf<ThreadInfo>() };
+            if (process.HasExited || !GetGUIThreadInfo(0, ref info) || !Owned(info.Active) ||
+                !Owned(info.Focus) || info.Capture != IntPtr.Zero || info.Menu != IntPtr.Zero)
+                throw new Exception("Test viewer lost keyboard focus or is busy");
+        }
+        if (timeBeginPeriod(1) != 0) throw new Exception("Cannot request 1 ms polling");
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        var dc = GetDC(IntPtr.Zero);
+        var line = CreateCompatibleDC(dc);
+        var bitmap = CreateCompatibleBitmap(dc, count, 1);
+        var saved = SelectObject(line, bitmap);
+        try
+        {
+            if (dc == IntPtr.Zero || saved == IntPtr.Zero || saved == (IntPtr)(-1))
+                throw new Exception("Cannot create scanline");
+            void Capture(long start)
+            {
+                CheckFocus();
+                for (int i = 0; i <= 2; i++)
+                    if (!Owned(WindowFromPoint(((long)y << 32) | (uint)(x + i * (count - 1) / 2))))
+                        throw new Exception("Inspector sample obscured");
+                if (!BitBlt(line, 0, 0, count, 1, dc, x, y, 0x00CC0020))
+                    throw new Exception("Cannot read inspector scanline");
+                double ms = start == 0 ? 0 : Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                int minimum = 255, sum = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    uint c = GetPixel(line, i, 0);
+                    if (c == uint.MaxValue) throw new Exception("Cannot read inspector pixel");
+                    red[i] = (int)(c & 255) - Math.Max((int)(c >> 8 & 255), (int)(c >> 16 & 255));
+                    if (i < 4) sum += red[i];
+                    minimum = Math.Min(minimum, red[i]);
+                }
+                int background = sum / 4, loss = background - minimum;
+                if (background < 75) throw new Exception("Expected red test image beside inspector");
+                int? offset = null;
+                // Find the first pair of pixels crossing half this frame's
+                // contrast. Ignore very faint frames and isolated dither.
+                if (loss >= 20)
+                    for (int i = 1; i < count; i++)
+                        if (Math.Max(red[i-1], red[i]) <= background - loss / 2)
+                        {
+                            offset = i - 1 - guard;
+                            break;
+                        }
+                if (samples.Count == 0 || samples[^1].OffsetPx != offset ||
+                    Math.Abs(samples[^1].RedLoss - loss) >= 4)
+                    samples.Add(new Sample { TimeMs = ms, OffsetPx = offset, RedLoss = loss });
+            }
+            Capture(0);
+            Input[] keys = {
+                new Input { Type = 1, Key = 0x49 },
+                new Input { Type = 1, Key = 0x49, Flags = 2 }
+            };
+            foreach (int key in new[] { 1, 2, 0x10, 0x11, 0x12, 0x49, 0x5b, 0x5c })
+                if (GetAsyncKeyState(key) < 0) throw new Exception("Keyboard or pointer busy");
+            CheckFocus();
+            long start = Stopwatch.GetTimestamp();
+            if (SendInput(2, keys, Marshal.SizeOf<Input>()) != 2)
+                throw new Exception("Cannot send inspector shortcut");
+            do
+            {
+                Capture(start);
+                Thread.Sleep(1);
+            } while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < 650);
+            return samples.ToArray();
+        }
+        finally
+        {
+            if (saved != IntPtr.Zero && saved != (IntPtr)(-1)) SelectObject(line, saved);
+            DeleteObject(bitmap);
+            DeleteDC(line);
+            ReleaseDC(IntPtr.Zero, dc);
+            SetThreadDpiAwarenessContext(old);
+            timeEndPeriod(1);
+        }
+    }
+}

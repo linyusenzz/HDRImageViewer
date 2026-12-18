@@ -937,6 +937,43 @@ mod tests {
     }
 
     #[test]
+    fn manual_zoom_keeps_the_panned_source_at_the_center_across_panel_resizes() {
+        let mut r = Renderer::new(960, 600).unwrap();
+        r.controls.prefs.mode = crate::settings::Mode::Alternate;
+        r.controls.display = crate::display::Display {
+            hdr: true,
+            edid_peak: false,
+            white: 1.,
+            peak: 50.,
+            sustained: 50.,
+        };
+        let mut pixels = vec![[1.; 4]; 2000 * 1000];
+        pixels[560 * 2000 + 900] = [40., 40., 40., 1.];
+        r.load(&Image {
+            width: 2000,
+            height: 1000,
+            pixels: Pixels::ScRgb(pixels),
+        })
+        .unwrap();
+        r.pan_by(100. / 960., -60. / 600.);
+        // A docked inspector occupies 352 DIPs. Then change both viewport
+        // dimensions and the scale factor before returning to the first size.
+        for (w, h, dpi) in [
+            (640., 400., 1.5),
+            (992., 400., 1.5),
+            (800., 544., 1.25),
+            (640., 400., 1.5),
+        ] {
+            r.set_panel((w, h), dpi, dpi).unwrap();
+            let zoom = 1. / r.scales().unwrap().0;
+            let (x, y) = (r.size.0 / 2, r.size.1 / 2);
+            let (coords, _, nits) = probe(&r, zoom, x, y).unwrap();
+            assert_eq!(coords, [900, 560], "{w} x {h} at {dpi}");
+            assert!((nits - 3200.).abs() < 2., "{nits}");
+        }
+    }
+
+    #[test]
     fn single_texel_at_3200_nits_survives_pan_heatmap_and_delayed_readback() {
         use crate::settings::Mode;
         let mut r = Renderer::new(1600, 1200).unwrap();

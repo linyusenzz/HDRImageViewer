@@ -353,8 +353,8 @@ impl Crop {
             .padding(16.)
             .corner_radius(8.)
             .border_thickness(1.)
-            .border_brush(viewer.ink(32))
-            .background(viewer.panel_color())
+            .border_brush(ThemeBrush::CardStroke)
+            .background(viewer.layer_fill())
             .content(
                 Grid::new()
                     .rows([GridLength::STAR, GridLength::Auto])

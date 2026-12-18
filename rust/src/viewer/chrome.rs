@@ -233,7 +233,11 @@ impl Viewer {
                 id: "TopInspectorToggleButton",
                 label: tr!(ViewerCommandInfo),
                 glyph: "\u{e946}",
-                tip: tr!(InspectorShortcut),
+                tip: if self.inspector_visible() {
+                    tr!(InspectorToggleHide)
+                } else {
+                    tr!(InspectorToggleShow)
+                },
                 action: Action::Inspector,
                 active: self.inspector_visible(),
                 enabled: !cropping,
@@ -275,6 +279,30 @@ impl Viewer {
             if layout.labels {
                 content.push(TextBlock::new().text(cmd.label).font_size(12.).into());
             }
+            let content = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.)
+                .children(content);
+            if matches!(cmd.action, Action::Inspector) {
+                primary.push(
+                    ToggleButton::new()
+                        .element_ref(&self.inspector_toggle)
+                        .width(layout.widths[i] - 4.)
+                        .min_width(32.)
+                        .height(36.)
+                        .margin(Thickness::xy(2., 0.))
+                        .content(content.margin(Thickness::xy(-8., 0.)))
+                        .automation_id(cmd.id)
+                        .automation_name(tr!(TopToolbarToggleInspector))
+                        .is_enabled(cmd.enabled)
+                        .is_checked(cmd.active)
+                        .on_is_checked_changed(ctx.callback(move |v: Option<bool>| {
+                            Message::Action(Action::InspectorChecked(v.unwrap_or(!cmd.active)))
+                        }))
+                        .tooltip(cmd.tip),
+                );
+                continue;
+            }
             primary.push(
                 Button::new()
                     .style(if cmd.active {
@@ -286,12 +314,7 @@ impl Viewer {
                     .height(36.)
                     .margin(Thickness::xy(2., 0.))
                     .padding(0.)
-                    .content(
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(8.)
-                            .children(content),
-                    )
+                    .content(content)
                     .automation_id(cmd.id)
                     .automation_name(cmd.tip)
                     .is_enabled(cmd.enabled)
@@ -470,23 +493,26 @@ impl Viewer {
         } else {
             middle.into()
         };
+        let level = self.panels.toolbar_level();
         Border::new()
+            .opacity(level)
+            .translation(0., 18. * (1. - level))
+            .is_hit_test_visible(self.toolbar_visible())
             .on_pointer_entered(ctx.callback(|_: PointerEventInfo| Message::ChromeHover(true)))
             .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Message::ChromeHover(false)))
             .on_got_focus(ctx.callback(|e: FocusEventInfo| {
-                Message::ChromeFocus(e.state == ElementFocusState::Keyboard)
+                Message::ChromeFocus(matches!(
+                    e.state,
+                    ElementFocusState::Keyboard | ElementFocusState::Programmatic
+                ))
             }))
             .on_lost_focus(ctx.callback(|_: FocusEventInfo| Message::ChromeFocus(false)))
             .grid_row(if self.chrome.fullscreen() { 0 } else { 2 })
             .grid_column_span(2)
             .vertical_alignment(VerticalAlignment::Bottom)
             .min_height(44.)
-            .background(if self.chrome.fullscreen() {
-                self.panel_color()
-            } else {
-                self.ink(12)
-            })
-            .border_brush(self.ink(25))
+            .background(self.layer_fill())
+            .border_brush(self.ink(if self.light() { 0x0f } else { 0x15 }))
             .border_thickness(Thickness::new(0., 1., 0., 0.))
             .padding(Thickness::xy(12., 4.))
             .content(

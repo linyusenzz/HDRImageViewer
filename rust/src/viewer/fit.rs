@@ -23,7 +23,8 @@ impl Restore {
 
 impl Viewer {
     pub(super) fn analysis_visible(&self) -> bool {
-        self.current.is_some() && self.inspector_visible() && self.tab != 0 && !self.loading
+        // Keep the chart and its texture alive until the panel finishes leaving.
+        self.current.is_some() && self.inspector_mounted() && self.tab != 0 && !self.loading
     }
 
     pub(super) fn can_cache_current(&self) -> bool {

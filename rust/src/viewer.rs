@@ -10,6 +10,7 @@ mod inspector;
 mod live;
 mod navigation;
 mod pages;
+mod panels;
 use pages::Page;
 mod zoom;
 use crate::{
@@ -77,6 +78,8 @@ pub enum Action {
     Scale(Zoom),
     GainMode,
     Inspector,
+    InspectorChecked(bool),
+    CloseInspector,
     Analysis,
     Tab(usize),
     Fullscreen,
@@ -96,6 +99,7 @@ pub enum Message {
     ZoomSliderStep(i32),
     ZoomSlider(f32),
     ZoomFrame,
+    PanelFrame,
     PeakSliderStep(i32),
     Live(u64, live::Update),
     Preference(pages::Change),
@@ -140,6 +144,7 @@ pub struct Viewer {
     renderer: Option<Renderer>,
     panel: ElementRef<SwapChainPanel>,
     canvas: ElementRef<Border>,
+    inspector_toggle: ElementRef<ToggleButton>,
     settings_switches: pages::Switches,
     binding: Option<SwapChainPanelBinding>,
     _observation: Option<ElementObservation>,
@@ -189,6 +194,7 @@ pub struct Viewer {
     tab: usize,
     tools: analysis::Tools,
     chrome: chrome::Chrome,
+    panels: panels::Panels,
     crop: Option<crop::Crop>,
     file_actions: actions::FileActions,
     error: Option<String>,
@@ -279,7 +285,8 @@ impl Viewer {
         if width <= 0.0 || height <= 0.0 || scale_x <= 0.0 || scale_y <= 0.0 {
             return Ok(());
         }
-        if self.viewport != (width, height) || self.viewport_scale != (scale_x, scale_y) {
+        let resized = self.viewport != (width, height) || self.viewport_scale != (scale_x, scale_y);
+        if resized {
             self.finish_zoom();
         }
         self.viewport = (width, height);
@@ -291,6 +298,9 @@ impl Viewer {
         }
         let renderer = self.renderer.as_mut().unwrap();
         renderer.set_panel(self.viewport, scale_x, scale_y)?;
+        if resized && matches!(self.magnification, Zoom::Fit | Zoom::Fill) {
+            renderer.center();
+        }
         if self.binding != Some(binding) {
             let sender = ctx.sender();
             if !self
@@ -569,6 +579,7 @@ impl Viewer {
         }
         match message {
             Message::ZoomFrame => self.zoom_frame(ctx)?,
+            Message::PanelFrame => self.panel_tick(),
             Message::ZoomSlider(_) | Message::ZoomSliderStep(_)
                 if self.crop.is_some() || self.page != Page::Image || self.file_actions.modal() => {
             }
@@ -1112,13 +1123,31 @@ impl Viewer {
                         }
                         _ = self.canvas.request_focus();
                     }
-                    Action::Inspector | Action::Analysis if !self.chrome.fullscreen() => {
-                        let show = matches!(action, Action::Analysis) || !self.inspector_visible();
+                    Action::Inspector
+                    | Action::InspectorChecked(_)
+                    | Action::CloseInspector
+                    | Action::Analysis
+                        if !self.chrome.fullscreen() =>
+                    {
+                        let show = match action {
+                            Action::InspectorChecked(checked) => {
+                                if checked == self.inspector_visible() {
+                                    return Ok(());
+                                }
+                                checked
+                            }
+                            Action::CloseInspector => false,
+                            Action::Analysis => true,
+                            _ => !self.inspector_visible(),
+                        };
                         if matches!(action, Action::Analysis) {
                             self.tab = 1;
                         }
                         self.chrome.set_inspector(&mut self.controls.prefs, show);
-                        if !show {
+                        if !show
+                            && !(matches!(action, Action::CloseInspector)
+                                && self.inspector_toggle.request_focus())
+                        {
                             _ = self.canvas.request_focus();
                         }
                     }
@@ -1347,6 +1376,7 @@ impl Component for Viewer {
     }
 
     fn update(&mut self, message: Message, ctx: &ComponentContext<Self>) {
+        let previous_layout = self.panel_layout();
         if let Err(message) = self.handle(message, ctx) {
             if !self.loading {
                 self.explicit = self.active_explicit.clone();
@@ -1358,6 +1388,7 @@ impl Component for Viewer {
         if self.current.is_some() || self.error.is_some() {
             self.opening_at_launch = false;
         }
+        self.sync_panels(previous_layout, ctx);
         self.sync_fit(ctx);
         self.sync_analysis(ctx);
         if self.inspector_visible()
@@ -1495,52 +1526,58 @@ impl Component for Viewer {
         let scene = self
             .navigation
             .overlay(canvas, ctx, viewing && self.crop.is_none());
-        let mut content = vec![if viewing && loaded && self.crop.is_none() {
+        let scene = if viewing && loaded && self.crop.is_none() {
             scene.menu(self.context_menu(ctx))
         } else {
             scene
-        }];
+        };
+        // Inserting or removing the inspector must not recycle its Border as
+        // the toolbar, nor recreate a focused control in a neighbouring layer.
+        let mut content = vec![keyed("canvas", scene)];
         if !viewing {
-            content.push(self.page_view(ctx));
+            content.push(keyed("page", self.page_view(ctx)));
         } else if let Some(crop) = &self.crop {
-            content.push(crop.overlay(ctx, self.viewport));
-            content.push(crop.panel(ctx, self));
-            content.push(self.toolbar(ctx));
+            content.push(keyed("crop", crop.overlay(ctx, self.viewport)));
+            content.push(keyed("crop-tools", crop.panel(ctx, self)));
+            content.push(keyed("toolbar", self.toolbar(ctx)));
         } else if self.opening_at_launch {
             // With a file argument, the empty inspector and zoom menu would
             // be replaced as soon as the first image arrives. Reserve their
             // space so the swap chain is already sized for the image.
             if self.inspector_visible() && self.chrome.wide() {
-                content.push(
-                    Border::new()
-                        .grid_column(1)
-                        .width(chrome::INSPECTOR_WIDTH)
-                        .into(),
-                );
+                content.push(keyed(
+                    "inspector-space",
+                    Border::new().grid_column(1).width(chrome::INSPECTOR_WIDTH),
+                ));
             }
-            content.push(Border::new().grid_row(2).height(44.).into());
+            content.push(keyed(
+                "toolbar-space",
+                Border::new().grid_row(2).height(44.),
+            ));
         } else {
             if loaded {
                 if let Some(overlay) = self.live_overlay(ctx) {
-                    content.push(overlay);
+                    content.push(keyed("live", overlay));
                 }
                 if !self.live.active()
                     && let Some(position) = self.tools.split
                 {
-                    content.push(self.divider(ctx, position));
+                    content.push(keyed("divider", self.divider(ctx, position)));
                 }
                 if self.strip_visible() {
-                    content.push(self.strip.view(ctx));
+                    content.push(keyed("filmstrip", self.strip.view(ctx)));
                 }
             }
-            if self.inspector_visible() {
-                content.push(self.inspector(ctx));
+            if self.inspector_mounted() {
+                content.push(keyed("inspector", self.inspector(ctx)));
             }
-            if !self.chrome.fullscreen() || self.navigation.visible {
-                content.push(self.toolbar(ctx));
+            if self.toolbar_mounted() {
+                content.push(keyed("toolbar", self.toolbar(ctx)));
             }
         }
-        content.extend(self.export_overlay(ctx));
+        if let Some(overlay) = self.export_overlay(ctx) {
+            content.push(keyed("export", overlay));
+        }
         let key_sender = ctx.sender();
         let modal = self.file_actions.modal_guard.clone();
         let pending = self.pending_key.clone();
@@ -1585,7 +1622,7 @@ impl Component for Viewer {
                 Grid::new()
                     .columns([GridLength::STAR, GridLength::Auto])
                     .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
-                    .children(content),
+                    .keyed_children(content),
             );
         Border::new()
             .on_preview_key_down(keys)

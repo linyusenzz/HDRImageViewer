@@ -527,10 +527,18 @@ impl Renderer {
 
     pub fn set_panel(&mut self, logical: (f64, f64), x: f32, y: f32) -> Result<(), String> {
         let pixels = (logical.0 * x as f64, logical.1 * y as f64);
+        let old = self.size;
         self.resize(
             pixels.0.round_ties_even().max(1.) as u32,
             pixels.1.round_ties_even().max(1.) as u32,
         )?;
+        if self.size != old {
+            // Pan is stored as a fraction of the viewport. Preserve its physical
+            // displacement at manual zoom, including fractional DPI rounding.
+            // draw() will still clamp it if the new viewport reaches an edge.
+            self.pan.0 *= old.0 as f32 / self.size.0 as f32;
+            self.pan.1 *= old.1 as f32 / self.size.1 as f32;
+        }
         self.set_scale(x, y)?;
         self.panel_pixels = pixels;
         Ok(())

@@ -43,6 +43,25 @@ impl Viewer {
             WindowTheme::System => self.scheme == ColorScheme::Light,
         }
     }
+    // WinUI's LayerFillColorDefault and LayerOnMicaBaseAltFillColorDefault
+    // are not exposed by Reactor's ThemeBrush. Keep the theme alpha too:
+    // a narrow inspector and the immersive toolbar sit above the photo.
+    pub(super) fn layer_fill(&self) -> Color {
+        if self.light() {
+            Color::argb(0x80, 255, 255, 255)
+        } else {
+            Color::argb(0x4c, 58, 58, 58)
+        }
+    }
+
+    pub(super) fn inspector_fill(&self) -> Color {
+        if self.light() {
+            Color::argb(0xb3, 255, 255, 255)
+        } else {
+            Color::argb(0x73, 58, 58, 58)
+        }
+    }
+
     pub(super) fn panel_color(&self) -> Color {
         if self.light() {
             Color::argb(253, 247, 247, 247)
