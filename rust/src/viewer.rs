@@ -94,6 +94,8 @@ pub enum Action {
 pub enum Message {
     Shortcut(Action, Arc<AtomicBool>),
     ZoomSliderStep(i32),
+    ZoomSlider(f32),
+    ZoomFrame,
     PeakSliderStep(i32),
     Live(u64, live::Update),
     Preference(pages::Change),
@@ -195,6 +197,8 @@ pub struct Viewer {
     pending: Option<PathBuf>,
     steps: i32,
     magnification: Zoom,
+    zoom_motion: Option<zoom::Motion>,
+    motion_settings: Option<windows::UI::ViewManagement::UISettings>,
     contacts: gesture::Contacts,
 }
 
@@ -274,6 +278,9 @@ impl Viewer {
         };
         if width <= 0.0 || height <= 0.0 || scale_x <= 0.0 || scale_y <= 0.0 {
             return Ok(());
+        }
+        if self.viewport != (width, height) || self.viewport_scale != (scale_x, scale_y) {
+            self.finish_zoom();
         }
         self.viewport = (width, height);
         self.viewport_scale = (scale_x, scale_y);
@@ -462,6 +469,7 @@ impl Viewer {
         let old = self.current.replace(key);
         self.validate_crop_mode();
         self.tools.clear_probe();
+        self.zoom_motion = None;
         self.magnification = Zoom::Fit;
         self.contacts = Default::default();
         _ = self.canvas.request_focus();
@@ -560,12 +568,17 @@ impl Viewer {
             return Ok(());
         }
         match message {
+            Message::ZoomFrame => self.zoom_frame(ctx)?,
+            Message::ZoomSlider(_) | Message::ZoomSliderStep(_)
+                if self.crop.is_some() || self.page != Page::Image || self.file_actions.modal() => {
+            }
+            Message::ZoomSlider(value) => self.slide_zoom(value)?,
             // Read the current value on dispatch so key repeats accumulate.
             Message::ZoomSliderStep(delta) => {
                 let percent = self.zoom_percent().clamp(1., 800.);
                 let next = (percent + delta as f64).clamp(1., 800.);
                 if next != percent {
-                    self.change_zoom(Action::Scale(Zoom::Pixels(next as f32 / 100.)))?;
+                    self.slide_zoom(next as f32 / 100.)?;
                 }
             }
             Message::PeakSliderStep(delta) => {
@@ -723,7 +736,7 @@ impl Viewer {
                     .navigation
                     .wheel(delta, ctrl, self.controls.prefs.wheel_zoom)
                 {
-                    navigation::Wheel::Zoom => self.wheel_zoom(delta, point)?,
+                    navigation::Wheel::Zoom => self.wheel_zoom(ctx, delta, point)?,
                     navigation::Wheel::Step(steps) => {
                         self.handle(Message::Action(Action::Step(steps)), ctx)?
                     }
@@ -1078,7 +1091,7 @@ impl Viewer {
                 }
             }
             Message::Action(action @ (Action::Zoom(_) | Action::Scale(_))) => {
-                self.change_zoom(action)?
+                self.change_zoom(ctx, action)?
             }
             Message::Action(action) => {
                 let previous = self.controls;

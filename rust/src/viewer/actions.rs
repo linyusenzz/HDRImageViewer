@@ -775,6 +775,7 @@ impl Viewer {
         }
         self.queue.clear();
         self.live.reset();
+        self.zoom_motion = None;
         self.current = None;
         self.strip.select(files::Album::default(), None, false);
         self.navigation.update(ctx, [false; 2]);

@@ -382,6 +382,7 @@ impl Crop {
 
 impl Viewer {
     pub(super) fn toggle_crop(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        self.finish_zoom();
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };

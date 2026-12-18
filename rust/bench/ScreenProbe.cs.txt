@@ -177,6 +177,93 @@ public static class ViewerProbe
             throw new Exception("Keyboard focus left the foreground test viewer");
     }
 
+    public struct ZoomEdge
+    {
+        public double TimeMs;
+        public int OffsetPx;
+    }
+
+    // Observe the right edge of a centred, opaque 640 x 320 red rectangle.
+    // Capture one scanline per poll so an update cannot split the sample.
+    public static ZoomEdge[] ZoomMotion(Process process, int centerX, int centerY, bool zoomIn)
+    {
+        const int left = 305, width = 110;
+        int x = centerX + left;
+        var samples = new System.Collections.Generic.List<ZoomEdge>(64);
+        if (timeBeginPeriod(1) != 0) throw new Exception("Cannot request 1 ms polling");
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        var dc = GetDC(IntPtr.Zero);
+        var line = CreateCompatibleDC(dc);
+        var bitmap = CreateCompatibleBitmap(dc, width, 1);
+        var saved = SelectObject(line, bitmap);
+        try
+        {
+            if (dc == IntPtr.Zero || saved == IntPtr.Zero || saved == (IntPtr)(-1))
+                throw new Exception("Cannot allocate edge probe");
+            void CheckPoint(int pos)
+            {
+                var hit = WindowFromPoint(((long)centerY << 32) | (uint)pos);
+                if (GetWindowThreadProcessId(hit, out int owner) == 0 || owner != process.Id)
+                    throw new Exception("Zoom edge obscured");
+            }
+            int Edge()
+            {
+                CheckZoomFocus(process);
+                CheckPoint(x);
+                CheckPoint(x + width - 1);
+                if (!BitBlt(line, 0, 0, width, 1, dc, x, centerY, 0x00CC0020))
+                    throw new Exception("Cannot sample zoom edge");
+                int n = 0;
+                for (int i = 0; i < width; i++)
+                {
+                    uint c = GetPixel(line, i, 0);
+                    if (c == uint.MaxValue) throw new Exception("Unreadable zoom edge");
+                    if ((int)(c & 255) - Math.Max((int)(c >> 8 & 255), (int)(c >> 16 & 255)) <= 60)
+                        continue;
+                    if (n != i) throw new Exception("Discontinuous zoom sample");
+                    n++;
+                }
+                if (n == 0 || n == width) throw new Exception("Zoom edge outside sample");
+                return left + n;
+            }
+            int initial = Edge();
+            if (Math.Abs(initial - (zoomIn ? 320 : 400)) > 1)
+                throw new Exception($"Unexpected starting edge at +{initial} px");
+            samples.Add(new ZoomEdge { OffsetPx = initial });
+            ushort key = (ushort)(zoomIn ? 0xbb : 0xbd);
+            Input[] press = {
+                new Input { Type = 1, Key = new Keyboard { Key = key } },
+                new Input { Type = 1, Key = new Keyboard { Key = key, Flags = 2 } }
+            };
+            foreach (int vk in new[] { 1, 2, 0x10, 0x11, 0x12, 0x5b, 0x5c, 0xbb, 0xbd })
+                if (GetAsyncKeyState(vk) < 0) throw new Exception("Keyboard or pointer busy");
+            CheckZoomFocus(process);
+            long start = Stopwatch.GetTimestamp();
+            if (SendInput(2, press, Marshal.SizeOf<Input>()) != 2)
+                throw new Exception("Cannot send zoom key");
+            do
+            {
+                int edge = Edge();
+                double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                if (samples[^1].OffsetPx != edge)
+                    samples.Add(new ZoomEdge { TimeMs = elapsed, OffsetPx = edge });
+                if (elapsed >= 2000 || (elapsed >= 450 && elapsed - samples[^1].TimeMs >= 120 &&
+                    Math.Abs(edge - (zoomIn ? 400 : 320)) <= 1)) break;
+                Thread.Sleep(1);
+            } while (true);
+            return samples.ToArray();
+        }
+        finally
+        {
+            if (saved != IntPtr.Zero && saved != (IntPtr)(-1)) SelectObject(line, saved);
+            DeleteObject(bitmap);
+            DeleteDC(line);
+            ReleaseDC(IntPtr.Zero, dc);
+            SetThreadDpiAwarenessContext(old);
+            timeEndPeriod(1);
+        }
+    }
+
     public static double[] ZoomTimings(Process process, int rounds, int dwellMs)
     {
         static Input Key(ushort code, bool up) => new Input {

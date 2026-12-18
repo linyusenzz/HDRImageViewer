@@ -106,6 +106,7 @@ impl Viewer {
         if self.current.is_none() || self.viewport.0 <= 0. || self.viewport.1 <= 0. {
             return Ok(());
         }
+        self.interrupt_zoom();
         if let Some(scale) = motion.scale {
             self.zoom_around(scale as f32, motion.from, motion.to)?;
         } else if self.zoom() > 1.

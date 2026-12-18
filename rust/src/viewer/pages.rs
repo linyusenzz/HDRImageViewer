@@ -58,6 +58,7 @@ impl Viewer {
         if self.chrome.fullscreen() || self.file_actions.modal() || self.page == page {
             return Ok(());
         }
+        self.finish_zoom();
         self.page = page;
         self.contacts = Default::default();
         self.navigation.reset_wheel();

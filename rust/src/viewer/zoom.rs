@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows::{
     Win32::Globalization::{GetLocaleInfoEx, LOCALE_SDECIMAL},
     core::PCWSTR,
@@ -65,6 +66,71 @@ impl Zoom {
     }
 }
 
+// Match Presentation/ViewerMotion.cs. Elapsed time, rather than a frame
+// count, determines the position on displays with different refresh rates.
+const ZOOM_DURATION: Duration = Duration::from_millis(140);
+const FRAME_DELAY: Duration = Duration::from_millis(8);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pose {
+    scale: f32,
+    pan: (f32, f32),
+}
+
+impl Pose {
+    fn anchored(self, scale: f32, point: (f32, f32)) -> Self {
+        let ratio = scale / self.scale;
+        let axis = |pan, anchor| pan * ratio + anchor * (1. - ratio);
+        Self {
+            scale,
+            pan: (axis(self.pan.0, point.0), axis(self.pan.1, point.1)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Transition {
+    start: Instant,
+    from: Pose,
+    to: Pose,
+}
+
+impl Transition {
+    fn sample(self, now: Instant) -> Pose {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed >= ZOOM_DURATION {
+            return self.to;
+        }
+        let remaining = 1. - elapsed.as_secs_f32() / ZOOM_DURATION.as_secs_f32();
+        let t = 1. - remaining.powi(3);
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        Pose {
+            scale: lerp(self.from.scale, self.to.scale),
+            pan: (
+                lerp(self.from.pan.0, self.to.pan.0),
+                lerp(self.from.pan.1, self.to.pan.1),
+            ),
+        }
+    }
+
+    fn retarget(&mut self, now: Instant, to: Pose) {
+        if self.to != to {
+            *self = Self {
+                start: now,
+                from: self.sample(now),
+                to,
+            };
+        }
+    }
+}
+
+pub(super) struct Motion {
+    path: Transition,
+    first_presentation: Instant,
+    displayed: f32,
+    tick: ComponentTimer,
+}
+
 impl Viewer {
     fn scales(&self) -> (f32, f32) {
         self.renderer
@@ -73,17 +139,147 @@ impl Viewer {
             .unwrap_or((1., 1.))
     }
 
+    // Keep the destination in magnification so rapid input accumulates
+    // against it. Rendering, analysis, panning and the slider see this frame.
     pub(super) fn zoom(&self) -> f32 {
         let scales = self.scales();
-        self.magnification.scale(scales) / scales.0
+        self.zoom_motion.as_ref().map_or_else(
+            || self.magnification.scale(scales),
+            |motion| motion.displayed,
+        ) / scales.0
     }
 
-    pub(super) fn change_zoom(&mut self, action: Action) -> Result<(), String> {
+    fn animations_enabled(&mut self) -> bool {
+        if self.motion_settings.is_none() {
+            self.motion_settings = windows::UI::ViewManagement::UISettings::new().ok();
+        }
+        self.motion_settings
+            .as_ref()
+            .is_some_and(|settings| settings.AnimationsEnabled().unwrap_or(false))
+    }
+
+    pub(super) fn finish_zoom(&mut self) {
+        if let Some(motion) = self.zoom_motion.take()
+            && let Some(renderer) = &mut self.renderer
+        {
+            renderer.set_pan(motion.path.to.pan);
+        }
+    }
+
+    // A pinch or drag takes over from the image actually under the fingers.
+    pub(super) fn interrupt_zoom(&mut self) {
+        if let Some(motion) = self.zoom_motion.take() {
+            self.magnification = Zoom::Pixels(motion.displayed);
+        }
+    }
+
+    pub(super) fn zoom_frame(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        let Some(mut motion) = self.zoom_motion.take() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let frame = if self.animations_enabled() && self.page == Page::Image {
+            motion.path.sample(now.max(motion.first_presentation))
+        } else {
+            motion.path.to
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_pan(frame.pan);
+        }
+        if frame != motion.path.to {
+            motion.displayed = frame.scale;
+            motion.tick = ctx.set_timeout(FRAME_DELAY, Message::ZoomFrame);
+            self.zoom_motion = Some(motion);
+        }
+        self.draw()
+    }
+
+    fn set_zoom_target(
+        &mut self,
+        ctx: Option<&ComponentContext<Self>>,
+        next: Zoom,
+        anchor: (f32, f32),
+    ) -> Result<(), String> {
+        let scales = self.scales();
+        let now = Instant::now();
+        let Some(renderer) = &self.renderer else {
+            return Ok(());
+        };
+        let from = Pose {
+            scale: self
+                .zoom_motion
+                .as_ref()
+                .map_or_else(|| self.magnification.scale(scales), |m| m.displayed),
+            pan: renderer.pan(),
+        };
+        let scale = next.scale(scales);
+        let to = match next {
+            Zoom::Fit | Zoom::Fill => Pose {
+                scale,
+                pan: (0., 0.),
+            },
+            Zoom::Pixels(_) => from.anchored(scale, anchor),
+        };
+        if ctx.is_some() && self.zoom_motion.as_ref().is_some_and(|m| m.path.to == to) {
+            self.magnification = next;
+            return Ok(());
+        }
+        // Intermediate scales of a compacted image would require another
+        // decode. Keep its two exact cached views available even on a locked file.
+        let immediate = renderer.has_fit_frame() || self.loading || self.live.active();
+        self.magnification = next;
+        self.error = None;
+        if let Some(ctx) = ctx
+            && from != to
+            && !immediate
+            && self.animations_enabled()
+        {
+            if let Some(motion) = &mut self.zoom_motion {
+                // Never postpone the pending frame during a burst of wheel input.
+                // Coalesce any inputs that arrived before the first
+                // presentation at the same instant, without rewinding it.
+                motion.path.retarget(now.max(motion.first_presentation), to);
+                return Ok(());
+            }
+            // Submit the first visible step for the upcoming presentation
+            // without waiting for a dispatcher timer to give input feedback.
+            let path = Transition {
+                start: now,
+                from,
+                to,
+            };
+            let first_presentation = now + FRAME_DELAY;
+            let first = path.sample(first_presentation);
+            self.renderer.as_mut().unwrap().set_pan(first.pan);
+            self.zoom_motion = Some(Motion {
+                path,
+                first_presentation,
+                displayed: first.scale,
+                tick: ctx.set_timeout(FRAME_DELAY, Message::ZoomFrame),
+            });
+            return self.draw();
+        }
+        self.zoom_motion = None;
+        self.renderer.as_mut().unwrap().set_pan(to.pan);
+        self.draw()
+    }
+
+    pub(super) fn slide_zoom(&mut self, value: f32) -> Result<(), String> {
         if self.current.is_none() {
             return Ok(());
         }
-        let scales = self.scales();
-        let before = self.magnification.scale(scales);
+        self.set_zoom_target(None, Zoom::Pixels(value), (0., 0.))
+    }
+
+    pub(super) fn change_zoom(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        action: Action,
+    ) -> Result<(), String> {
+        if self.current.is_none() {
+            return Ok(());
+        }
+        let before = self.magnification.scale(self.scales());
         let next = match action {
             Action::Zoom(delta) => self.magnification.adjusted(before, 1.25f32.powi(delta)),
             Action::Scale(mode) => mode,
@@ -92,21 +288,27 @@ impl Viewer {
         if matches!(action, Action::Zoom(_)) && next == self.magnification {
             return Ok(());
         }
-        let after = next.scale(scales);
-        self.magnification = next;
-        self.error = None;
-        if let Some(renderer) = &mut self.renderer {
-            if matches!(action, Action::Scale(Zoom::Fit | Zoom::Fill)) {
-                renderer.center();
-            } else {
-                renderer.scale_pan(after / before);
-            }
-        }
-        self.draw()
+        self.set_zoom_target(Some(ctx), next, (0., 0.))
     }
 
-    pub(super) fn wheel_zoom(&mut self, delta: i32, point: (f64, f64)) -> Result<(), String> {
-        self.zoom_around(1.06f32.powf(delta as f32 / 120.), point, point)
+    pub(super) fn wheel_zoom(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        delta: i32,
+        point: (f64, f64),
+    ) -> Result<(), String> {
+        let before = self.magnification.scale(self.scales());
+        let next = self
+            .magnification
+            .adjusted(before, 1.06f32.powf(delta as f32 / 120.));
+        if next == self.magnification {
+            return Ok(());
+        }
+        let anchor = (
+            (point.0 / self.viewport.0) as f32 - 0.5,
+            (point.1 / self.viewport.1) as f32 - 0.5,
+        );
+        self.set_zoom_target(Some(ctx), next, anchor)
     }
 
     pub(super) fn zoom_around(
@@ -140,6 +342,9 @@ impl Viewer {
     }
 
     pub(super) fn zoom_percent(&self) -> f64 {
+        if let Some(motion) = &self.zoom_motion {
+            return f64::from(motion.displayed * 100.);
+        }
         let scale = self.magnification.scale(self.scales());
         if self.magnification == Zoom::Fit {
             self.renderer
@@ -236,9 +441,9 @@ impl Viewer {
                         .vertical_alignment(VerticalAlignment::Center)
                         .automation_id("ZoomSlider")
                         .automation_name(tr!(ZoomPercent))
-                        .on_value_changed(ctx.callback(|v: f64| {
-                            Message::Action(Action::Scale(Zoom::Pixels(v as f32 / 100.)))
-                        })),
+                        .on_value_changed(
+                            ctx.callback(|v: f64| Message::ZoomSlider(v as f32 / 100.)),
+                        ),
                 )
                 .into(),
             );
@@ -275,6 +480,61 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_matches_release_curve_and_does_not_restart_for_the_same_target() {
+        let start = Instant::now();
+        let from = Pose {
+            scale: 1.,
+            pan: (0., 0.),
+        };
+        let to = from.anchored(4., (0., 0.));
+        let mut motion = Transition { start, from, to };
+        assert_eq!(motion.sample(start), from);
+        assert_eq!(
+            motion.sample(start + Duration::from_millis(70)).scale,
+            3.625
+        );
+        motion.retarget(start + Duration::from_millis(100), to);
+        assert_eq!(motion.sample(start + ZOOM_DURATION), to);
+        assert_eq!(motion.sample(start + Duration::from_millis(800)), to);
+        let first = motion.sample(start + FRAME_DELAY);
+        motion.retarget(start + FRAME_DELAY, from);
+        motion.retarget(start + FRAME_DELAY, to);
+        assert_eq!(motion.from, first);
+    }
+
+    #[test]
+    fn wheel_retargets_without_jumps_or_cursor_drift_and_reverses() {
+        let start = Instant::now();
+        let cursor = (0.23, -0.31);
+        let from = Pose {
+            scale: 1.,
+            pan: (-0.02, 0.04),
+        };
+        let mut motion = Transition {
+            start,
+            from,
+            to: from.anchored(2., cursor),
+        };
+        let mut previous = from;
+        for n in 1..=16 {
+            let at = start + Duration::from_millis(8 * n);
+            let current = motion.sample(at);
+            assert!(current.scale > previous.scale);
+            motion.retarget(at, current.anchored(2. + n as f32 / 16., cursor));
+            assert_eq!(motion.sample(at), current);
+            let expected = from.anchored(current.scale, cursor);
+            assert!((current.pan.0 - expected.pan.0).abs() < 1e-6);
+            assert!((current.pan.1 - expected.pan.1).abs() < 1e-6);
+            previous = current;
+        }
+        let reverse = start + Duration::from_millis(128);
+        motion.retarget(reverse, from);
+        assert_eq!(motion.sample(reverse), previous);
+        assert!(motion.sample(reverse + Duration::from_millis(16)).scale < previous.scale);
+        assert_eq!(motion.sample(reverse + ZOOM_DURATION), from);
+    }
 
     #[test]
     fn fit_and_fill_outside_manual_limits_never_reverse_zoom() {

@@ -29,6 +29,7 @@ impl Viewer {
     pub(super) fn can_cache_current(&self) -> bool {
         self.page == Page::Image
             && self.magnification == Zoom::Fit
+            && self.zoom_motion.is_none()
             && self.crop.is_none()
             && !self.analysis_visible()
             && !self.tools.heatmap
