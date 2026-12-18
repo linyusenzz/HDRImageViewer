@@ -533,6 +533,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files and D3D11"]
+    fn prefetch_gain_planes_fit_at_the_exact_uploaded_cost() {
+        let dir = PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
+        let renderer = Renderer::new(1, 1).unwrap();
+        let device = renderer.uploader();
+        for name in [
+            "gainmap-Rgb.avif",
+            "gainmap-Monochrome.heic",
+            "ultrahdr-Rgb.jpg",
+            "alternate.jpg",
+        ] {
+            let key = Key::read(dir.join(name)).unwrap();
+            let load = |limit: Option<u64>| {
+                key.prepare(&device, limit.map(|n| (n, true)), || false)
+                    .unwrap()
+            };
+            let full = renderer.finish(*load(None).ready().unwrap());
+            assert!(full.has_gain());
+            let required = full.bytes;
+            assert!(
+                matches!(load(Some(required - 1)), Load::OverBudget(n) if n == required),
+                "{name}"
+            );
+            let admitted = renderer.finish(*load(Some(required)).ready().unwrap());
+            assert_eq!(admitted.bytes, required, "{name}");
+            assert!(admitted.has_gain());
+        }
+    }
+
+    #[test]
     fn prefetch_skips_over_budget_but_foreground_can_still_open() {
         let path = std::env::temp_dir().join(format!("hdr-cache-test-{}.hdr", std::process::id()));
         std::fs::write(

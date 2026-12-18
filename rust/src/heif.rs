@@ -1,6 +1,6 @@
 //! libheif 1.23 primary images and ISO gain maps. The decoder owns the pixels until
 //! D3D11 has consumed the initial texture data. No full-size CPU copy is made.
-use crate::decode::{Image, Pixels};
+use crate::decode::{Image, Load, Origin, Pixels, plane_size};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     path::Path,
@@ -171,14 +171,17 @@ fn dimensions(w: i32, h: i32, pixel_size: usize, stride: usize) -> Result<(), St
 
 #[cfg(test)]
 pub fn decode(path: &Path) -> Result<Image, String> {
-    read(path, None, &mut crate::decode::Origin::default())
+    read(path, None, &mut Origin::default(), None)?
+        .ready()
+        .ok_or_else(|| tr!(LoadingCancelled).into())
 }
 
 pub fn decode_for_view(
     path: &Path,
     input: std::io::BufReader<std::fs::File>,
-    origin: &mut crate::decode::Origin,
-) -> Result<Image, String> {
+    origin: &mut Origin,
+    limit: Option<u64>,
+) -> Result<Load<Image>, String> {
     use std::io::Read;
     // Reuse the probe handle for small stills. Keep large and motion-photo
     // containers on libheif's seekable path instead of reading the whole file.
@@ -192,17 +195,18 @@ pub fn decode_for_view(
         if bytes.len() != len as usize {
             return Err(tr!(FileChanged).into());
         }
-        return read(path, Some(bytes), origin);
+        return read(path, Some(bytes), origin, limit);
     }
     drop(input);
-    read(path, None, origin)
+    read(path, None, origin, limit)
 }
 
 fn read(
     path: &Path,
     bytes: Option<Vec<u8>>,
-    origin: &mut crate::decode::Origin,
-) -> Result<Image, String> {
+    origin: &mut Origin,
+    limit: Option<u64>,
+) -> Result<Load<Image>, String> {
     let api = Api::get()?;
     let input = bytes.map(Arc::new);
     // SAFETY: the input outlives the local context on every error path.
@@ -229,12 +233,15 @@ fn read(
         let mut raw = ptr::null_mut();
         (api.heif_context_get_primary_image_handle)(context.0, &mut raw).check()?;
         let handle = Owned::new(raw, api.heif_image_handle_release)?;
-        let primary = decode_plane(api, handle, &input)?;
+        let primary = match decode_plane(api, handle, &input, limit)? {
+            Load::Ready(image) => image,
+            skipped => return Ok(skipped),
+        };
         let Pixels::Heif(base) = &primary.pixels else {
             unreachable!()
         };
         let id = (api.heif_image_handle_get_item_id)(base.handle.0);
-        *origin = crate::decode::Origin::Heif {
+        *origin = Origin::Heif {
             primary: id,
             nclx: base.nclx,
             map: None,
@@ -244,7 +251,7 @@ fn read(
             && !base.hlg
             && let Some((map, mut meta, map_id, tmap)) = decode_map(api, &context, base, path)
         {
-            *origin = crate::decode::Origin::Heif {
+            *origin = Origin::Heif {
                 primary: id,
                 nclx: base.nclx,
                 map: Some(map_id),
@@ -258,9 +265,9 @@ fn read(
                 0.0
             };
             meta.rec709 = base.rec709;
-            return Ok(crate::gain::Pair::combine(primary, map, meta));
+            return Ok(Load::Ready(crate::gain::Pair::combine(primary, map, meta)));
         }
-        Ok(primary)
+        Ok(Load::Ready(primary))
     }
 }
 
@@ -278,7 +285,7 @@ fn decode_map(
             let mut raw = ptr::null_mut();
             if (api.heif_context_get_image_handle)(context.0, id, &mut raw).code == 0
                 && let Ok(aux) = Owned::new(raw, api.heif_image_handle_release)
-                && let Ok(map) = decode_plane(api, aux, &base.input)
+                && let Ok(Load::Ready(map)) = decode_plane(api, aux, &base.input, None)
             {
                 if !meta.use_base
                     && let Some(gamut) = properties::alternate(path, item)
@@ -317,7 +324,7 @@ fn decode_map(
                     .or_else(|| apple_headroom(api, &aux))
                     .unwrap_or(8.0);
                 return Some((
-                    decode_plane(api, aux, &base.input).ok()?,
+                    decode_plane(api, aux, &base.input, None).ok()?.ready()?,
                     crate::apple::metadata(ratio),
                     id,
                     None,
@@ -421,7 +428,12 @@ fn tmap(api: &Api, context: &Owned, primary: &Owned) -> Option<(u32, u32, crate:
     None
 }
 
-fn decode_plane(api: &Api, handle: Owned, input: &Option<Arc<Vec<u8>>>) -> Result<Image, String> {
+fn decode_plane(
+    api: &Api,
+    handle: Owned,
+    input: &Option<Arc<Vec<u8>>>,
+    limit: Option<u64>,
+) -> Result<Load<Image>, String> {
     // SAFETY: the handle remains live through destruction of its decoded image.
     unsafe {
         let depth = (api.heif_image_handle_get_luma_bits_per_pixel)(handle.0);
@@ -433,6 +445,14 @@ fn decode_plane(api: &Api, handle: Owned, input: &Option<Arc<Vec<u8>>>) -> Resul
         let w = (api.heif_image_handle_get_width)(handle.0);
         let h = (api.heif_image_handle_get_height)(handle.0);
         dimensions(w, h, size, w.max(0) as usize * size)?;
+        // Use the declared primary only for speculative admission. The
+        // cache checks the actual decoded dimensions and any map together.
+        if let Some(available) = limit {
+            let bytes = plane_size(w as u32, h as u32, size as u64, false);
+            if bytes > available {
+                return Ok(Load::OverBudget(bytes));
+            }
+        }
 
         let mut raw = ptr::null_mut();
         (api.heif_decode_image)(handle.0, &mut raw, RGB, chroma, ptr::null_mut()).check()?;
@@ -490,11 +510,11 @@ fn decode_plane(api: &Api, handle: Owned, input: &Option<Arc<Vec<u8>>>) -> Resul
             p3: primaries == 12,
             bt709: primaries == 1,
         };
-        Ok(Image {
+        Ok(Load::Ready(Image {
             width: plane.width(),
             height: plane.height(),
             pixels: Pixels::Heif(plane),
-        })
+        }))
     }
 }
 
@@ -564,6 +584,40 @@ mod tests {
 
     #[test]
     #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
+    fn rejected_prefetch_never_decodes_the_primary_payload() {
+        let dir = Path::new(&std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
+        for name in ["codec-Pq.avif", "codec-Hlg.heic"] {
+            let path = dir.join(name);
+            let required = decode(&path).unwrap().texture_bytes();
+            // Leave all metadata, offsets and box lengths intact. A decoder
+            // that starts reading the compressed pixels will fail this test.
+            let mut bytes = std::fs::read(&path).unwrap();
+            let end = bytes.len() as u64;
+            let mut offset = 0;
+            loop {
+                let (kind, body) =
+                    crate::bmff::atom(&mut std::io::Cursor::new(&bytes), offset, end, true)
+                        .unwrap();
+                offset = body.end().unwrap();
+                if &kind == b"mdat" {
+                    bytes[body.start as usize..offset as usize].fill(0x80);
+                    break;
+                }
+            }
+            let damaged = |limit| read(&path, Some(bytes.clone()), &mut Origin::default(), limit);
+            assert!(
+                matches!(
+                    damaged(Some(required - 1)), Ok(Load::OverBudget(n)) if n == required
+                ),
+                "{name}"
+            );
+            assert!(damaged(Some(required)).is_err(), "{name}");
+            assert!(damaged(None).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
     fn overlapping_decodes_keep_native_accounting_and_input_alive() {
         let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap())
             .join("codecs");
@@ -593,13 +647,19 @@ mod tests {
                 .check()
                 .unwrap();
             let handle = Owned::new(raw, api.heif_image_handle_release).unwrap();
-            decode_plane(api, handle, &input).unwrap();
+            assert!(matches!(
+                decode_plane(api, handle, &input, None),
+                Ok(Load::Ready(_))
+            ));
         }
         // Either plane can outlive the other, even on a different thread.
         for base_first in [false, true] {
             let bytes = std::fs::read(&gain).unwrap();
             let address = bytes.as_ptr();
-            let image = read(&gain, Some(bytes), &mut crate::decode::Origin::default()).unwrap();
+            let image = read(&gain, Some(bytes), &mut Origin::default(), None)
+                .unwrap()
+                .ready()
+                .unwrap();
             let Pixels::Gain(pair) = image.pixels else {
                 panic!("missing gain map")
             };
@@ -628,7 +688,10 @@ mod tests {
             let direct = decode(&path).unwrap();
             let image = std::thread::spawn(move || {
                 let data = std::fs::read(&path).unwrap();
-                read(&path, Some(data), &mut crate::decode::Origin::default()).unwrap()
+                read(&path, Some(data), &mut Origin::default(), None)
+                    .unwrap()
+                    .ready()
+                    .unwrap()
             })
             .join()
             .unwrap();

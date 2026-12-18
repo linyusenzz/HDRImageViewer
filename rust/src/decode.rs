@@ -115,7 +115,7 @@ impl Image {
     }
 }
 
-fn plane_size(width: u32, height: u32, bpp: u64, mips: bool) -> u64 {
+pub(crate) fn plane_size(width: u32, height: u32, bpp: u64, mips: bool) -> u64 {
     let side = width.max(height);
     if side > TEXTURE_SIDE {
         return strips(side)
@@ -175,7 +175,8 @@ pub fn load(path: &Path) -> Result<Image, String> {
 }
 
 // A speculative read can be skipped without treating a valid file as corrupt.
-// Preserve its full texture cost through decode and upload for later planning.
+// Preserve the known texture cost for later planning. A native primary
+// alone may exceed the budget before optional auxiliary planes are read.
 pub enum Load<T> {
     Ready(T),
     OverBudget(u64),
@@ -252,7 +253,12 @@ fn read_image(
     let image = match kind {
         Container::Jxl => crate::jxl::decode_for_view(input, scratch, origin)?,
         Container::Exr => crate::exr::read(path, input, max_side)?,
-        Container::Avif | Container::Heif => crate::heif::decode_for_view(path, input, origin)?,
+        Container::Avif | Container::Heif => {
+            return Ok((
+                crate::heif::decode_for_view(path, input, origin, limit)?,
+                kind,
+            ));
+        }
         Container::Radiance => radiance::decode(input).map_err(|e| e.to_string())?,
         _ => {
             let loaded =
@@ -324,22 +330,24 @@ fn wic(
                 )
             };
             if let Ok(map) = read_gain() {
-                let base = copy_frame(
-                    &factory,
-                    &frame,
-                    if meta.base_gamut >= 3.0 || meta.rec709 {
-                        Output::Encoded8(Color {
-                            gamut: meta.base_gamut,
-                            transfer: if meta.rec709 { 1.0 } else { 0.0 },
-                            narrow: false,
-                        })
-                    } else {
-                        Output::Raw
-                    },
-                    orientation,
-                    scratch,
-                    None,
-                )?;
+                let output = if meta.base_gamut >= 3.0 || meta.rec709 {
+                    Output::Encoded8(Color {
+                        gamut: meta.base_gamut,
+                        transfer: if meta.rec709 { 1.0 } else { 0.0 },
+                        narrow: false,
+                    })
+                } else {
+                    Output::Raw
+                };
+                // Charge the pair only after validating the auxiliary image.
+                // An unreadable map falls back to the standalone primary.
+                if let Some(available) = limit {
+                    let bytes = output.texture_bytes(&frame)? + map.texture_bytes();
+                    if bytes > available {
+                        return Ok(Load::OverBudget(bytes));
+                    }
+                }
+                let base = copy_frame(&factory, &frame, output, orientation, scratch, None)?;
                 *origin = Origin::Wic {
                     orientation: tag,
                     icc: markers.is_some_and(|j| j.icc),
@@ -412,15 +420,7 @@ fn wic(
             jpeg: markers,
         };
         if let Some(available) = limit {
-            // Output is fixed now. Check before conversion or CopyPixels.
-            // EXIF can swap the axes, which leaves the mip and strip cost unchanged.
-            let (mut width, mut height) = (0, 0);
-            frame.GetSize(&mut width, &mut height)?;
-            let bpp = output.bytes_per_pixel();
-            pixel_count(width, height, bpp)
-                .map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?;
-            let mips = matches!(output, Output::Managed(_) | Output::Raw | Output::Linear);
-            let bytes = plane_size(width, height, bpp as u64, mips);
+            let bytes = output.texture_bytes(&frame)?;
             if bytes > available {
                 return Ok(Load::OverBudget(bytes));
             }
@@ -438,6 +438,17 @@ enum Output {
 }
 
 impl Output {
+    // Query before conversion or CopyPixels. An EXIF rotation swaps the
+    // axes but leaves the mip and strip cost unchanged.
+    fn texture_bytes(&self, frame: &IWICBitmapFrameDecode) -> WinResult<u64> {
+        let (mut width, mut height) = (0, 0);
+        unsafe { frame.GetSize(&mut width, &mut height)? };
+        let bpp = self.bytes_per_pixel();
+        pixel_count(width, height, bpp).map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?;
+        let mips = matches!(self, Self::Managed(_) | Self::Raw | Self::Linear);
+        Ok(plane_size(width, height, bpp as u64, mips))
+    }
+
     fn bytes_per_pixel(&self) -> usize {
         match self {
             Self::Linear => 16,
@@ -697,6 +708,104 @@ mod tests {
         let origin = &mut Origin::default();
         let (result, _) = load_for_view(&path, &Scratch::default(), origin, Some(level)).unwrap();
         assert!(matches!(result, Load::OverBudget(bytes) if bytes == image.texture_bytes()));
+    }
+
+    #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
+    fn gain_jpeg_prefetch_counts_both_oriented_planes() {
+        let dir = Path::new(&std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
+        let path = std::env::temp_dir().join(format!("hdr-budget-{}.jpg", std::process::id()));
+        let scratch = Scratch::default();
+        let original = std::fs::read(dir.join("ultrahdr-Rgb.jpg")).unwrap();
+        for orientation in 1..=8 {
+            // Inject EXIF into the original pair. The release exports have
+            // already baked the rotation into the pixels.
+            let mut data =
+                b"\xff\xd8\xff\xe1\0\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0"
+                    .to_vec();
+            data.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+            data.extend(&original[2..]);
+            std::fs::write(&path, data).unwrap();
+            let decode = |limit| {
+                load_for_view(&path, &scratch, &mut Origin::default(), limit)
+                    .unwrap()
+                    .0
+            };
+            let image = decode(None).ready().unwrap();
+            let Pixels::Gain(pair) = &image.pixels else {
+                panic!("missing map for EXIF {orientation}");
+            };
+            let expected = if orientation < 5 {
+                (640, 320)
+            } else {
+                (320, 640)
+            };
+            assert_eq!((image.width, image.height), expected);
+            let required = texture_size(image.width, image.height, 4, true)
+                + texture_size(pair.map.width, pair.map.height, 4, true);
+            assert!(
+                matches!(
+                    decode(Some(required - 1)), Load::OverBudget(n) if n == required
+                ),
+                "EXIF {orientation}"
+            );
+            let admitted = decode(Some(required)).ready().unwrap();
+            assert_eq!(admitted.texture_bytes(), required);
+            assert!(matches!(admitted.pixels, Pixels::Gain(_)));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires HDR_VIEWER_HEIF_SAMPLES with pq.avif and hlg-test.heic"]
+    fn heif_prefetch_stops_before_decoding_a_rejected_primary() {
+        use std::time::Instant;
+        let dir = std::env::var_os("HDR_VIEWER_HEIF_SAMPLES").unwrap();
+        let scratch = Scratch::default();
+        for name in ["pq.avif", "hlg-test.heic"] {
+            let path = Path::new(&dir).join(name);
+            let decode = |limit| {
+                load_for_view(&path, &scratch, &mut Origin::default(), limit)
+                    .unwrap()
+                    .0
+            };
+            let reference = decode(None).ready().unwrap();
+            let required = reference.texture_bytes();
+            assert_eq!(
+                required,
+                plane_size(reference.width, reference.height, 8, false)
+            );
+            drop(reference);
+            assert_eq!(
+                decode(Some(required)).ready().unwrap().texture_bytes(),
+                required
+            );
+
+            // Compare the old decode-then-discard path with early admission.
+            // Alternate order and include release of the decoded pixels.
+            let mut times = [Vec::with_capacity(9), Vec::with_capacity(9)];
+            for round in 0..9 {
+                for mode in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    let loaded = decode((mode == 1).then_some(required - 1));
+                    match loaded {
+                        Load::Ready(image) if mode == 0 => {
+                            assert_eq!(image.texture_bytes(), required)
+                        }
+                        Load::OverBudget(bytes) if mode == 1 => assert_eq!(bytes, required),
+                        _ => panic!("unexpected admission for {name}"),
+                    }
+                    times[mode].push(start.elapsed());
+                }
+            }
+            let [full, skipped] = times.map(|mut t| {
+                t.sort_unstable();
+                t[4].as_secs_f64() * 1000.
+            });
+            println!(
+                "{name} {required} bytes, median of 9: decode and discard {full:.3} ms, skip {skipped:.3} ms"
+            );
+        }
     }
 
     #[test]
