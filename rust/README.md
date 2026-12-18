@@ -2,7 +2,7 @@
 
 这一分支保留仓库根目录的 C# 1.0.50，独立运行的 Rust 查看器在 `rust/` 下。它使用 Windows Reactor 0.101.0、WinUI 3、D3D11 和 FP16 scRGB 交换链。[正式版功能对照](PARITY.md)列出当前已验证的能力、限制和待迁移项。
 
-[最新桌面实测](PARITY.md#菜单和色彩修正后的桌面复测)对比 1.0.50.0 和预览包 71b7a9c2 的首帧、翻图、内存和显存。另见[窄窗口菜单和键盘焦点](PARITY.md#菜单首击与焦点恢复)、[PNG 预览与浮点导出](PARITY.md#png-预览与浮点导出)和[HLG 测光与缩略图](PARITY.md#hlg-测光与缩略图)。
+[最新桌面实测](PARITY.md#裁剪手柄修正后的桌面复测)对比 1.0.50.0 与预览包 e5180222 的首帧、翻图、内存和显存。另见[裁剪菜单与手柄](PARITY.md#裁剪中的菜单和短边手柄)、[窄窗口详情开关](PARITY.md#窄窗口详情开关与分析说明)、[HEIF 解码与胶片栏](PARITY.md#heif-图像释放与-hdr-缩略图)。
 
 ## 在 Windows x64 上运行
 
@@ -168,6 +168,8 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 `-CheckShortcut` 在 Rust 菜单展开后按 Esc，再直接按 I 确认可以打开详情栏。`-SkipExport` 和 `-SkipImageMenu` 可分别跳过导出对话框和图片菜单，以便单独复现。默认仍测试完整流程。结果中 `CanvasActivation` 表示启动时是否通过点击画布激活窗口。 `-HoldMs` 设置标题栏主键按住的毫秒数，默认 95，测试短按可用 12，长按可用 510。
 
 首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。用 `-Viewer` 指向预览包的 `HdrImageViewer.exe`。本机预览包的两次预取调用均通过，直接运行 Cargo 输出的 `hdr-image-viewer.exe` 仍观察过说明自动收起。输出表中的 `FirstVisibleMs`、`FirstMissingAfterOpenMs` 记录从调用开始到第一次检测到打开、首次检测到随后关闭的时间，单位为毫秒。
+
+[裁剪菜单测试](test-crop-menu.ps1)和[详情开关测试](test-inspector-toggle.ps1)均使用 `-Official` 指向 1.0.50.0 主程序、`-Integration` 指向集成测试样片目录、`-Viewer` 指向解压后的 `HdrImageViewer.exe`。请在无遮挡的简体中文桌面上分别运行，脚本会激活窗口并操作鼠标。裁剪测试操作独立图片副本，检查打开其他页面、批量导出和重载后的手柄坐标。开关测试在宽、窄窗口间切换，核对标题栏和「更多选项」内的原生开关与实际详情栏状态。
 
 可加 `-FirstProbeDelayMs 1200` 在打开操作返回后等待 1.2 秒才开始查询自动化树。随后仍观察约 1.15 秒。等待期间出现又消失的弹窗不会被记录，`Observed=False` 只能说明查询时未找到。默认延迟为 0 毫秒。
 
