@@ -1,5 +1,5 @@
 # Scope the file name and Save action to the test viewer's own picker.
-function Save-TestImage([string]$Button,[string]$Name) {
+function Save-TestImage([string]$Button,[string]$Name,[string]$SuggestedName) {
     $picker = $null
     $dest = Join-Path $out $Name
     if (Test-Path -LiteralPath $dest) { throw "File already exists $dest" }
@@ -12,6 +12,13 @@ function Save-TestImage([string]$Button,[string]$Name) {
     } while ([datetime]::UtcNow -lt $deadline)
     if (!$picker) { throw 'Save As dialog did not appear' }
     try {
+        if ($SuggestedName) {
+            $initial = (winapp ui get-value '文件名:' -a $process.Id -w $picker --type Edit | Out-String).Trim()
+            if ($LASTEXITCODE -or $initial -cne $SuggestedName) {
+                throw "Expected suggested name '$SuggestedName', got '$initial'"
+            }
+            Write-Output "Verified suggested name $initial"
+        }
         Invoke-ViewerInput set-value '文件名:' $dest --type Edit -w $picker
         $tree = winapp ui inspect -a $process.Id -w $picker --depth 8 --json | Out-String
         # The default human-readable inspector truncates long file names.

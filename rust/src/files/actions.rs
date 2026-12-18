@@ -138,10 +138,49 @@ pub struct Destination {
     pub format: Option<ExportFormat>,
 }
 
+pub fn is_jpeg(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["jpeg", "jpg", "jpe"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
+}
+
+// HomePage.Export.cs names a single image by its mode, not by its transfer
+// curve. A crop still needs its own name when the whole frame was selected.
+fn suggested_name(
+    path: &Path,
+    format: Option<ExportFormat>,
+    cropped: bool,
+    source_hdr: bool,
+) -> OsString {
+    use ExportFormat::*;
+    let Some(format) = format else {
+        return path.file_name().unwrap_or_default().to_owned();
+    };
+    let suffix = match (format, cropped) {
+        (Preserve, true) => "crop-gainmap-preserve",
+        (Preserve, false) => "gainmap-preserve",
+        (Gain(..), true) => "crop-ultra-hdr",
+        (Gain(..), false) => "ultra-hdr",
+        (Png | Jpeg | Tiff, true) if source_hdr => "crop-sdr-preview",
+        (Png | Jpeg | Tiff, true) => "crop",
+        // Full-image SDR conversion is an extra option in the Rust viewer.
+        (Png | Jpeg | Tiff, false) => format.suffix(),
+        (_, true) => "crop-single-layer-hdr",
+        (_, false) => "single-layer-hdr",
+    };
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push(format!("-{suffix}.{}", format.extension()));
+    name
+}
+
 pub fn choose_destination(
     owner: isize,
     path: &Path,
     format: Option<ExportFormat>,
+    cropped: bool,
+    source_hdr: bool,
 ) -> WinResult<Option<Destination>> {
     let ext = path.extension().unwrap_or_default().to_string_lossy();
     let ending = if let Some(t) = format {
@@ -156,11 +195,7 @@ pub fn choose_destination(
     };
     let description = HSTRING::from(description);
     let pattern = HSTRING::from(format!("*.{ending}"));
-    let suffix = format.map_or(tr!(CopySuffix), ExportFormat::suffix);
-    let name = format!(
-        "{}-{suffix}.{ending}",
-        path.file_stem().unwrap_or_default().to_string_lossy()
-    );
+    let name = suggested_name(path, format, cropped, source_hdr);
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -176,7 +211,7 @@ pub fn choose_destination(
             pszSpec: PCWSTR(pattern.as_ptr()),
         }])?;
         dialog.SetDefaultExtension(&HSTRING::from(ending))?;
-        dialog.SetFileName(&HSTRING::from(name))?;
+        dialog.SetFileName(&HSTRING::from(name.as_os_str()))?;
         if let Err(e) = dialog.Show(Some(HWND(owner as *mut _))) {
             return if e.code() == ERROR_CANCELLED.to_hresult() {
                 Ok(None)
@@ -283,6 +318,7 @@ fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
 // dialog already confirmed replacement of an existing destination.
 pub enum SaveData {
     Original,
+    OriginalGainJpeg,
     Rendered(Bitmap),
     Crop(JpegCrop),
 }
@@ -348,6 +384,7 @@ fn save_inner(
     let path = dest.path;
     let actual = match &image {
         SaveData::Original => None,
+        SaveData::OriginalGainJpeg if is_jpeg(&key.path) => Some(ExportFormat::Preserve),
         SaveData::Rendered(b) if b.format != ExportFormat::Preserve => Some(b.format),
         SaveData::Crop(_) => Some(ExportFormat::Preserve),
         _ => return Err(tr!(NeedsPlanes).into()),
@@ -409,7 +446,7 @@ fn save_inner(
                     write_image(&mut output, data)?;
                 }
             }
-            SaveData::Original => {
+            SaveData::Original | SaveData::OriginalGainJpeg => {
                 let mut input = fs::File::open(&key.path).map_err(|e| e.to_string())?;
                 let n = io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
                 if n != key.length {
@@ -443,6 +480,99 @@ fn save_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::renderer::output::GainCodec;
+
+    #[test]
+    fn single_image_names_distinguish_crops_and_keep_the_source_stem() {
+        use ExportFormat::*;
+        let source = Path::new(r"C:\图库\旅行 01.原片.JPEG");
+        let name = |format, crop, hdr| suggested_name(source, Some(format), crop, hdr);
+        assert_eq!(
+            suggested_name(source, None, false, true),
+            "旅行 01.原片.JPEG"
+        );
+        for (format, ext) in [(Png, "png"), (Jpeg, "jpg"), (Tiff, "tif")] {
+            assert_eq!(
+                name(format, true, false),
+                OsString::from(format!("旅行 01.原片-crop.{ext}"))
+            );
+            assert_eq!(
+                name(format, true, true),
+                OsString::from(format!("旅行 01.原片-crop-sdr-preview.{ext}"))
+            );
+            assert_eq!(
+                name(format, false, true),
+                OsString::from(format!("旅行 01.原片-SDR.{ext}"))
+            );
+        }
+        let check = |format, suffix: &str, ext: &str| {
+            for (crop, prefix) in [(false, ""), (true, "crop-")] {
+                let expected = format!("旅行 01.原片-{prefix}{suffix}.{ext}");
+                assert_eq!(name(format, crop, true), OsString::from(expected));
+            }
+        };
+        for (codec, ext) in [
+            (Codec::Png, "png"),
+            (Codec::Jxl, "jxl"),
+            (Codec::Avif, "avif"),
+            (Codec::Heic, "heic"),
+        ] {
+            check(Pq(codec), "single-layer-hdr", ext);
+            check(Hlg(codec, 725), "single-layer-hdr", ext);
+        }
+        for (format, ext) in [(FloatTiff, "tif"), (Exr, "exr"), (Jxr, "jxr")] {
+            check(format, "single-layer-hdr", ext);
+        }
+        for (codec, ext) in [
+            (GainCodec::Jpeg, "jpg"),
+            (GainCodec::Heic, "heic"),
+            (GainCodec::Avif, "avif"),
+        ] {
+            for rgb in [false, true] {
+                check(Gain(codec, rgb), "ultra-hdr", ext);
+            }
+        }
+        check(Preserve, "gainmap-preserve", "jpg");
+    }
+
+    #[test]
+    fn preserve_original_jpeg_uses_jpg_without_reencoding_or_relaxing_copy_checks()
+    -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("hdr-preserve-name-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let original = b"original JPEG bitstream";
+        for ext in ["jpg", "JPEG", "jpe", "png"] {
+            let source = dir.join(format!("原图.{ext}"));
+            fs::write(&source, original).unwrap();
+            let key = Key::read(source.clone())?;
+            let format = Some(ExportFormat::Preserve);
+            let target = dir.join(suggested_name(&source, format, false, true));
+            assert_eq!(target, dir.join("原图-gainmap-preserve.jpg"));
+            let dest = |path: &Path, format| Destination {
+                path: path.to_owned(),
+                format,
+            };
+            assert!(save(&key, dest(&source, None), SaveData::Original).is_err());
+            assert!(save(&key, dest(&source, format), SaveData::OriginalGainJpeg).is_err());
+            if ext != "jpg" {
+                assert!(save(&key, dest(&target, None), SaveData::Original).is_err());
+            }
+            let result = save(&key, dest(&target, format), SaveData::OriginalGainJpeg);
+            if ext == "png" {
+                assert!(result.is_err());
+                assert!(!target.exists());
+            } else {
+                result?;
+                assert_eq!(fs::read(&target).unwrap(), original);
+                fs::remove_file(target).unwrap();
+            }
+            assert_eq!(fs::read(&source).unwrap(), original);
+            fs::remove_file(source).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+        Ok(())
+    }
+
     fn image() -> Bitmap {
         Bitmap {
             format: ExportFormat::Png,

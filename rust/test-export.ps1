@@ -48,7 +48,7 @@ $null = New-Item -ItemType Directory -Path $root
 try {
     $env:HDR_VIEWER_SETTINGS_DIR = $root
     $out = (New-Item -ItemType Directory -Path (Join-Path $root '输出')).FullName
-    $source = Join-Path $root '原图.jpg'
+    $source = Join-Path $root '样片.原图.jpg'
     Copy-Item -LiteralPath (Join-Path $Integration 'codecs\ultrahdr-Rgb.jpg') -Destination $source
     $hash = (Get-FileHash -LiteralPath $source).Hash
     Start-TestViewer $source
@@ -56,13 +56,13 @@ try {
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
     Assert-ViewerText 'ExportFormatSelector'
     Select-TestFormat 'JPEG · 保留原增益图'
-    Save-TestImage SecondaryButton '副本.jpg'
+    Save-TestImage SecondaryButton '副本.jpg' '样片.原图-gainmap-preserve.jpg'
     if ((Get-FileHash -LiteralPath "$out\副本.jpg").Hash -ne $hash) { throw 'Copy changed' }
     Write-Output 'Verified byte-identical JPEG'
     Invoke-ViewerInput invoke TopCropButton
     Assert-ViewerText '461 × 230 px'
     Assert-ViewerText '保留原映射参数和色彩配置'
-    Save-TestImage ApplyCropButton '裁剪.jpg'
+    Save-TestImage ApplyCropButton '裁剪.jpg' '样片.原图-crop-gainmap-preserve.jpg'
     Assert-ViewerText 'CropSize' -Absent
     & $decoder -m 1 -j "$out\裁剪.jpg" -o 0 -O 4 -z "$out\linear.raw"
     if ($LASTEXITCODE -or (Get-Item -LiteralPath "$out\linear.raw").Length -ne 461*230*8) {
@@ -82,7 +82,7 @@ try {
     Assert-ViewerText '输出格式 · HDR PNG (HLG)'
     Invoke-ViewerInput set-value ExportHlgPeakBox 600
     Assert-ViewerText '最大1000" value="600"'
-    Save-TestImage ApplyCropButton '裁剪-HLG.png'
+    Save-TestImage ApplyCropButton '裁剪-HLG.png' '样片.原图-crop-single-layer-hdr.png'
     Assert-ViewerText 'CropSize' -Absent
     $png = [IO.File]::ReadAllBytes("$out\裁剪-HLG.png")
     $w = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($png,16))
@@ -102,7 +102,7 @@ try {
     Start-Sleep -Milliseconds 300
     Invoke-ViewerInput invoke 'RGB Gain-map' --type ListItem
     Assert-ViewerText '增益图模式 · RGB'
-    Save-TestImage ApplyCropButton '裁剪-RGB.jpg'
+    Save-TestImage ApplyCropButton '裁剪-RGB.jpg' '样片.原图-crop-ultra-hdr.jpg'
     Assert-ViewerText 'CropSize' -Absent
     & $decoder -m 1 -j "$out\裁剪-RGB.jpg" -o 0 -O 4 -z "$out\rgb.raw"
     if ($LASTEXITCODE -or (Get-Item -LiteralPath "$out\rgb.raw").Length -ne 461*230*8) {
@@ -124,7 +124,7 @@ try {
         Assert-ViewerText 'ExportGainWeightBox Spinner'
         Invoke-ViewerInput set-value ExportGainWeightBox $weight
         Assert-ViewerText ('最大100" value="' + $weight + '"')
-        Save-TestImage SecondaryButton "$weight.png"
+        Save-TestImage SecondaryButton "$weight.png" '样片.原图-single-layer-hdr.png'
         $mean = Get-MeanNits "$out\$weight.png"
         if ([Math]::Abs($mean - $case[1]) -gt 1.0) { throw "Unexpected PQ mean $mean at $weight%" }
         Write-Output "Verified $weight% mean $mean nits"

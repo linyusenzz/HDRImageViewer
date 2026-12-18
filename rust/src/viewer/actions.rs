@@ -177,12 +177,7 @@ impl Viewer {
             && self
                 .current
                 .as_ref()
-                .and_then(|key| key.path.extension())
-                .is_some_and(|ext| {
-                    ["jpeg", "jpg", "jpe"]
-                        .iter()
-                        .any(|e| ext.eq_ignore_ascii_case(e))
-                })
+                .is_some_and(|key| file::is_jpeg(&key.path))
     }
 
     fn formats(&self) -> &'static [ExportFormat] {
@@ -528,12 +523,17 @@ impl Viewer {
         convert: bool,
         rect: Option<[u32; 4]>,
     ) {
-        let format = convert
-            .then_some(self.file_actions.format)
-            .filter(|t| *t != ExportFormat::Preserve || rect.is_some());
+        let format = convert.then_some(self.file_actions.format);
+        let source_hdr = self.hdr;
         self.file_actions.busy = ctx.run_window(move |window| {
-            let result = file::choose_destination(window.as_raw() as isize, &key.path, format)
-                .map_err(|e| tr!(StatusSaveAsFailedFormat, key.path.display(), e));
+            let result = file::choose_destination(
+                window.as_raw() as isize,
+                &key.path,
+                format,
+                rect.is_some(),
+                source_hdr,
+            )
+            .map_err(|e| tr!(StatusSaveAsFailedFormat, key.path.display(), e));
             Message::File(Update::Picked(key, rect, result))
         });
     }
@@ -634,15 +634,18 @@ impl Viewer {
                 {
                     return Err(tr!(FileChanged).into());
                 }
-                let image = if let (Some(ExportFormat::Preserve), Some(area)) = (dest.format, rect)
-                {
-                    let crop = self
-                        .renderer
-                        .as_ref()
-                        .unwrap()
-                        .jpeg_crop(area)
-                        .map_err(|e| e.to_string())?;
-                    file::SaveData::Crop(crop)
+                let image = if dest.format == Some(ExportFormat::Preserve) {
+                    if let Some(area) = rect {
+                        let crop = self
+                            .renderer
+                            .as_ref()
+                            .unwrap()
+                            .jpeg_crop(area)
+                            .map_err(|e| e.to_string())?;
+                        file::SaveData::Crop(crop)
+                    } else {
+                        file::SaveData::OriginalGainJpeg
+                    }
                 } else if let Some(format) = dest.format {
                     let r = self.renderer.as_ref().unwrap();
                     let strength = if rect.is_none() {
