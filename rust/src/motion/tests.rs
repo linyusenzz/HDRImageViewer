@@ -171,23 +171,23 @@ fn movie_track_color_depth_and_dimensions() {
 fn prefers_embedded_then_mov_without_hydrating_offline_files() {
     let dir = std::env::temp_dir().join(format!("hdr-motion-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let path = dir.join("photo.jpg");
+    // A JPEG can have a misleading suffix. Use the same kind as the decoder.
+    let path = dir.join("photo.png");
     let video = atom_bytes(b"ftyp", b"isom0000");
-    fs::write(
-        &path,
-        photo(
-            "Camera:MicroVideo='1' Camera:MicroVideoOffset='16'/>",
-            &video,
-        ),
-    )
-    .unwrap();
+    let data = photo(
+        "Camera:MicroVideo='1' Camera:MicroVideoOffset='16'/>",
+        &video,
+    );
+    let kind = Container::detect(&data);
+    assert_eq!(kind, Container::Jpeg);
+    fs::write(&path, data).unwrap();
     for ext in ["mp4", "mov"] {
         fs::write(path.with_extension(ext), &video).unwrap();
     }
     let key = Key::read(path).unwrap();
-    assert!(find(&key, || false).unwrap().embedded.is_some());
-    assert!(find(&key, || true).is_none());
-    let sidecar = locate(&key, |_| false, || false).unwrap();
+    assert!(find(&key, kind, || false).unwrap().embedded.is_some());
+    assert!(find(&key, kind, || true).is_none());
+    let sidecar = locate(&key, kind, |_| false, || false).unwrap();
     assert!(sidecar.offline && sidecar.video.is_none() && sidecar.file.path.ends_with("photo.mov"));
     for path in [
         &key.path,

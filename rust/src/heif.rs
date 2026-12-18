@@ -59,6 +59,7 @@ crate::native::native_api! {
     heif_context_free(Handle);
     heif_context_set_maximum_image_size_limit(Handle, i32);
     heif_context_read_from_file(Handle, *const c_char, Handle) -> Error;
+    heif_context_read_from_memory_without_copy(Handle, *const c_void, usize, Handle) -> Error;
     heif_context_get_primary_image_handle(Handle, *mut Handle) -> Error;
     heif_image_handle_get_item_id(Handle) -> u32;
     heif_image_handle_get_list_of_auxiliary_image_IDs(Handle,i32,*mut u32,i32)->i32;
@@ -161,21 +162,60 @@ fn dimensions(w: i32, h: i32, pixel_size: usize, stride: usize) -> Result<(), St
 
 #[cfg(test)]
 pub fn decode(path: &Path) -> Result<Image, String> {
-    decode_for_view(path, &mut crate::decode::Origin::default())
+    read(path, None, &mut crate::decode::Origin::default())
 }
 
-pub fn decode_for_view(path: &Path, origin: &mut crate::decode::Origin) -> Result<Image, String> {
+pub fn decode_for_view(
+    path: &Path,
+    input: std::io::BufReader<std::fs::File>,
+    origin: &mut crate::decode::Origin,
+) -> Result<Image, String> {
+    use std::io::Read;
+    // Reuse the probe handle for small stills. Keep large and motion-photo
+    // containers on libheif's seekable path instead of reading the whole file.
+    const LIMIT: u64 = 2 << 20;
+    if let Ok(len @ 1..=LIMIT) = input.get_ref().metadata().map(|m| m.len()) {
+        let mut bytes = Vec::with_capacity(len as usize);
+        input
+            .take(len)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() != len as usize {
+            return Err(tr!(FileChanged).into());
+        }
+        return read(path, Some(&bytes), origin);
+    }
+    drop(input);
+    read(path, None, origin)
+}
+
+fn read(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    origin: &mut crate::decode::Origin,
+) -> Result<Image, String> {
     let api = Api::get()?;
-    // libheif's Windows file reader accepts UTF-8, including Chinese paths.
-    let file = CString::new(path.to_str().ok_or(tr!(BadPath))?).map_err(|e| e.to_string())?;
-    // SAFETY: all calls use matching live libheif handles, initialized output
-    // pointers and null/default option structs. No pixel bytes are read here.
+    // SAFETY: the input slice lives through destruction of the context and
+    // all its handles, including auxiliary image decoding. Only independently
+    // owned heif_image planes escape. The file API accepts UTF-8 on Windows.
     unsafe {
         let context = Owned::new((api.heif_context_alloc)(), api.heif_context_free)?;
         // libheif squares this value to limit total area. Keep the same
         // security limit even when a long side spans multiple textures.
         (api.heif_context_set_maximum_image_size_limit)(context.0, 16384);
-        (api.heif_context_read_from_file)(context.0, file.as_ptr(), ptr::null_mut()).check()?;
+        if let Some(data) = bytes {
+            (api.heif_context_read_from_memory_without_copy)(
+                context.0,
+                data.as_ptr().cast(),
+                data.len(),
+                ptr::null_mut(),
+            )
+            .check()?;
+        } else {
+            let file =
+                CString::new(path.to_str().ok_or(tr!(BadPath))?).map_err(|e| e.to_string())?;
+            (api.heif_context_read_from_file)(context.0, file.as_ptr(), ptr::null_mut()).check()?;
+        }
         let mut raw = ptr::null_mut();
         (api.heif_context_get_primary_image_handle)(context.0, &mut raw).check()?;
         let handle = Owned::new(raw, api.heif_image_handle_release)?;
@@ -512,9 +552,13 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_HEIF_SAMPLES").unwrap());
         for (name, pq) in [("pq.avif", true), ("hlg-test.heic", false)] {
             let path = dir.join(name);
-            let image = std::thread::spawn(move || decode(&path).unwrap())
-                .join()
-                .unwrap();
+            let direct = decode(&path).unwrap();
+            let image = std::thread::spawn(move || {
+                let data = std::fs::read(&path).unwrap();
+                read(&path, Some(&data), &mut crate::decode::Origin::default()).unwrap()
+            })
+            .join()
+            .unwrap();
             let Pixels::Heif(plane) = image.pixels else {
                 panic!()
             };
@@ -525,6 +569,28 @@ mod tests {
             let sample = unsafe { ptr::read_unaligned(plane.data().cast::<[u16; 4]>()) };
             assert!(sample.iter().all(|v| *v <= 1023));
             assert_eq!(sample[3], 1023);
+            let Pixels::Heif(other) = direct.pixels else {
+                panic!()
+            };
+            assert_eq!(
+                (plane.width, plane.height, plane.bits, plane.nclx),
+                (other.width, other.height, other.bits, other.nclx)
+            );
+            for y in 0..plane.height as usize {
+                // Compare visible samples only. Allocator padding is unspecified.
+                fn row(p: &Plane, y: usize) -> &[u8] {
+                    assert!(y < p.height as usize && p.bits == 10);
+                    // SAFETY: the active 10-bit RGBA sample area is within
+                    // the plane's validated stride, for this borrowed row.
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            p.data.cast::<u8>().add(y * p.stride as usize),
+                            p.width as usize * 8,
+                        )
+                    }
+                }
+                assert!(row(&plane, y) == row(&other, y), "{name} row {y}");
+            }
         }
     }
 }

@@ -130,10 +130,15 @@ impl Live {
         self.clip = None;
         self.sound = false;
     }
-    pub(super) fn probe(&mut self, ctx: &ComponentContext<Viewer>, key: Key) {
+    pub(super) fn probe(
+        &mut self,
+        ctx: &ComponentContext<Viewer>,
+        key: Key,
+        kind: crate::decode::Container,
+    ) {
         let generation = self.generation;
         self.job = Some(ctx.spawn_background(move |cancel| {
-            let clip = find(&key, || cancel.is_cancelled());
+            let clip = find(&key, kind, || cancel.is_cancelled());
             Message::Live(generation, Update::Found(clip.map(Box::new)))
         }));
     }

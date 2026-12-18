@@ -87,15 +87,7 @@ pub fn encode(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), S
     check(status, &error)
 }
 
-pub fn decode(path: &Path) -> Result<Image, String> {
-    read(path, None)
-}
-
-pub fn preview(path: &Path, side: i32) -> Result<Image, String> {
-    read(path, Some(side))
-}
-
-fn read(path: &Path, limit: Option<i32>) -> Result<Image, String> {
+pub fn read(path: &Path, input: BufReader<File>, limit: Option<u32>) -> Result<Image, String> {
     let api = Api::get()?;
     let wide = HSTRING::from(path);
     let mut output = Raw {
@@ -109,7 +101,7 @@ fn read(path: &Path, limit: Option<i32>) -> Result<Image, String> {
         if let Some(side) = limit {
             (api.hdriv_exr_decode_rgba16f_preview)(
                 wide.as_ptr(),
-                side,
+                side as i32,
                 &mut output,
                 error.as_mut_ptr(),
                 error.len() as i32,
@@ -133,10 +125,7 @@ fn read(path: &Path, limit: Option<i32>) -> Result<Image, String> {
         size: (width, height),
     };
     pixel_count(width, height, 8)?;
-    if let Some((gamut, white)) = File::open(path)
-        .ok()
-        .and_then(|f| profile(BufReader::new(f)))
-    {
+    if let Some((gamut, white)) = profile(input) {
         (plane.gamut, plane.white) = (gamut, white);
     }
     Ok(Image {

@@ -298,12 +298,15 @@ impl Destination {
     }
 }
 
-pub fn is_jpeg(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
-        ["jpeg", "jpg", "jpe"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
-    })
+fn is_jpeg(path: &Path) -> bool {
+    // Validate the source on the save worker even when the extension is
+    // wrong. Never copy HEIF or JXL gain-map bytes into a JPEG destination.
+    use std::io::Read;
+    let mut bytes = [0; 2];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok()
+        && crate::decode::Container::detect(&bytes) == crate::decode::Container::Jpeg
 }
 
 // HomePage.Export.cs names a single image by its mode, not by its transfer
@@ -868,8 +871,19 @@ mod tests {
     -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("hdr-preserve-name-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let original = b"original JPEG bitstream";
-        for ext in ["jpg", "JPEG", "jpe", "png"] {
+        for (ext, jpeg) in [
+            ("jpg", true),
+            ("JPEG", true),
+            ("jpe", true),
+            ("png", false),
+            ("png", true),
+            ("jpg", false),
+        ] {
+            let original: &[u8] = if jpeg {
+                b"\xff\xd8original JPEG bitstream"
+            } else {
+                b"\x89PNG\r\n\x1a\n"
+            };
             let source = dir.join(format!("原图.{ext}"));
             fs::write(&source, original).unwrap();
             let key = Key::read(source.clone())?;
@@ -886,7 +900,7 @@ mod tests {
                 assert!(save(&key, dest(&target, None), SaveData::Original).is_err());
             }
             let result = save(&key, dest(&target, format), SaveData::OriginalGainJpeg);
-            if ext == "png" {
+            if !jpeg {
                 assert!(result.is_err());
                 assert!(!target.exists());
             } else {

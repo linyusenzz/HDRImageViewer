@@ -74,7 +74,12 @@ fn media_player_hdr_output() {
     r.controls.prefs.mode = Mode::Sdr;
     for tag in ["color", "upright", "sdr709", "pq", "hlg", "embedded"] {
         let key = Key::read(Path::new(&dir).join(format!("{tag}.jpg"))).unwrap();
-        let clip = motion::find(&key, || false).unwrap();
+        let clip = motion::find(
+            &key,
+            crate::decode::Container::from_extension(&key.path),
+            || false,
+        )
+        .unwrap();
         assert_eq!(clip.embedded.is_some(), tag == "embedded");
         let floating = clip.video.as_ref().unwrap().prefer_float();
         assert_eq!(floating, tag != "sdr709");

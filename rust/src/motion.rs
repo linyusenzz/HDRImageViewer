@@ -5,7 +5,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use crate::{cache::Key, files};
+use crate::{cache::Key, decode::Container, files};
 use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
@@ -210,19 +210,19 @@ impl Clip {
     }
 }
 
-pub fn find(image: &Key, cancelled: impl Fn() -> bool) -> Option<Clip> {
-    locate(image, files::can_read_background, cancelled)
+pub fn find(image: &Key, kind: Container, cancelled: impl Fn() -> bool) -> Option<Clip> {
+    locate(image, kind, files::can_read_background, cancelled)
 }
 
 fn locate(
     image: &Key,
+    kind: Container,
     local: impl Fn(&Path) -> bool,
     cancelled: impl Fn() -> bool,
 ) -> Option<Clip> {
     let path = &image.path;
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let is_jpeg = matches!(ext.as_str(), "jpg" | "jpeg" | "jpe");
-    let is_heif = matches!(ext.as_str(), "heif" | "heic" | "avif");
+    let is_jpeg = kind == Container::Jpeg;
+    let is_heif = matches!(kind, Container::Heif | Container::Avif);
     if cancelled() {
         return None;
     }

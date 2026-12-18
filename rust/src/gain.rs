@@ -301,11 +301,7 @@ fn scan_end(input: &mut impl BufRead) -> Option<()> {
     }
 }
 
-pub fn jpeg(path: &Path, markers: &mut Jpeg) -> Option<(Metadata, Vec<u8>)> {
-    jpeg_pair(BufReader::new(File::open(path).ok()?), markers)
-}
-
-fn jpeg_pair(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Metadata, Vec<u8>)> {
+pub fn jpeg_pair(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Metadata, Vec<u8>)> {
     let (meta, start, size) = jpeg_layout(&mut file, markers)?;
     markers.span = Some((start, size));
     file.seek(SeekFrom::Start(start)).ok()?;

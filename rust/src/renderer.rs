@@ -2,6 +2,8 @@
 //! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
 
 pub mod analysis;
+#[cfg(test)]
+mod container_tests;
 mod diagnostics;
 mod fit;
 mod linear;
@@ -115,6 +117,7 @@ struct Recovery {
 }
 
 pub struct Texture {
+    pub kind: crate::decode::Container,
     origin: crate::decode::Origin,
     view: ID3D11ShaderResourceView,
     // A fit frame stores display pixels. Never sample it as source data.
@@ -326,8 +329,9 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    pub fn set_origin(&mut self, origin: crate::decode::Origin) {
+    pub fn set_origin(&mut self, origin: crate::decode::Origin, kind: crate::decode::Container) {
         self.texture.origin = origin;
+        self.texture.kind = kind;
     }
 
     pub fn needs_cleanup(&self) -> bool {
@@ -888,6 +892,7 @@ impl Uploader {
         let bytes =
             crate::decode::texture_size(width, height, encoding.bytes_per_pixel() as u64, !direct);
         Ok(Texture {
+            kind: Default::default(),
             origin: Default::default(),
             view,
             fit: fit::State::Source,

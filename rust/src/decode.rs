@@ -9,6 +9,9 @@ use windows::{
     core::{HSTRING, Interface, Result as WinResult, w},
 };
 
+mod container;
+pub use container::Container;
+
 #[path = "radiance.rs"]
 mod radiance;
 
@@ -189,8 +192,10 @@ impl<T> Load<T> {
 }
 
 /// Decode on a background MTA thread. No COM objects cross into the UI.
+#[cfg(test)]
 pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String> {
     load_for_view(path, scratch, &mut Origin::default(), None)?
+        .0
         .ready()
         .ok_or_else(|| tr!(LoadingCancelled).into())
 }
@@ -200,62 +205,67 @@ pub fn load_for_view(
     scratch: &Scratch,
     origin: &mut Origin,
     limit: Option<u64>,
-) -> Result<Load<Image>, String> {
-    *origin = Origin::default();
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
-    {
-        return crate::jxl::decode_for_view(path, scratch, origin).map(Load::Ready);
-    }
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exr"))
-    {
-        return crate::exr::decode(path).map(Load::Ready);
-    }
-    if path.extension().is_some_and(|ext| {
-        ["heic", "heif", "avif"]
-            .iter()
-            .any(|kind| ext.eq_ignore_ascii_case(kind))
-    }) {
-        return crate::heif::decode_for_view(path, origin).map(Load::Ready);
-    }
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("hdr") || ext.eq_ignore_ascii_case("rgbe"))
-    {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        return radiance::decode(BufReader::new(file))
-            .map(Load::Ready)
-            .map_err(|e| e.to_string());
-    }
-    wic(path, scratch, None, origin, limit).map_err(|e| e.to_string())
+) -> Result<(Load<Image>, Container), String> {
+    read_image(path, scratch, origin, limit, None)
 }
 
 pub fn preview(path: &Path) -> Result<Image, String> {
-    let scratch = Scratch::default();
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exr"))
-    {
-        return crate::exr::preview(path, 240);
+    read_image(
+        path,
+        &Scratch::default(),
+        &mut Origin::default(),
+        None,
+        Some(240),
+    )?
+    .0
+    .ready()
+    .ok_or_else(|| tr!(LoadingCancelled).into())
+}
+
+// Only probe an admitted decode, after the caller has checked whether
+// background reads are allowed. Reuse the buffered prefix for metadata,
+// native codestreams and scanlines. A cache hit does no header I/O.
+fn read_image(
+    path: &Path,
+    scratch: &Scratch,
+    origin: &mut Origin,
+    limit: Option<u64>,
+    max_side: Option<u32>,
+) -> Result<(Load<Image>, Container), String> {
+    use std::io::BufRead;
+    *origin = Origin::default();
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    // libheif and the system image codecs open by path. Avoid reading a full
+    // metadata buffer there. The hint only affects buffering, never dispatch.
+    let hint = Container::from_extension(path);
+    let mut input = match hint {
+        Container::Radiance | Container::Png | Container::Exr | Container::Jxl => {
+            BufReader::new(file)
+        }
+        Container::Jpeg if max_side.is_none() => BufReader::new(file),
+        _ => BufReader::with_capacity(512, file),
+    };
+    let mut kind = Container::detect(input.fill_buf().map_err(|e| e.to_string())?);
+    if kind == Container::Unknown {
+        kind = hint;
     }
-    if path.extension().is_some_and(|ext| {
-        ["heic", "heif", "avif", "jxl", "hdr", "rgbe"]
-            .iter()
-            .any(|s| ext.eq_ignore_ascii_case(s))
-    }) {
-        return load_with_scratch(path, &scratch);
-    }
-    wic(path, &scratch, Some(240), &mut Origin::default(), None)
-        .map_err(|e| e.to_string())?
-        .ready()
-        .ok_or_else(|| tr!(LoadingCancelled).into())
+    let image = match kind {
+        Container::Jxl => crate::jxl::decode_for_view(input, scratch, origin)?,
+        Container::Exr => crate::exr::read(path, input, max_side)?,
+        Container::Avif | Container::Heif => crate::heif::decode_for_view(path, input, origin)?,
+        Container::Radiance => radiance::decode(input).map_err(|e| e.to_string())?,
+        _ => {
+            let loaded =
+                wic(path, input, scratch, max_side, origin, limit).map_err(|e| e.to_string())?;
+            return Ok((loaded, kind));
+        }
+    };
+    Ok((Load::Ready(image), kind))
 }
 
 fn wic(
     path: &Path,
+    mut input: BufReader<File>,
     scratch: &Scratch,
     max_side: Option<u32>,
     origin: &mut Origin,
@@ -289,7 +299,7 @@ fn wic(
         if max_side.is_none()
             && container == GUID_ContainerFormatJpeg
             && let Some((meta, bytes)) =
-                crate::gain::jpeg(path, markers.insert(crate::gain::Jpeg::default()))
+                crate::gain::jpeg_pair(&mut input, markers.insert(crate::gain::Jpeg::default()))
         {
             // Gain codes are data, not sRGB, and share the primary orientation.
             // The WIC stream borrows bytes only until the second frame is copied.
@@ -371,9 +381,7 @@ fn wic(
             Output::Linear
         } else {
             tags = if container == GUID_ContainerFormatPng {
-                File::open(path)
-                    .ok()
-                    .and_then(|file| color::png_tags(BufReader::new(file)))
+                color::png_tags(input)
             } else {
                 None
             };
@@ -656,8 +664,11 @@ mod tests {
         let data = vec![123u16; (width * height * 4) as usize];
         let original = data.as_ptr();
         scratch.recycle(data);
-        let decode =
-            |limit| load_for_view(&path, &scratch, &mut Origin::default(), Some(limit)).unwrap();
+        let decode = |limit| {
+            load_for_view(&path, &scratch, &mut Origin::default(), Some(limit))
+                .unwrap()
+                .0
+        };
         let unpadded = u64::from(width) * u64::from(height) * 8;
         let Load::OverBudget(required) = decode(unpadded) else {
             panic!("strip overlap was not charged");
@@ -682,7 +693,7 @@ mod tests {
         let image = load(&path).unwrap();
         let level = u64::from(image.width) * u64::from(image.height) * 4;
         let origin = &mut Origin::default();
-        let result = load_for_view(&path, &Scratch::default(), origin, Some(level)).unwrap();
+        let (result, _) = load_for_view(&path, &Scratch::default(), origin, Some(level)).unwrap();
         assert!(matches!(result, Load::OverBudget(bytes) if bytes == image.texture_bytes()));
     }
 
@@ -727,7 +738,7 @@ mod tests {
                 let decoded = load_for_view(&path, &Scratch::default(), &mut origin, None);
                 std::fs::remove_file(&path).unwrap();
                 assert!(matches!(origin, Origin::Wic { cicp: Some(t), .. } if t == tags));
-                let color = match (depth, decoded.unwrap().ready().unwrap().pixels) {
+                let color = match (depth, decoded.unwrap().0.ready().unwrap().pixels) {
                     (BitDepth::Eight, Pixels::Encoded8(data, color)) => {
                         assert_eq!(data, rgba8);
                         color

@@ -92,7 +92,7 @@ impl Viewer {
                 format,
                 ExportFormat::Png | ExportFormat::Jpeg | ExportFormat::Tiff
             )
-            && common_wic_image(&key.path)
+            && self.kind.common_wic()
         {
             return Ok(file::SaveData::SdrCrop {
                 format,

@@ -7,14 +7,6 @@ use crate::{
 use std::time::Duration;
 use windows::Storage::Streams::InMemoryRandomAccessStream;
 
-fn common_wic_image(path: &std::path::Path) -> bool {
-    path.extension().is_some_and(|s| {
-        ["png", "jpg", "jpeg", "bmp", "gif"]
-            .iter()
-            .any(|v| s.eq_ignore_ascii_case(v))
-    })
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Save,
@@ -283,11 +275,7 @@ impl Viewer {
         )
     }
     fn jpeg_gain(&self) -> bool {
-        self.has_gain
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|key| file::is_jpeg(&key.path))
+        self.has_gain && self.current.is_some() && self.kind == crate::decode::Container::Jpeg
     }
 
     fn modes(&self, target: Target) -> &'static [ExportMode] {
@@ -646,7 +634,7 @@ impl Viewer {
                 let write = self.file_actions.begin_copy();
                 // Ordinary SDR photos convert to an oriented sRGB PNG on the
                 // worker. HDR and native codecs use the full GPU source.
-                let wic = !self.hdr && common_wic_image(&key.path);
+                let wic = !self.hdr && self.kind.common_wic();
                 let bitmap = if wic {
                     None
                 } else {

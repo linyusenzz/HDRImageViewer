@@ -5,7 +5,14 @@ use crate::{
     decode::{Image, Pixels, Scratch, pixel_count},
     gain::Pair,
 };
-use std::{ffi::c_void, io::Read, path::Path, ptr};
+#[cfg(test)]
+use std::path::Path;
+use std::{
+    ffi::c_void,
+    fs::File,
+    io::{BufReader, Read},
+    ptr,
+};
 
 mod encode;
 pub use encode::encode;
@@ -337,17 +344,21 @@ fn decode_stream(
 
 #[cfg(test)]
 pub fn decode(path: &Path, scratch: &Scratch) -> Result<Image, String> {
-    decode_for_view(path, scratch, &mut crate::decode::Origin::default())
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    decode_for_view(
+        BufReader::new(file),
+        scratch,
+        &mut crate::decode::Origin::default(),
+    )
 }
 
 pub fn decode_for_view(
-    path: &Path,
+    file: BufReader<File>,
     scratch: &Scratch,
     origin: &mut crate::decode::Origin,
 ) -> Result<Image, String> {
     const LIMIT: u64 = 512 << 20;
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let len = file.get_ref().metadata().map_err(|e| e.to_string())?.len();
     if len > LIMIT {
         return Err(tr!(JxlLimit).into());
     }

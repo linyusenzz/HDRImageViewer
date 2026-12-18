@@ -181,6 +181,7 @@ pub struct Viewer {
     display_task: Option<ComponentTask>,
     display_timer: Option<ComponentTimer>,
     display_known: bool,
+    kind: crate::decode::Container,
     has_gain: bool,
     hdr: bool,
     apple: bool,
@@ -470,20 +471,10 @@ impl Viewer {
             job.cancel();
         }
         self.exif = None;
-        let ext = key
-            .path
-            .extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_uppercase();
-        self.decoder = match ext.as_str() {
-            "HEIC" | "HEIF" | "AVIF" => "libheif".into(),
-            "JXL" => "libjxl".into(),
-            "EXR" => "OpenEXR".into(),
-            "HDR" | "RGBE" => "Radiance".into(),
-            _ => format!("WIC {ext}"),
-        };
-        self.format = texture.format_name(&ext);
+        self.kind = texture.kind;
+        let (label, decoder) = self.kind.description(&key.path);
+        self.decoder = decoder;
+        self.format = texture.format_name(&label);
         let size = if key.length >= 1048576 {
             format!("{:.1} MB", key.length as f64 / 1048576.)
         } else {
@@ -532,7 +523,8 @@ impl Viewer {
             self.cache.leave(old, previous);
         }
         self.schedule_neighbours(ctx, path);
-        self.live.probe(ctx, self.current.as_ref().unwrap().clone());
+        self.live
+            .probe(ctx, self.current.as_ref().unwrap().clone(), self.kind);
         if let Some(last) = self.skipped.last() {
             self.error = Some(tr!(
                 SkippedImages,

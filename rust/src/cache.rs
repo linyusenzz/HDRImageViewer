@@ -121,7 +121,8 @@ impl Key {
         }
         let mut origin = decode::Origin::default();
         let budget = limit.map(|(available, _)| available);
-        let loaded = decode::load_for_view(&self.path, &device.scratch, &mut origin, budget)?;
+        let (loaded, kind) =
+            decode::load_for_view(&self.path, &device.scratch, &mut origin, budget)?;
         if cancelled() || Self::read(self.path.clone())? != *self {
             return Err(tr!(ChangedOrCancelled).into());
         }
@@ -137,7 +138,7 @@ impl Key {
             }
         }
         let mut prepared = device.submit(image)?;
-        prepared.set_origin(origin);
+        prepared.set_origin(origin, kind);
         prepared.enable_fit_cache(|| self.on_fixed_disk());
         Ok(Load::Ready(Box::new(prepared)))
     }

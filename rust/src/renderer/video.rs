@@ -49,6 +49,7 @@ impl Frame {
                 CreateDirect3D11SurfaceFromDXGISurface(&image.cast::<IDXGISurface>()?)?.cast()?;
             Ok(Self {
                 texture: Texture {
+                    kind: Default::default(),
                     origin: Default::default(),
                     view,
                     fit: fit::State::Source,
