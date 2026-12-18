@@ -17,14 +17,31 @@ $picture = Copy-Item -LiteralPath (Join-Path $Integration 'synthetic-hdr-pq-640x
 $hash = (Get-FileHash -LiteralPath $picture.FullName).Hash
 $process = $null
 $old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_SETTINGS_DIR
-$widths = 360,420,470,490,510,530,550,570,590,610,630,650,660,710,750,780,830,870,920,980,1040,1100,1200,1320
+$widths = 360,420,421,425,430,435,440,445,450,460,470,490,510,530,550,570,590,610,630,650,660,710,750,780,830,870,920,980,1040,1100,1200,1320
 $baseline = @{}
+$positions = @{}
+$geometry = Join-Path $root.FullName 'title-layout.csv'
 $commands = [ordered]@{
     OpenImageButton = '打开图片'
     TopCropButton = '裁切'
     SingleLayerHdrSaveAsButton = '单层 HDR 另存为'
     TopInspectorToggleButton = '切换详情栏'
     ViewerToolsButton = '亮度分析'
+}
+
+function Read-LayoutTree([string]$Record, [int]$Depth) {
+    $json = winapp ui inspect -a $process.Id --depth $Depth --json
+    if ($LASTEXITCODE) { throw "Could not inspect $Record" }
+    $json | Set-Content -LiteralPath (Join-Path $root.FullName "$Record.json")
+    return ($json | ConvertFrom-Json).windows
+}
+
+function Get-LayoutControls($Nodes) {
+    foreach ($node in $Nodes) {
+        if (!$node.isOffscreen -and ($node.type -eq 'ToolTip' -or $node.automationId -in $commands.Keys -or
+            $node.automationId -in 'MoreButton','ViewerFileName','FilmstripToggleButton')) { $node }
+        if ($node.children) { Get-LayoutControls $node.children }
+    }
 }
 
 function Set-LayoutSize([int]$Width, [int]$Height) {
@@ -43,13 +60,15 @@ try {
         $process.Refresh()
         try {
             Invoke-ViewerInput hover ImageStatusText --dwell-time 880
-            $info = winapp ui inspect -a $process.Id --depth 15 | Out-String -Width 900
-            $info | Set-Content -LiteralPath (Join-Path $root.FullName "$build-status.txt")
-            $info = $info -replace '\s+', ' '
-            if ($LASTEXITCODE -or $info -notmatch 'FilmstripToggleButton Button "显示或隐藏缩略图 \(B\)" \[on\] \([^)]+\) \[disabled\]') {
+            $windows = Read-LayoutTree "$build-status" 15
+            $nodes = @(Get-LayoutControls $windows.elements)
+            $strip = @($nodes | Where-Object automationId -eq 'FilmstripToggleButton')
+            if ($strip.Count -ne 1 -or $strip[0].name -cne '显示或隐藏缩略图 (B)' -or
+                $strip[0].toggleState -ne 'on' -or $strip[0].isEnabled) {
                 throw "Wrong single-image filmstrip toggle state in $build"
             }
-            if (!$info.Contains('ToolTip "日出 照片 20261218.png↵SingleLayerHdr↵')) {
+            $tips = $nodes | Where-Object type -eq ToolTip | ForEach-Object { $_.name -replace '[↵\r\n]+', '↵' }
+            if (!($tips -like '*日出 照片 20261218.png↵SingleLayerHdr↵*')) {
                 throw "Missing image name or classification in $build status tooltip"
             }
             Write-Output "Verified $build filmstrip toggle and image status tooltip"
@@ -60,28 +79,56 @@ try {
         foreach ($width in $widths) {
             $height = if ($width -eq 360) { 255 } else { 570 }
             Set-LayoutSize $width $height
-            $tree = winapp ui inspect -a $process.Id --depth 8 | Out-String -Width 500
-            $tree | Set-Content -LiteralPath (Join-Path $root.FullName "$build-$width.txt")
-            $tree = $tree -replace '\s+', ' '
-            if ($LASTEXITCODE -or $tree -notmatch 'Window ".+?" \(-?\d+,-?\d+ (\d+)x(\d+)\)') { throw 'Missing window bounds' }
-            $size = "$($Matches[1])x$($Matches[2])"
+            $windows = Read-LayoutTree "$build-$width" 8
+            $window = @($windows | Where-Object { [long]$_.hwnd -eq $process.MainWindowHandle.ToInt64() })
+            if ($window.Count -ne 1) { throw "Missing main window bounds for $build $width" }
+            $outer = $window[0].elements[0]
+            $size = "$($outer.width)x$($outer.height)"
             if ($width -eq 360 -and $size -ne "$([math]::Ceiling(420*$dpi/96))x$([math]::Ceiling(320*$dpi/96))") {
                 throw "Wrong minimum size for $build at DPI $dpi - $size"
             }
-            if ($tree -notmatch '\bMoreButton Button "更多选项" \(-?\d+,-?\d+ (\d+)x(\d+)\)' -or
-                [int]$Matches[1] -lt 32*$dpi/96 -or $tree -notmatch 'ViewerFileName Text ".+?" \(-?\d+,-?\d+ \d+x\d+\)') {
-                throw "Missing menu or filename at $build $width"
+            $controls = @{}
+            foreach ($element in Get-LayoutControls $outer.children) {
+                if ($element.automationId) { $controls[$element.automationId] = $element }
             }
-            $visible = foreach ($id in $commands.Keys) {
-                if ($tree -match "\b$id Button ") {
-                    $bounds = '\b' + $id + ' Button "' + [regex]::Escape($commands[$id]) + '" (?:\[[^\]]+\] )*\(-?\d+,-?\d+ (\d+)x(\d+)\)'
-                    if ($tree -notmatch $bounds -or [int]$Matches[1] -lt 32*$dpi/96 -or [int]$Matches[2] -lt 32*$dpi/96) {
+            $visible = @($commands.Keys | Where-Object { $controls.ContainsKey($_) })
+            $row = "$size $($visible -join ',')"
+            foreach ($id in $visible + @('MoreButton','ViewerFileName')) {
+                $element = $controls[$id]
+                if ($id -eq 'ViewerFileName') {
+                    if ($element.type -ne 'Text' -or $element.name -cne $picture.Name -or
+                        $element.width -le 0 -or $element.height -le 0) { throw "Missing filename at $build $width" }
+                } else {
+                    $label = if ($id -eq 'MoreButton') { '更多选项' } else { $commands[$id] }
+                    if ($element.type -ne 'Button' -or $element.name -cne $label -or
+                        $element.width -lt 32*$dpi/96 -or $element.height -lt 32*$dpi/96) {
                         throw "$id clipped, offscreen or mislabelled at $build $width"
                     }
-                    $id
+                }
+                $entry = [pscustomobject]@{
+                    Build = $build; Window = $width; ID = $id; Name = $element.name
+                    X = $element.x - $outer.x; Y = $element.y - $outer.y
+                    Width = $element.width; Height = $element.height
+                }
+                $entry | Export-Csv -LiteralPath $geometry -Append
+                $key = "$width-$id"
+                if ($build -eq 'official') { $positions[$key] = $entry; continue }
+                $expected = $positions[$key]
+                if (!$expected -or $expected.Name -cne $entry.Name) { throw "Unexpected control $key" }
+                # At minimum width the release's trimmed filename bounds
+                # vary with the text. Report the exact difference even when
+                # it fits within one rounded DIP. Buttons use physical pixels.
+                foreach ($property in 'X','Y','Width','Height') {
+                    $delta = [Math]::Abs($expected.$property - $entry.$property)
+                    $limit = if ($id -eq 'ViewerFileName' -and $property -eq 'Width' -and $width -le 420) {
+                        [Math]::Ceiling($dpi / 96)
+                    } else { 1 }
+                    if ($delta) { Write-Output "$key $property - official $($expected.$property) px, Rust $($entry.$property) px" }
+                    if ($delta -gt $limit) {
+                        throw "$key $property differs by $delta pixels. See $geometry"
+                    }
                 }
             }
-            $row = "$size $($visible -join ',')"
             if ($build -eq 'official') {
                 $baseline[$width] = $row
             } elseif ($row -ne $baseline[$width]) {

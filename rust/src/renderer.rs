@@ -312,11 +312,7 @@ impl PixelPlane<'_> {
         }
         let size = (self.width, self.height);
         // SAFETY: plane_data validated dimensions, row pitch and storage.
-        let mut samples =
-            unsafe { Grid::capture(self.encoding, &self.data(), size, gain_grid.unwrap_or(size)) };
-        if gain_grid.is_none() {
-            samples.decode(self.encoding, None);
-        }
+        let samples = unsafe { Grid::capture(self.encoding, &self.data(), size, gain_grid) };
         Some(Box::new(samples))
     }
 }
@@ -336,6 +332,13 @@ impl Prepared {
 
     pub fn needs_cleanup(&self) -> bool {
         self.spare.is_some() || self.texture.bytes >= 8 * 1024 * 1024
+    }
+
+    pub fn large_upload(&self) -> bool {
+        self.texture.bytes > crate::cache::BUDGET / 4
+            || self.spare.as_ref().is_some_and(|v| {
+                v.capacity() as u64 * size_of::<u16>() as u64 > crate::cache::BUDGET / 4
+            })
     }
 }
 

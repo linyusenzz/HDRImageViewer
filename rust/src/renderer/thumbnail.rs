@@ -64,10 +64,17 @@ impl Preview {
         plane: super::PixelPlane<'_>,
         meta: Option<crate::gain::Metadata>,
     ) -> Self {
+        Self::render(plane, meta, true)
+    }
+
+    fn render(
+        plane: super::PixelPlane<'_>,
+        meta: Option<crate::gain::Metadata>,
+        use_codes: bool,
+    ) -> Self {
         let (encoding, data) = (plane.encoding, plane.data());
         let narrow = encoding.narrow_scale();
         let (width, height) = (plane.width, plane.height);
-        let (w, h) = Self::size(width, height);
         let (transfer, gamut, white) = match encoding {
             Encoding::Half { gamut, white } => (5., gamut, white),
             Encoding::ScRgb => (5., 0., 1.),
@@ -79,6 +86,33 @@ impl Preview {
         let gamut = meta.map_or(gamut, |m| m.base_gamut);
         let transfer = meta.map_or(transfer, |m| u8::from(m.rec709) as f32);
         let to_byte = output_table(transfer >= 2.);
+        let color = |rgb| map_color(rgb, transfer, gamut, white, to_byte);
+        if use_codes
+            && meta.is_none()
+            && let Some(lut) = samples::PqSampling::Filmstrip.codes(encoding)
+        {
+            let max = lut.len() - 1;
+            let scale = 1. / max as f32;
+            return Self::raster(
+                width,
+                height,
+                |x, y| {
+                    // Only full-range 10/12/16-bit RGBA planes reach this path.
+                    // plane_data validated the pitch and the last readable pixel.
+                    let [r, g, b, a] = unsafe {
+                        data.pSysMem
+                            .cast::<u8>()
+                            .add(y * data.SysMemPitch as usize)
+                            .cast::<[u16; 4]>()
+                            .add(x)
+                            .read_unaligned()
+                    };
+                    let get = |v: u16| lut[(v as usize).min(max)];
+                    [get(r), get(g), get(b), (a as f32 * scale).min(1.)]
+                },
+                color,
+            );
+        }
         let input = match transfer as u8 {
             3 => Some(samples::pq_table()),
             2 => {
@@ -92,18 +126,6 @@ impl Preview {
             }
             _ => None,
         };
-        let mut bmp = header(w, h);
-        // Integrate four sub-pixel locations for large frames. WIC's
-        // independently loaded previews already pass through a box filter.
-        let taps = if width > w * 2 || height > h * 2 {
-            2
-        } else {
-            1
-        };
-        let coord = |v: u32, t: u32, n: u32, m: u32| {
-            ((2 * (v * taps + t) + 1) * n / (m * 2 * taps)) as usize
-        };
-        let inv = 1. / (taps * taps) as f32;
         // EXR and linear JXL use the same 16-bit representation. Images
         // tend to use a small subset of the possible exponents.
         let half = matches!(encoding, Encoding::Half { .. }).then(samples::half_table);
@@ -134,6 +156,58 @@ impl Preview {
                 }
             }
         };
+        Self::raster(
+            width,
+            height,
+            |sx, sy| {
+                let mut rgba = read(sx, sy);
+                if narrow != 0. {
+                    for channel in &mut rgba[..3] {
+                        *channel = (*channel * narrow - 16.) / 219.;
+                    }
+                }
+                rgba[3] = rgba[3].clamp(0., 1.);
+                for value in &mut rgba[..3] {
+                    *value = input.map_or(*value, |lut| {
+                        let v = *value;
+                        // The LUT ends at reference white. Preserve excursions
+                        // through the gamut matrix instead of changing their hue.
+                        if narrow != 0. && !(0.0..=1.0).contains(&v) {
+                            if transfer == 3. {
+                                samples::pq(v.abs()).copysign(v)
+                            } else {
+                                samples::hlg(v.max(0.))
+                            }
+                        } else {
+                            lut[(v.clamp(0., 1.) * 4096. + 0.5) as usize]
+                        }
+                    });
+                }
+                rgba
+            },
+            color,
+        )
+    }
+
+    fn raster(
+        width: u32,
+        height: u32,
+        read: impl Fn(usize, usize) -> [f32; 4],
+        color: impl Fn([f32; 3]) -> [u8; 3],
+    ) -> Self {
+        let (w, h) = Self::size(width, height);
+        let mut bmp = header(w, h);
+        // Integrate four sub-pixel locations for large frames. WIC's
+        // independently loaded previews already pass through a box filter.
+        let taps = if width > w * 2 || height > h * 2 {
+            2
+        } else {
+            1
+        };
+        let coord = |v: u32, t: u32, n: u32, m: u32| {
+            ((2 * (v * taps + t) + 1) * n / (m * 2 * taps)) as usize
+        };
+        let inv = 1. / (taps * taps) as f32;
         let coordinates: Vec<_> = (0..w)
             .map(|x| [coord(x, 0, width, w), coord(x, taps - 1, width, w)])
             .collect();
@@ -143,36 +217,17 @@ impl Preview {
                 let mut sum = [0.; 4];
                 for &sy in &rows[..taps as usize] {
                     for &sx in &columns[..taps as usize] {
-                        let mut rgba = read(sx, sy);
-                        if narrow != 0. {
-                            for channel in &mut rgba[..3] {
-                                *channel = (*channel * narrow - 16.) / 219.;
-                            }
-                        }
-                        let alpha = rgba[3].clamp(0., 1.);
+                        let rgba = read(sx, sy);
+                        let alpha = rgba[3];
                         for c in 0..3 {
-                            let channel = input.map_or(rgba[c], |lut| {
-                                let v = rgba[c];
-                                // The LUT ends at reference white. Preserve excursions
-                                // through the gamut matrix instead of changing their hue.
-                                if narrow != 0. && !(0.0..=1.0).contains(&v) {
-                                    if transfer == 3. {
-                                        samples::pq(v.abs()).copysign(v)
-                                    } else {
-                                        samples::hlg(v.max(0.))
-                                    }
-                                } else {
-                                    lut[(v.clamp(0., 1.) * 4096. + 0.5) as usize]
-                                }
-                            });
-                            sum[c] += channel * alpha;
+                            sum[c] += rgba[c] * alpha;
                         }
                         sum[3] += alpha;
                     }
                 }
                 let [r, g, b, a] = sum;
                 let rgb = [r, g, b].map(|v| v / a.max(0.00001));
-                let [r, g, b] = map_color(rgb, transfer, gamut, white, to_byte);
+                let [r, g, b] = color(rgb);
                 bmp.extend_from_slice(&[b, g, r, byte(a * inv)]);
             }
         }
@@ -321,6 +376,46 @@ fn cached(path: &Path) -> WinResult<Preview> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pq_preview_matches_float_path_with_padding_alpha_and_four_taps() {
+        for bits in [10, 12, 16] {
+            let max = ((1u32 << bits) - 1) as u16;
+            for (width, height) in [(93u32, 37u32), (641, 321)] {
+                // An odd pitch also exercises unaligned rows. Leave the last
+                // row without any trailing bytes, as native decoders can do.
+                let pitch = width * 8 + 3;
+                let mut bytes = Vec::new();
+                for y in 0..height {
+                    bytes.resize((pitch * y) as usize, std::mem::MaybeUninit::uninit());
+                    for x in 0..width {
+                        let i = x + y * width;
+                        let r = i.wrapping_mul(27077) as u16 & max;
+                        let g = [0, max / 2, 65415, u16::MAX][i as usize % 4];
+                        let a = [0, max / 2, max, u16::MAX][(i / 7) as usize % 4];
+                        for v in [r, g, max - r, a] {
+                            bytes.extend(v.to_ne_bytes().map(std::mem::MaybeUninit::new));
+                        }
+                    }
+                }
+                let plane = super::super::PixelPlane {
+                    width,
+                    height,
+                    pitch,
+                    bytes: &bytes,
+                    encoding: Encoding::Unorm {
+                        bits,
+                        transfer: 3.,
+                        gamut: 2.,
+                        narrow: false,
+                    },
+                };
+                let fast = Preview::from_plane(plane, None);
+                let reference = Preview::render(plane, None, false);
+                assert!(fast.bmp == reference.bmp, "{bits} bits, {width}x{height}");
+            }
+        }
+    }
     #[test]
     fn preview_keeps_aspect_alpha_and_channel_order() {
         let image = Image {

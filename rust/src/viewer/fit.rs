@@ -2,6 +2,8 @@
 //! independent of neighbour prefetch, and preserve the latest zoom and pan.
 use super::*;
 
+pub(super) const PREFETCH_IDLE: std::time::Duration = std::time::Duration::from_millis(600);
+
 #[derive(Default)]
 pub(super) struct Restore {
     generation: u64,
@@ -22,6 +24,19 @@ impl Restore {
 }
 
 impl Viewer {
+    pub(super) fn prefetch_quiet(&self) -> bool {
+        !self.loading
+            && self.worker.is_none()
+            && self.neighbours.is_none()
+            && self.settle_jump.is_none()
+            && self.restore.task.is_none()
+            && self.restore.pending.is_none()
+            && self.can_cache_current()
+            // The upload timer starts before the initial draw. Allow time
+            // for that presentation, but avoid a trim during navigation.
+            && self.last_draw.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(500))
+    }
+
     pub(super) fn analysis_visible(&self) -> bool {
         // Keep the chart and its texture alive until the panel finishes leaving.
         self.current.is_some() && self.inspector_mounted() && self.tab != 0 && !self.loading
@@ -131,4 +146,28 @@ impl Viewer {
         }
         Ok(())
     }
+}
+
+#[test]
+fn early_reclaim_requires_a_quiet_fit_view() {
+    let mut viewer = Viewer::default();
+    assert!(viewer.prefetch_quiet());
+    viewer.last_draw = Some(std::time::Instant::now());
+    assert!(!viewer.prefetch_quiet());
+    viewer.last_draw = Some(std::time::Instant::now() - PREFETCH_IDLE);
+    assert!(viewer.prefetch_quiet());
+    viewer.loading = true;
+    assert!(!viewer.prefetch_quiet());
+    viewer.loading = false;
+    viewer.restore.pending = Some(Action::Crop);
+    assert!(!viewer.prefetch_quiet());
+    viewer.restore.pending = None;
+    viewer.magnification = Zoom::Pixels(1.);
+    assert!(!viewer.prefetch_quiet());
+    viewer.magnification = Zoom::Fit;
+    viewer.page = Page::Settings;
+    assert!(!viewer.prefetch_quiet());
+    viewer.page = Page::Image;
+    viewer.tools.heatmap = true;
+    assert!(!viewer.prefetch_quiet());
 }

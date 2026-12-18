@@ -252,6 +252,18 @@ fn minimum_window(dpi: u32) -> (i32, i32) {
     (pixels(420), pixels(320))
 }
 
+// Reactor reports client DIPs. The release's minimum applies to the whole
+// HWND, including its DPI-dependent resize frame.
+pub fn at_minimum_width(window: isize) -> bool {
+    let hwnd = HWND(window as _);
+    let mut bounds = windows::Win32::Foundation::RECT::default();
+    unsafe {
+        window != 0
+            && GetWindowRect(hwnd, &mut bounds).is_ok()
+            && bounds.right - bounds.left <= minimum_window(GetDpiForWindow(hwnd)).0
+    }
+}
+
 unsafe extern "system" fn watch_proc(
     hwnd: HWND,
     msg: u32,

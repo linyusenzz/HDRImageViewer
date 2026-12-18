@@ -9,12 +9,24 @@ pub(super) const INSPECTOR_WIDTH: f64 = 352.;
 pub(super) struct Chrome {
     pub width: f64,
     pub height: f64,
+    pub(super) compact_title: bool,
     pub(super) narrow_inspector_requested: bool,
     pub(super) restart_dismissed: bool,
     pub(super) restored: Option<(WINDOWPLACEMENT, isize)>,
 }
 
 impl Chrome {
+    pub(super) fn resize(&mut self, width: f64, height: f64, minimum: bool) {
+        // At minimum size the release enters compact mode when commands
+        // leave the primary bar. A gradual resize with only More visible
+        // keeps the normal filename space. Growing exits compact mode.
+        let had_primary = TitleLayout::available(self.width - TitleLayout::RESERVED)
+            >= TitleLayout::MORE + TitleLayout::ICON_ONLY;
+        self.compact_title = minimum && (self.compact_title || self.width == 0. || had_primary);
+        self.width = width;
+        self.height = height;
+    }
+
     pub fn crop_height(&self) -> f64 {
         // Exclude the 48 DIP title bar, as in HomeRoot.ActualHeight.
         ((self.height - 48.) * 0.45).clamp(160., 240.)
@@ -133,14 +145,20 @@ impl TitleLayout {
     const BUTTON: f64 = 48.;
     const MORE: f64 = Self::BUTTON + Self::INSET;
     const SEPARATOR: f64 = 5.;
+    const RESERVED: f64 = 278.;
+    const ICON_ONLY: f64 = 68.;
 
-    fn new(width: f64, labels: [&str; 5]) -> Self {
-        let content = (width - if width < 420. { 296. } else { 278. }).max(Self::MORE);
-        let available = (content - (content * 0.35).min(360.) - 24.).max(Self::BUTTON);
+    fn available(content: f64) -> f64 {
+        (content - (content * 0.35).min(360.) - 24.).max(Self::BUTTON)
+    }
+
+    fn new(width: f64, compact: bool, labels: [&str; 5]) -> Self {
+        let content = (width - Self::RESERVED - if compact { 18. } else { 0. }).max(Self::MORE);
+        let available = Self::available(content);
         let show_labels = width >= 640.;
         let widths = labels.map(|label| {
             if !show_labels {
-                return 68.;
+                return Self::ICON_ONLY;
             }
             // Reserve a full 12 DIP em for CJK and a conservative advance
             // for Latin/Cyrillic. The button includes icon, padding and gap.
@@ -264,7 +282,11 @@ impl Viewer {
                 enabled: !cropping,
             },
         ];
-        let layout = TitleLayout::new(self.chrome.width, commands.map(|cmd| cmd.label));
+        let layout = TitleLayout::new(
+            self.chrome.width,
+            self.chrome.compact_title,
+            commands.map(|cmd| cmd.label),
+        );
         let mut primary: Vec<View> = Vec::new();
         let mut overflow = Vec::new();
         let item = |id: &'static str,
@@ -273,16 +295,18 @@ impl Viewer {
                     glyph: &'static str,
                     action: Action,
                     enabled| {
-            keyed(
-                id,
-                AppBarButton::new()
-                    .automation_id(id)
-                    .automation_name(name)
-                    .label(label)
-                    .icon(Icon::font(glyph))
-                    .is_enabled(enabled)
-                    .on_click(ctx.callback(move |()| Message::Action(action))),
-            )
+            let button = AppBarButton::new()
+                .automation_id(id)
+                .automation_name(name)
+                .label(label)
+                .icon(Icon::font(glyph))
+                .is_enabled(enabled)
+                .on_click(ctx.callback(move |()| Message::Action(action)));
+            if let Some(cmd) = commands.iter().find(|cmd| cmd.id == id) {
+                keyed(id, button.automation_help_text(cmd.tip).tooltip(cmd.tip))
+            } else {
+                keyed(id, button)
+            }
         };
         for (i, cmd) in commands.iter().copied().enumerate() {
             if i >= layout.visible {
@@ -422,7 +446,7 @@ impl Viewer {
             .grid_column(1)
             .text(&filename)
             .automation_id("ViewerFileName")
-            .margin(Thickness::xy(12., 0.))
+            .margin(Thickness::new(0., 0., 12., 0.))
             .vertical_alignment(VerticalAlignment::Center)
             .text_alignment(TextAlignment::Center)
             .text_trimming(TextTrimming::CharacterEllipsis)
@@ -437,9 +461,14 @@ impl Viewer {
                 WindowTitleBarHeight::Tall
             })
             .height(if full { 0. } else { 48. })
-            .content(
+            // LeftHeader avoids the compact ContentPresenter margin when
+            // resizing. Keep WinUI's TitleBarLeftHeaderPaddingWidth before
+            // the commands and the release's column gap before the filename.
+            .left_header(
                 Grid::new()
+                    .margin(Thickness::new(14., 0., 0., 0.))
                     .width(layout.content)
+                    .column_spacing(12.)
                     .columns([GridLength::Auto, GridLength::STAR])
                     .children((commands.vertical_alignment(VerticalAlignment::Center), name)),
             )
@@ -646,7 +675,7 @@ mod tests {
     fn overflow_keeps_its_full_width_before_adding_the_left_inset() {
         let labels = ["打开", "裁剪", "导出", "信息", "分析"];
         for (width, inset) in [(405., 0.), (455., 4.), (515., 4.), (1305., 4.)] {
-            let layout = TitleLayout::new(width, labels);
+            let layout = TitleLayout::new(width, width == 405., labels);
             assert_eq!(layout.inset, inset);
             let used = TitleLayout::BUTTON
                 + layout.inset
@@ -658,8 +687,25 @@ mod tests {
                 };
             assert!(used + 24. <= layout.content);
         }
-        let partial = TitleLayout::new(410., labels);
+        let partial = TitleLayout::new(410., true, labels);
         assert!((partial.inset - 2.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn title_recovers_filename_space_after_leaving_minimum_width() {
+        let mut chrome = Chrome::default();
+        chrome.resize(1305., 800., false);
+        chrome.resize(405., 450., true);
+        assert!(chrome.compact_title);
+        chrome.resize(405., 520., true);
+        assert!(chrome.compact_title);
+        chrome.resize(406., 520., false);
+        assert!(!chrome.compact_title);
+        chrome.resize(405., 520., true);
+        assert!(!chrome.compact_title);
+        chrome.resize(615., 520., false);
+        chrome.resize(405., 520., true);
+        assert!(chrome.compact_title);
     }
 
     #[test]
@@ -675,7 +721,7 @@ mod tests {
             (945, 4),
             (965, 5),
         ] {
-            let layout = TitleLayout::new(width as f64, chinese);
+            let layout = TitleLayout::new(width as f64, width == 405, chinese);
             assert_eq!(layout.visible, expected, "client width {width}");
         }
         for labels in [
@@ -689,7 +735,7 @@ mod tests {
             ],
         ] {
             for width in 405..=1700 {
-                let layout = TitleLayout::new(width as f64, labels);
+                let layout = TitleLayout::new(width as f64, width == 405, labels);
                 let used = TitleLayout::MORE
                     + layout.widths[..layout.visible].iter().sum::<f64>()
                     + if layout.visible > 3 {

@@ -129,6 +129,7 @@ pub enum Message {
     ArrowFocus(bool),
     ChromeHover(bool),
     ChromeFocus(bool),
+    ReleasePrefetch,
     ReleaseScratch,
     Restored(u64, Key, Result<Box<Prepared>, String>),
     ResumePreload(Key),
@@ -717,8 +718,8 @@ impl Viewer {
             Message::Tools(update) => self.update_analysis(ctx, update)?,
             Message::Size(size) => {
                 if size.width > 0. {
-                    self.chrome.width = size.width;
-                    self.chrome.height = size.height;
+                    let minimum = size.width <= 420. && display::at_minimum_width(self.window);
+                    self.chrome.resize(size.width, size.height, minimum);
                 }
             }
             Message::Window(window) => {
@@ -1036,6 +1037,26 @@ impl Viewer {
                     self.prefetch(ctx);
                 }
             }
+            Message::ReleasePrefetch => {
+                self.idle = None;
+                // Once a burst of large uploads is over, reclaim the decoder
+                // buffer and neighbour surfaces. Keep the current source for
+                // zoom, analysis and export until its normal idle deadline.
+                if self.prefetch_quiet()
+                    && let Some(renderer) = &self.renderer
+                {
+                    renderer.scratch.release();
+                    self.cache.compact(renderer);
+                    renderer.trim_allocations();
+                    if !renderer.can_cache_active() {
+                        return Ok(());
+                    }
+                }
+                self.idle = Some(ctx.set_timeout(
+                    std::time::Duration::from_secs(2) - fit::PREFETCH_IDLE,
+                    Message::ReleaseScratch,
+                ));
+            }
             Message::ReleaseScratch => {
                 self.idle = None;
                 let cache_current = self.can_cache_current();
@@ -1065,10 +1086,14 @@ impl Viewer {
                 }
             }
             Message::Ready(key, result) => {
-                if matches!(&result,Ok(Load::Ready(item)) if item.needs_cleanup()) {
-                    self.idle = Some(
-                        ctx.set_timeout(std::time::Duration::from_secs(2), Message::ReleaseScratch),
-                    );
+                if let Ok(Load::Ready(item)) = &result
+                    && item.needs_cleanup()
+                {
+                    self.idle = Some(if item.large_upload() {
+                        ctx.set_timeout(fit::PREFETCH_IDLE, Message::ReleasePrefetch)
+                    } else {
+                        ctx.set_timeout(std::time::Duration::from_secs(2), Message::ReleaseScratch)
+                    });
                 }
                 if !self.worker.as_ref().is_some_and(|(k, _)| k == &key) {
                     return Ok(());
