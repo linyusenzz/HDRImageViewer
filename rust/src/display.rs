@@ -209,6 +209,18 @@ pub enum WindowEvent {
     HostFocus,
 }
 
+pub fn primary_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    unsafe {
+        let key = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+            VK_LBUTTON
+        } else {
+            VK_RBUTTON
+        };
+        GetAsyncKeyState(i32::from(key.0)) < 0
+    }
+}
+
 pub fn host_has_focus(window: isize) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     window != 0 && unsafe { GetFocus() == HWND(window as _) }

@@ -169,6 +169,8 @@ pub struct Viewer {
     retry: i32,
     navigation: navigation::Navigation,
     wheel: Option<wheel::Subscription>,
+    overflow: Option<crate::overflow::Subscription>,
+    focus_timer: Option<ComponentTimer>,
     idle: Option<ComponentTimer>,
     restore: fit::Restore,
     last_draw: Option<std::time::Instant>,
@@ -621,6 +623,15 @@ impl Viewer {
                 }
             }
             Message::Restored(id, key, result) => self.finish_restore(ctx, id, key, result)?,
+            // A pointer-opened menu can still leave keyboard focus on the
+            // canvas. Let Escape dismiss More before exiting the current tool.
+            Message::Action(Action::Escape)
+                if self.page == Page::Image
+                    && !self.file_actions.modal()
+                    && self
+                        .overflow
+                        .as_ref()
+                        .is_some_and(|menu| menu.close_if_open()) => {}
             // Escape closes crop tools first. A second press leaves fullscreen.
             Message::Action(Action::Crop | Action::Escape) if self.crop.is_some() => {
                 // Cancel stays available even when the next file has only a
@@ -715,6 +726,7 @@ impl Viewer {
                 }
             }
             Message::Window(window) => {
+                self.overflow = crate::overflow::subscribe(window).ok();
                 self.window = window;
                 let completion = ctx.completion();
                 let sub = wheel::subscribe(move |delta, ctrl, position| {
@@ -784,6 +796,7 @@ impl Viewer {
                 self.file_actions.close_with_window(ctx);
             }
             Message::WindowEvent(display::WindowEvent::HostFocus) => {
+                self.focus_timer = None;
                 // If focus is still parked on the host after WinUI processes
                 // WM_SETFOCUS, XAML will not receive any navigation keys.
                 if self.page == Page::Image
@@ -791,7 +804,20 @@ impl Viewer {
                     && !self.file_actions.modal()
                     && display::host_has_focus(self.window)
                 {
-                    _ = self.canvas.request_focus();
+                    // The button can still own the pointer here. Moving focus
+                    // before release cancels the click and prevents More opening.
+                    if display::primary_pressed() {
+                        self.focus_timer = Some(ctx.set_timeout(
+                            std::time::Duration::from_millis(32),
+                            Message::WindowEvent(display::WindowEvent::HostFocus),
+                        ));
+                    } else if !self
+                        .overflow
+                        .as_ref()
+                        .is_some_and(|menu| menu.focus_if_open())
+                    {
+                        _ = self.canvas.request_focus();
+                    }
                 }
             }
             Message::WindowEvent(display::WindowEvent::Output) => {

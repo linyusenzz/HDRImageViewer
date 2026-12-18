@@ -11,6 +11,7 @@ param(
     [switch]$CheckShortcut,
     [switch]$SkipExport,
     [switch]$SkipImageMenu,
+    [ValidateRange(10,1500)][int]$HoldMs = 95,
     [ValidateRange(1,20)][int]$Rounds = 2
 )
 $ErrorActionPreference = 'Stop'
@@ -77,12 +78,12 @@ public static class ViewerMenuPointer {
                 != IntPtr.Zero ? (int)hit : int.MinValue;
         } finally { SetThreadDpiAwarenessContext(old); }
     }
-    public static void Click(int x, int y, uint pid, bool right) {
+    public static void Click(int x, int y, uint pid, bool right, int holdMs) {
         var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
         try {
             Check(new Point { X = x, Y = y }, pid, true);
             mouse_event(right ? 8u : 2u, 0, 0, 0, UIntPtr.Zero);
-            try { System.Threading.Thread.Sleep(right ? 40 : 95); }
+            try { System.Threading.Thread.Sleep(right ? 40 : holdMs); }
             finally { mouse_event(right ? 16u : 4u, 0, 0, 0, UIntPtr.Zero); }
             if (!GetCursorPos(out var actual) || actual.X != x || actual.Y != y)
                 throw new Exception("Pointer interrupted during click");
@@ -128,7 +129,7 @@ function Invoke-MenuPointer([string]$Selector, [switch]$Right) {
     Assert-ActiveViewer
     if ($element.Current.BoundingRectangle -ne $bounds) { throw "$Selector moved during hover" }
     if (!$Right) { $hit = [ViewerMenuPointer]::HitTest($hwnd, $x, $y, $process.Id) }
-    [ViewerMenuPointer]::Click($x, $y, $process.Id, $Right.IsPresent)
+    [ViewerMenuPointer]::Click($x, $y, $process.Id, $Right.IsPresent, $HoldMs)
     if (!$Right) { return [pscustomobject]@{ Width=$bounds.Width; Height=$bounds.Height; HitTest=$hit } }
 }
 $settingsButton = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'SettingsNavigationItem')
@@ -253,6 +254,7 @@ function Test-MoreClick([string]$Build, [int]$Round) {
         [pscustomobject]@{
             Build = $Build; Round = $Round; Dpi = $dpi
             CanvasActivation = $script:canvasActivationUsed
+            HoldMs = $HoldMs
             InspectorShortcut = $shortcut
             MoreId = $more
             HitTest = $moreBounds.HitTest

@@ -19,6 +19,7 @@ mod heif;
 mod jxl;
 mod motion;
 mod native;
+mod overflow;
 mod renderer;
 mod settings;
 mod viewer;

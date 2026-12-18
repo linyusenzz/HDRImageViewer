@@ -153,7 +153,7 @@ impl TitleLayout {
     }
 
     fn new(width: f64, compact: bool, labels: [&str; 5]) -> Self {
-        let content = (width - Self::RESERVED - if compact { 18. } else { 0. }).max(Self::MORE);
+        let content = (width - Self::RESERVED - if compact { 17. } else { 0. }).max(Self::MORE);
         let available = Self::available(content);
         let show_labels = width >= 640.;
         let widths = labels.map(|label| {
@@ -688,7 +688,7 @@ mod tests {
             assert!(used + 24. <= layout.content);
         }
         let partial = TitleLayout::new(410., true, labels);
-        assert!((partial.inset - 2.1).abs() < 1e-6);
+        assert!((partial.inset - 2.75).abs() < 1e-6);
     }
 
     #[test]
