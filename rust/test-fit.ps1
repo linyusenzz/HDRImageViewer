@@ -1,0 +1,126 @@
+#Requires -Version 7.3
+# Exercise source recovery on a fixed local drive using a Chinese Windows desktop.
+param([string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'))
+$ErrorActionPreference = 'Stop'
+$exe = (Get-Item -LiteralPath $Viewer).FullName
+. (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
+. (Join-Path $PSScriptRoot 'bench/ViewerSave.ps1')
+. (Join-Path $PSScriptRoot 'bench/ViewerSize.ps1')
+Add-Type -AssemblyName PresentationCore
+Add-Type -TypeDefinition (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'bench/ScreenProbe.cs.txt') -Raw)
+[ViewerProbe]::Panorama = $true
+$root = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\fit-' + [guid]::NewGuid().ToString('N')))).FullName
+$out = (New-Item -ItemType Directory -Path (Join-Path $root 'output')).FullName
+$source = Join-Path $root '1.png'
+$next = Join-Path $root '2.png'
+[ViewerProbe]::Generate($source,$false,$true)
+[ViewerProbe]::Generate($next,$true)
+$before = (Get-FileHash -LiteralPath $source,$next).Hash
+$process = $null
+$old = $env:HDR_VIEWER_SETTINGS_DIR
+
+function Wait-IdleViewer {
+    Start-Sleep -Milliseconds 3900
+    $process.Refresh()
+    Write-Output ('Idle private MiB {0:F1}' -f ($process.PrivateMemorySize64/1MB))
+}
+
+function Test-FullResolutionExport([string]$Path) {
+    $file = [IO.File]::OpenRead($Path)
+    try {
+        $decode = [Windows.Media.Imaging.BitmapDecoder]::Create($file,
+            [Windows.Media.Imaging.BitmapCreateOptions]'PreservePixelFormat,IgnoreColorProfile',
+            [Windows.Media.Imaging.BitmapCacheOption]::OnDemand)
+        $frame = $decode.Frames[0]
+        if ($frame.Format -ne [Windows.Media.PixelFormats]::Rgb48 -or $frame.PixelWidth -ne 20003 -or $frame.PixelHeight -ne 1408) {
+            throw 'Expected a native-size RGB48 export'
+        }
+        # Cross the first texture boundary. A resized cached preview cannot
+        # reproduce all four-pixel colour runs at these source coordinates.
+        $row = [UInt16[]]::new(64*3)
+        $frame.CopyPixels([Windows.Int32Rect]::new(6880,704,64,1),$row,384,0)
+        for ($i=0;$i -lt 64;$i++) {
+            $r = [int]$row[$i*3]
+            $g = [int]$row[$i*3+1]
+            if (($i%8 -lt 4 -and $r-$g -lt 10000) -or ($i%8 -ge 4 -and $g-$r -lt 10000)) {
+                throw "Lost source detail at column $(6880+$i)"
+            }
+        }
+        Write-Output 'Verified original RGB48 detail across the first strip boundary'
+    } finally { $file.Dispose() }
+}
+
+try {
+    $env:HDR_VIEWER_SETTINGS_DIR = Join-Path $root 'prefs'
+    Start-TestViewer $source
+    Assert-ViewerText 'FolderPositionText Text "1 / 2"'
+    Assert-ViewerText '16 bit · PQ'
+    Wait-IdleViewer
+    Invoke-ViewerInput invoke NextImageButton
+    Assert-ViewerText 'ViewerFileName Text "2.png"'
+    Invoke-ViewerInput invoke PreviousImageButton
+    Assert-ViewerText 'ViewerFileName Text "1.png"'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
+    Assert-ViewerText '缩放 100%'
+    Assert-ViewerText '正在打开图片' -Absent
+    Start-Sleep -Milliseconds 600
+    if (![ViewerProbe]::HasDetail($process)) { throw 'Full detail did not survive recovery' }
+    Write-Output 'Verified 100% detail'
+    Invoke-ViewerInput invoke ZoomFitButton
+    Wait-IdleViewer
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    Assert-ViewerText 'AnalysisSummary Text "已分析'
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Wait-IdleViewer
+    Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
+    Assert-ViewerText 'SecondaryButton Button "导出 PNG"'
+    Invoke-ViewerInput invoke ExportFormatSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke 'HDR PNG (PQ)' --type ListItem
+    Assert-ViewerText '输出格式 · HDR PNG (PQ)'
+    Save-TestImage SecondaryButton 'full.png'
+    Test-FullResolutionExport (Join-Path $out 'full.png')
+    Wait-IdleViewer
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-ViewerText 'CropFrame'
+    Invoke-ViewerInput invoke CropAll
+    Assert-ViewerText 'CropSize Text "20003 × 1408 px"'
+    Invoke-ViewerInput invoke CancelCropButton
+    Assert-ViewerText 'CropFrame' -Absent
+    Wait-IdleViewer
+    # Only the timestamp of this generated fixture changes. A stale frame
+    # must never be used as the source of a crop or a new file.
+    [IO.File]::SetLastWriteTimeUtc($source,[IO.File]::GetLastWriteTimeUtc($source).AddMinutes(-1))
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-ViewerText '文件已更改，请刷新后重试'
+    Assert-ViewerText 'CropFrame' -Absent
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x74'
+    Assert-ViewerText '文件已更改，请刷新后重试' -Absent
+    Assert-ViewerText '正在打开图片' -Absent
+    Wait-IdleViewer
+    $process.Refresh()
+    if (![ProbeSize]::Resize($process.MainWindowHandle, 1100, 610)) { throw 'Could not resize viewer' }
+    Assert-ViewerText '16 bit · PQ'
+    Assert-ViewerText '正在打开图片' -Absent
+    Wait-IdleViewer
+    # Start recovery and switch to another original before it finishes.
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1 right'
+    Assert-ViewerText 'ViewerFileName Text "2.png"'
+    Start-Sleep -Milliseconds 850
+    Assert-ViewerText 'ViewerFileName Text "2.png"'
+    Assert-ViewerText '缩放 100%' -Absent
+    Assert-ViewerText '正在打开图片' -Absent
+    $tree = winapp ui inspect -a $process.Id --depth 12 | Out-String -Width 500
+    if ($LASTEXITCODE -or $tree -notmatch 'Group "图片查看区" \((-?\d+),(-?\d+) (\d+)x(\d+)\)') {
+        throw 'Cannot locate image canvas after resizing'
+    }
+    $x = [int]$Matches[1] + [int]$Matches[3]/2
+    $y = [int]$Matches[2] + [int]$Matches[4]/2
+    [ViewerProbe]::CheckGreen($process,$x,$y)
+    Close-TestViewer
+    if (Compare-Object $before (Get-FileHash -LiteralPath $source,$next).Hash) { throw 'Source pixels changed' }
+    Write-Output "Verified recovery, navigation and original hashes. Output in $out"
+} finally {
+    $env:HDR_VIEWER_SETTINGS_DIR = $old
+    Close-TestViewer
+}

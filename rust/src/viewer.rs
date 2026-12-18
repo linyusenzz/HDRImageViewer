@@ -3,6 +3,7 @@ mod analysis;
 mod chrome;
 mod crop;
 mod filmstrip;
+mod fit;
 mod gesture;
 use gesture::Contact;
 mod inspector;
@@ -79,6 +80,7 @@ pub enum Message {
     ChromeHover(bool),
     ChromeFocus(bool),
     ReleaseScratch,
+    Restored(u64, Key, Result<Box<Prepared>, String>),
     ResumePreload(Key),
     Ready(Key, Result<Option<Box<Prepared>>, String>),
     Drag(Contact),
@@ -113,6 +115,7 @@ pub struct Viewer {
     navigation: navigation::Navigation,
     wheel: Option<wheel::Subscription>,
     idle: Option<ComponentTimer>,
+    restore: fit::Restore,
     last_draw: Option<std::time::Instant>,
     settle_jump: Option<ComponentTimer>,
     worker: Option<(Key, ComponentTask)>,
@@ -211,6 +214,7 @@ impl Viewer {
     }
 
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
+        self.restore.cancel();
         _ = self.stop_live();
         self.loading = true;
         self.settle_jump = None;
@@ -377,6 +381,13 @@ impl Viewer {
             && old.path != path
             && old.path.parent() == path.parent()
         {
+            // The previous view can leave at 100% after its trim timer fired.
+            // A cache hit on the next page schedules no new upload.
+            if previous.can_cache_fit() && self.idle.is_none() {
+                self.idle = Some(
+                    ctx.set_timeout(std::time::Duration::from_secs(2), Message::ReleaseScratch),
+                );
+            }
             self.cache.leave(old, previous);
         }
         self.magnification = Zoom::Fit;
@@ -439,6 +450,15 @@ impl Viewer {
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match message {
+            Message::Restored(id, key, result) => self.finish_restore(ctx, id, key, result)?,
+            Message::Action(
+                a @ (Action::Crop
+                | Action::PlayMotion
+                | Action::File(actions::Command::Copy | actions::Command::Save)),
+            ) if self.defer_until_restored(a) => {}
+            Message::Action(Action::Escape) if self.restore.pending.is_some() => {
+                self.restore.pending = None;
+            }
             Message::Live(generation, update) => self.update_live(ctx, generation, update)?,
             Message::Crop(update) => {
                 if let Some(crop) = &mut self.crop {
@@ -781,12 +801,14 @@ impl Viewer {
             }
             Message::ReleaseScratch => {
                 self.idle = None;
-                if let Some(r) = &self.renderer {
+                let cache_current = self.can_cache_current();
+                if let Some(r) = &mut self.renderer {
                     r.scratch.release();
                     let drawing = self
                         .last_draw
                         .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1));
                     if self.worker.is_some()
+                        || self.restore.task.is_some()
                         || self.loading
                         || drawing
                         || self.settle_jump.is_some()
@@ -797,6 +819,10 @@ impl Viewer {
                             Message::ReleaseScratch,
                         ));
                     } else {
+                        self.cache.compact(r);
+                        if cache_current {
+                            r.cache_active_fit();
+                        }
                         r.trim_idle();
                     }
                 }
@@ -1065,6 +1091,7 @@ impl Component for Viewer {
         if self.current.is_some() || self.error.is_some() {
             self.opening_at_launch = false;
         }
+        self.sync_fit(ctx);
         self.sync_analysis(ctx);
         if self.inspector_visible()
             && self.tab == 0
@@ -1120,6 +1147,12 @@ impl Component for Viewer {
             surface.push(intro.into());
         }
         if (self.loading && (!loaded || self.requested.is_some()))
+            || (self.restore.task.is_some()
+                && (self.restore.pending.is_some()
+                    || !self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| r.fit_exact(self.zoom()))))
             || self.error.is_some()
             || self.file_actions.notice.is_some()
         {

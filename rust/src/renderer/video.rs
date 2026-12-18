@@ -50,6 +50,7 @@ impl Frame {
             Ok(Self {
                 texture: Texture {
                     view,
+                    fit: fit::State::Source,
                     strips: None,
                     width: width as f32,
                     height: height as f32,

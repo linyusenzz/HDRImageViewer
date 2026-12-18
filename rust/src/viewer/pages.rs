@@ -60,6 +60,7 @@ impl Viewer {
             self.draw()?;
             _ = self.canvas.request_focus();
         } else {
+            self.restore.cancel();
             self.strip.stop();
             self.queue.clear();
             if !self.loading {

@@ -83,7 +83,11 @@ pub struct Frame {
 }
 
 impl Renderer {
-    fn scene_buffer(&self, size: (u32, u32), staging: bool) -> WinResult<ID3D11Texture2D> {
+    pub(super) fn scene_buffer(
+        &self,
+        size: (u32, u32),
+        staging: bool,
+    ) -> WinResult<ID3D11Texture2D> {
         let mut desc = D3D11_TEXTURE2D_DESC {
             Width: size.0,
             Height: size.1,
@@ -162,7 +166,7 @@ impl Renderer {
         zoom: f32,
         comparison: Option<crate::settings::Mode>,
     ) -> WinResult<Pending> {
-        let texture = self.texture.as_ref().ok_or(E_POINTER)?;
+        let texture = self.source_texture()?;
         let layout = self.layout(texture, zoom);
         let region = Region::visible(self.size, layout);
         let size = region.target_size()?;

@@ -1,0 +1,409 @@
+//! Idle storage for large stills. Render the normal fit pass at the exact
+//! viewport resolution, then release the source views. The cached FP16 surface
+//! is only a presentation resource, never an input for analysis or export.
+use super::*;
+
+pub(super) enum State {
+    Source,
+    Reloadable,
+    Cached(Box<Frame>),
+}
+
+pub(super) struct Frame {
+    size: (u32, u32),
+    layout: [f32; 4],
+    controls: Controls,
+    buffer: ID3D11Texture2D,
+    actual: ID3D11Texture2D,
+    actual_layout: [f32; 4],
+    shader: ID3D11PixelShader,
+}
+
+impl Prepared {
+    pub fn enable_fit_cache(&mut self, local: impl FnOnce() -> bool) {
+        if self.texture.bytes > crate::cache::BUDGET / 2 && !self.texture.has_gain() && local() {
+            self.texture.fit = State::Reloadable;
+        }
+    }
+}
+
+impl Texture {
+    pub(super) fn cached_frame(&self) -> bool {
+        matches!(self.fit, State::Cached(_))
+    }
+
+    pub fn can_cache_fit(&self) -> bool {
+        matches!(self.fit, State::Reloadable)
+    }
+}
+
+impl Renderer {
+    pub fn can_cache_active(&self) -> bool {
+        self.texture.as_ref().is_some_and(Texture::can_cache_fit)
+    }
+    pub fn has_fit_frame(&self) -> bool {
+        self.texture.as_ref().is_some_and(Texture::cached_frame)
+    }
+
+    pub(super) fn source_texture(&self) -> WinResult<&Texture> {
+        self.texture
+            .as_ref()
+            .filter(|t| !t.cached_frame())
+            .ok_or_else(|| E_POINTER.into())
+    }
+
+    pub fn fit_needs_source(&self) -> bool {
+        let Some(Texture {
+            fit: State::Cached(frame),
+            ..
+        }) = self.texture.as_ref()
+        else {
+            return false;
+        };
+        let mut current = self.controls;
+        // Keyboard, filmstrip and other UI settings do not change display pixels.
+        current.prefs = crate::settings::Preferences {
+            mode: current.prefs.mode,
+            clip: current.prefs.clip,
+            ..frame.controls.prefs
+        };
+        self.size != frame.size || current != frame.controls || self.heatmap || self.split.is_some()
+    }
+
+    // Restoring the same file must keep any zoom and pan entered during decode.
+    pub fn restore_source(&mut self, prepared: Prepared) -> Result<(), String> {
+        if !self.has_fit_frame() || self.image_size() != Some(prepared.texture.dimensions()) {
+            return Err(tr!(FileChanged).into());
+        }
+        self.texture = Some(self.finish(prepared));
+        Ok(())
+    }
+
+    pub fn cache_active_fit(&mut self) {
+        if self.video.is_some() || self.heatmap || self.split.is_some() {
+            return;
+        }
+        if let Some(mut texture) = self.texture.take() {
+            self.cache_fit(&mut texture);
+            // Avoid waking an idle window repeatedly if allocation or geometry
+            // prevents compaction. A future upload can opt in again.
+            if texture.can_cache_fit() {
+                texture.fit = State::Source;
+            }
+            self.texture = Some(texture);
+        }
+    }
+
+    pub fn cache_fit(&self, texture: &mut Texture) {
+        // Preserve the original byte charge in Cache so idle compaction cannot
+        // cause extra speculative decodes or overcommit a restored neighbourhood.
+        // Two scRGB frames must together cost at most half the original.
+        let bytes = u64::from(self.size.0) * u64::from(self.size.1) * 8;
+        if !texture.can_cache_fit() || bytes > texture.bytes / 4 {
+            return;
+        }
+        let (w, h) = self.extents(texture, 1.);
+        if w * (self.size.0 as f32) < 1. || h * (self.size.1 as f32) < 1. {
+            return;
+        }
+        let layout = [w, h, offset(w, 0.), offset(h, 0.)];
+        // On allocation failure retain the complete original texture.
+        let Ok((view, frame)) = self.make_fit_frame(texture, layout) else {
+            return;
+        };
+        texture.strips = None;
+        texture.samples = None;
+        texture.view = view;
+        texture.fit = State::Cached(Box::new(frame));
+    }
+
+    fn make_fit_frame(
+        &self,
+        texture: &Texture,
+        layout: [f32; 4],
+    ) -> WinResult<(ID3D11ShaderResourceView, Frame)> {
+        let buffer = self.render_cached_view(texture, layout)?;
+        // Ctrl+1 and the actual-size menu are common immediately after a long
+        // pause. Render exactly the same centred source view as either command.
+        let fit = (self.size.0 as f32 / texture.width).min(self.size.1 as f32 / texture.height);
+        let (w, h) = self.extents(texture, 1. / fit);
+        let actual_layout = [w, h, offset(w, 0.), offset(h, 0.)];
+        let actual = self.render_cached_view(texture, actual_layout)?;
+        let (view, shader) = unsafe {
+            (
+                created(|out| {
+                    self.device
+                        .CreateShaderResourceView(&buffer, None, Some(out))
+                })?,
+                created(|out| {
+                    self.device.CreatePixelShader(
+                        include_bytes!("../../shaders/Fit.PS.cso"),
+                        None,
+                        Some(out),
+                    )
+                })?,
+            )
+        };
+        Ok((
+            view,
+            Frame {
+                size: self.size,
+                layout,
+                controls: self.controls,
+                buffer,
+                actual,
+                actual_layout,
+                shader,
+            },
+        ))
+    }
+
+    fn render_cached_view(
+        &self,
+        texture: &Texture,
+        layout: [f32; 4],
+    ) -> WinResult<ID3D11Texture2D> {
+        let buffer = self.scene_buffer(self.size, false)?;
+        let target =
+            unsafe { created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))? };
+        unsafe { self.context.ClearRenderTargetView(&target, &[0.; 4]) };
+        self.render_to(
+            &target,
+            texture,
+            Scene {
+                size: self.size,
+                layout,
+                controls: self.controls,
+                split: None,
+                clean: false,
+                export: None,
+            },
+        );
+        Ok(buffer)
+    }
+
+    pub fn fit_exact(&self, zoom: f32) -> bool {
+        let Some(texture) = &self.texture else {
+            return false;
+        };
+        let State::Cached(frame) = &texture.fit else {
+            return false;
+        };
+        !self.fit_needs_source()
+            && (zoom == 1. || self.layout(texture, zoom) == frame.actual_layout)
+    }
+
+    pub(super) fn draw_fit(
+        &self,
+        texture: &Texture,
+        frame: &Frame,
+        zoom: f32,
+        target: &ID3D11RenderTargetView,
+    ) -> WinResult<()> {
+        let context = &self.context;
+        unsafe {
+            let layout = self.layout(texture, zoom);
+            if self.size == frame.size && (zoom == 1. || layout == frame.actual_layout) {
+                // Pixel-for-pixel scRGB copy. No second filter or tone curve.
+                let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+                let source = if zoom == 1. {
+                    &frame.buffer
+                } else {
+                    &frame.actual
+                };
+                context.CopyResource(&back, source);
+                return Ok(());
+            }
+            // Only used while the loader is restoring full image data. The first
+            // two float4 entries match the Fit shader's Transform buffer.
+            let mut constants = Constants::default();
+            constants.gain_map[0] = frame.layout;
+            constants.gain_map[1] = layout;
+            context.UpdateSubresource(
+                &self.constants,
+                0,
+                None,
+                (&raw const constants).cast(),
+                0,
+                0,
+            );
+            context.PSSetShader(&frame.shader, None);
+            context.PSSetShaderResources(0, Some(&[Some(texture.view.clone())]));
+            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: self.size.0 as f32,
+                Height: self.size.1 as f32,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::output::ExportFormat;
+    use crate::renderer::tests::{readback, readback_at};
+    use crate::settings::Mode;
+
+    fn panorama() -> Image {
+        let (width, height) = (20003, 81);
+        let pixels = (0..width * height)
+            .flat_map(|i| {
+                let x = i % width;
+                // Linear FP16 with negative components, highlights and detail which
+                // cannot be recovered from a fit-sized view.
+                [
+                    if x % 2 == 0 { 0x4a00 } else { 0x4000 },
+                    0xb400,
+                    0x3400 + (x % 1024) as u16,
+                    0x3c00,
+                ]
+            })
+            .collect();
+        Image {
+            width,
+            height,
+            pixels: Pixels::Half(pixels, 0.),
+        }
+    }
+
+    #[test]
+    fn fit_is_exact_and_full_source_is_required_for_output_and_analysis() {
+        let mut r = Renderer::new(701, 83).unwrap();
+        let image = panorama();
+        r.controls.prefs.mode = Mode::Alternate;
+        r.load(&image).unwrap();
+        let expected = readback(&r).unwrap();
+        let actual_zoom = 1. / r.scales().unwrap().0;
+        let actual = readback_at(&r, actual_zoom).unwrap();
+        let rect = Some([6900, 10, 61, 31]);
+        let original = r.output_region(rect, ExportFormat::Exr).unwrap().pixels;
+        r.texture.as_mut().unwrap().fit = State::Reloadable;
+        r.cache_active_fit();
+        assert!(r.has_fit_frame());
+        assert!(r.texture.as_ref().unwrap().strips.is_none());
+        assert_eq!(r.image_size(), Some((20003, 81)));
+        assert!(!r.fit_needs_source());
+        assert!(!r.fit_exact(2.0));
+        assert!(r.fit_exact(1.0));
+        assert!(r.fit_exact(actual_zoom));
+        assert_eq!(actual, readback_at(&r, actual_zoom).unwrap());
+        assert!(r.sdr_bitmap().is_err());
+        assert!(r.output_region(rect, ExportFormat::Exr).is_err());
+        assert!(r.capture(1., None).is_err());
+        r.trim_idle();
+        assert_eq!(expected, readback(&r).unwrap());
+        r.controls.prefs.wheel_zoom = true;
+        assert!(!r.fit_needs_source());
+        r.controls.prefs.clip = !r.controls.prefs.clip;
+        assert!(r.fit_needs_source());
+        r.controls.prefs.clip = !r.controls.prefs.clip;
+        r.controls.display.peak += 1.;
+        assert!(r.fit_needs_source());
+        r.controls.display.peak -= 1.;
+        r.split = Some(0.5);
+        assert!(r.fit_needs_source());
+        r.split = None;
+        r.resize(565, 71).unwrap();
+        assert!(r.fit_needs_source());
+        let zoom = 1. / r.scales().unwrap().0;
+        r.set_pan((0.25, 0.));
+        let transient = readback_at(&r, zoom).unwrap();
+        assert!(transient.iter().all(|p| p[0] > 0x3c00 && p[3] == 0x3c00));
+        let wrong = r
+            .uploader()
+            .prepare(&Image {
+                width: 1,
+                height: 1,
+                pixels: Pixels::Rgba8(vec![0; 4]),
+            })
+            .unwrap();
+        assert!(r.restore_source(wrong).is_err());
+        assert!(r.has_fit_frame());
+        let full = r.uploader().prepare(&image).unwrap();
+        r.restore_source(full).unwrap();
+        assert_eq!(r.pan(), (0.25, 0.));
+        let restored = readback_at(&r, zoom).unwrap();
+        assert_ne!(transient, restored);
+        assert_eq!(
+            r.output_region(rect, ExportFormat::Exr).unwrap().pixels,
+            original
+        );
+        assert!(r.capture(zoom, None).is_ok());
+        r.load(&image).unwrap();
+        r.set_pan((0.25, 0.));
+        assert_eq!(restored, readback_at(&r, zoom).unwrap());
+    }
+
+    #[test]
+    fn cache_requires_large_reloadable_source_and_sufficient_savings() {
+        let mut r = Renderer::new(16, 16).unwrap();
+        let image = Image {
+            width: 16,
+            height: 16,
+            pixels: Pixels::Rgba8(vec![128; 16 * 16 * 4]),
+        };
+        let mut p = r.uploader().prepare(&image).unwrap();
+        p.enable_fit_cache(|| panic!("small images should skip file system checks"));
+        assert!(matches!(p.texture.fit, State::Source));
+        let nominal = crate::cache::BUDGET / 2 + 1;
+        p.texture.bytes = nominal;
+        p.enable_fit_cache(|| false);
+        assert!(matches!(p.texture.fit, State::Source));
+        p.enable_fit_cache(|| true);
+        let mut t = r.finish(p);
+        t.bytes = image.texture_bytes();
+        r.cache_fit(&mut t);
+        assert!(!t.cached_frame());
+        t.bytes = nominal;
+        r.cache_fit(&mut t);
+        assert!(t.cached_frame());
+        assert_eq!(t.bytes, nominal);
+        r.select(t);
+        assert!(r.has_fit_frame());
+        r.clear();
+        assert!(!r.has_fit_frame());
+    }
+
+    #[test]
+    fn fine_bands_average_linear_light_at_panorama_fit() {
+        let width = 20003;
+        let height = 64;
+        let mut r = Renderer::new(1430, 80).unwrap();
+        r.controls.prefs.mode = Mode::Alternate;
+        let image = Image {
+            width,
+            height,
+            pixels: Pixels::Half(
+                (0..width * height)
+                    .flat_map(|i| {
+                        if (i % width) % 8 < 4 {
+                            [0x3c00, 0, 0, 0x3c00]
+                        } else {
+                            [0, 0x3c00, 0, 0x3c00]
+                        }
+                    })
+                    .collect(),
+                0.,
+            ),
+        };
+        r.load(&image).unwrap();
+        let pixels = readback(&r).unwrap();
+        let mut worst = 0f64;
+        let area = |x: f64| (x / 8.).floor() * 4. + (x % 8.).min(4.);
+        let step = f64::from(width) / 1430.;
+        for (i, pixel) in pixels[40 * 1430..41 * 1430].iter().enumerate() {
+            let x = i as f64 * step;
+            let expect = (area(x + step) - area(x)) / step;
+            let value = f64::from(samples::half(pixel[0]));
+            worst = worst.max((value - expect).abs());
+        }
+        assert!(worst < 0.003, "max absolute red channel error {worst}");
+    }
+}

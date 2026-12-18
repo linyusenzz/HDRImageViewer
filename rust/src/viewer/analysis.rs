@@ -104,7 +104,7 @@ fn classification(c: gamut::Counts) -> String {
 impl Viewer {
     pub(super) fn sync_analysis(&mut self, ctx: &ComponentContext<Self>) {
         let active =
-            self.current.is_some() && self.inspector_visible() && self.tab != 0 && !self.loading;
+            self.analysis_visible() && !self.renderer.as_ref().is_some_and(Renderer::has_fit_frame);
         let t = &mut self.tools;
         let comparing = active && self.tab == 2 && self.has_gain && t.compare_requested;
         if comparing != t.comparing {

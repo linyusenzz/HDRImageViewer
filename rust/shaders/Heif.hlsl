@@ -18,7 +18,9 @@ float4 AreaSample(float2 uv, float2 dimensions, float2 footprint)
     float2 end = min(uv * dimensions + 0.5f * footprint, dimensions);
     float2 base = floor(start);
     int2 span = int2(ceil(end) - base);
-    int2 taps = min(span, int2(8, 8));
+    // A 20K panorama on a 1430 px canvas spans 14 texels plus partial
+    // edges. Sparse taps at this scale can invent high-contrast stripes.
+    int2 taps = min(span, int2(16, 16));
     float2 stepSize = span / float2(taps);
     float4 accum = 0.0f;
     [loop]

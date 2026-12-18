@@ -389,7 +389,7 @@ impl Renderer {
         gain: Option<Reconstruction>,
         targets: &mut Option<Targets>,
     ) -> WinResult<Bitmap> {
-        let texture = self.texture.as_ref().ok_or(E_POINTER)?;
+        let texture = self.source_texture()?;
         let (w, h) = texture.dimensions();
         let hdr = format.hdr();
         let (dxgi, bytes) = match format {

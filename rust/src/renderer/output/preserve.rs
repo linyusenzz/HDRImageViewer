@@ -23,7 +23,7 @@ impl Renderer {
             .is_some_and(|g| !g.meta.apple && g.meta.headroom[0] <= g.meta.headroom[1])
     }
     pub fn jpeg_crop(&self, area: [u32; 4]) -> WinResult<JpegCrop> {
-        let source = self.texture.as_ref().ok_or(E_POINTER)?;
+        let source = self.source_texture()?;
         let gain = source.gain.as_ref().ok_or(E_INVALIDARG)?;
         let (w, h) = source.dimensions();
         let [x, y, width, height] = area;

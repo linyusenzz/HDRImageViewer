@@ -699,6 +699,7 @@ impl Viewer {
         if self.current.as_ref() != Some(&key) || self.loading {
             return Ok(());
         }
+        self.restore.cancel();
         let paths = self
             .active_explicit
             .as_ref()

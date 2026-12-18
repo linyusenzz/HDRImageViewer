@@ -2,6 +2,7 @@
 //! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
 
 pub mod analysis;
+mod fit;
 pub mod output;
 mod samples;
 mod strips;
@@ -94,6 +95,8 @@ struct Recovery {
 
 pub struct Texture {
     view: ID3D11ShaderResourceView,
+    // A fit frame stores display pixels. Never sample it as source data.
+    fit: fit::State,
     strips: Option<Box<strips::Strips>>,
     width: f32,
     height: f32,
@@ -719,6 +722,7 @@ impl Uploader {
             crate::decode::texture_size(width, height, encoding.bytes_per_pixel() as u64, !direct);
         Ok(Texture {
             view,
+            fit: fit::State::Source,
             strips: None,
             width: width as f32,
             height: height as f32,
@@ -824,6 +828,11 @@ impl Renderer {
             );
             return Ok(());
         }
+        if let Some(texture) = &self.texture
+            && let fit::State::Cached(frame) = &texture.fit
+        {
+            return self.draw_fit(texture, frame, zoom, &target);
+        }
         if self.heatmap && self.texture.is_some() {
             return self.render_heatmap(zoom, target);
         }
@@ -855,6 +864,7 @@ impl Renderer {
     }
 
     fn render_to(&self, target: &ID3D11RenderTargetView, texture: &Texture, scene: Scene) {
+        debug_assert!(!texture.cached_frame());
         let (width, height) = (scene.size.0 as f32, scene.size.1 as f32);
         let shader = if let Some(pass) = &scene.export {
             &pass.shader

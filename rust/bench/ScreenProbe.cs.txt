@@ -28,6 +28,13 @@ public static class ViewerProbe
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32")] static extern IntPtr GetDC(IntPtr handle);
     [DllImport("gdi32")] static extern uint GetPixel(IntPtr dc, int x, int y);
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32")] static extern IntPtr CreateCompatibleBitmap(IntPtr dc, int width, int height);
+    [DllImport("gdi32")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32")] static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32")] static extern bool BitBlt(IntPtr to, int left, int top, int width, int height,
+        IntPtr from, int x, int y, uint op);
     [DllImport("user32")] static extern int ReleaseDC(IntPtr handle, IntPtr dc);
     [DllImport("user32")] static extern bool GetGUIThreadInfo(uint id, ref ThreadInfo info);
     [DllImport("user32")] static extern bool PostMessageW(IntPtr window, uint msg, int key, uint data);
@@ -39,6 +46,84 @@ public static class ViewerProbe
     // Wait for the picture on the actual desktop, not a title change, a
     // loading indicator, or the upload returning. Only sample our test window.
     public static double Wait(Process process, bool green, long start)
+        => Wait(process, green, start, false);
+
+    // Count transitions and check the period. Zoomed-out alias patterns can
+    // also alternate red and green, but at the wrong spatial frequency.
+    public static double WaitDetail(Process process, long start)
+        => Wait(process, false, start, true);
+
+    public static void CheckGreen(Process process, int x, int y)
+    {
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        var dc = GetDC(IntPtr.Zero);
+        try
+        {
+            GetWindowThreadProcessId(WindowFromPoint(((long)y << 32) | (uint)x), out int owner);
+            if (owner != process.Id) throw new Exception("Canvas sample obscured");
+            uint color = GetPixel(dc, x, y);
+            if ((int)(color >> 8 & 255) - (int)(color & 255) <= 75)
+                throw new Exception($"Expected green at {x},{y}, COLORREF {color:x8}");
+        }
+        finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); }
+    }
+
+    // Sample all pixels from a single desktop frame, including the precondition
+    // that the pattern is not already resolved at the initial fit scale.
+    public static bool HasDetail(Process process)
+    {
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        var dc = GetDC(IntPtr.Zero);
+        try
+        {
+            if (process.HasExited || !GetWindowRect(process.MainWindowHandle, out Rect r))
+                throw new Exception("Cannot locate test viewer");
+            int x = r.Left + (r.Right - r.Left) * 3 / 8;
+            int y = (r.Top + r.Bottom) / 2 - (r.Bottom - r.Top) / 40;
+            return Detail(process, dc, x, y);
+        }
+        finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); }
+    }
+
+    static bool Detail(Process process, IntPtr dc, int x, int y)
+    {
+        foreach (int pos in new[] { x, x + 31 })
+        {
+            var hit = WindowFromPoint(((long)y << 32) | (uint)pos);
+            GetWindowThreadProcessId(hit, out int owner);
+            if (owner != process.Id) throw new Exception("Zoom sample obscured");
+        }
+        IntPtr line = CreateCompatibleDC(dc);
+        IntPtr bitmap = CreateCompatibleBitmap(dc, 32, 1);
+        IntPtr saved = SelectObject(line, bitmap);
+        try
+        {
+            if (!BitBlt(line, 0, 0, 32, 1, dc, x, y, 0x00CC0020))
+                throw new Exception("Cannot read zoom sample");
+            return IsStriped(line);
+        }
+        finally { SelectObject(line, saved); DeleteObject(bitmap); DeleteDC(line); }
+    }
+
+    static bool IsStriped(IntPtr dc)
+    {
+        Span<int> sign = stackalloc int[32];
+        int last = 0, changes = 0, opposed = 0;
+        for (int i = 0; i < 32; i++)
+        {
+            uint pixel = GetPixel(dc, i, 0);
+            int delta = (int)(pixel & 255) - (int)(pixel >> 8 & 255);
+            sign[i] = Math.Abs(delta) > 75 ? Math.Sign(delta) : 0;
+            int now = sign[i];
+            if (now == 0) continue;
+            if (i >= 4 && sign[i-4] == -now) opposed++;
+            if (last != 0 && last != now) changes++;
+            last = now;
+        }
+        return changes >= 7 && changes <= 8 && opposed >= 18;
+    }
+
+    static double Wait(Process process, bool green, long start, bool detail)
     {
         // Avoid a ~15.6 ms Sleep(1) quantization step in the probe process.
         if (timeBeginPeriod(1) != 0) throw new Exception("Cannot request 1 ms polling");
@@ -65,6 +150,13 @@ public static class ViewerProbe
                     GetWindowThreadProcessId(hit, out int id);
                     if (process.Id == id)
                     {
+                        if (detail)
+                        {
+                            if (Detail(process, dc, x, y))
+                                return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                            Thread.Sleep(1);
+                            continue;
+                        }
                         color = GetPixel(dc, x, y);
                         int red = (int)(color & 255), g = (int)(color >> 8 & 255);
                         if ((green ? g - red : red - g) > 75)
@@ -73,6 +165,7 @@ public static class ViewerProbe
                 }
                 Thread.Sleep(1);
             }
+            if (detail) throw new Exception("No fine colour detail visible at 100%");
             throw new Exception($"No visible {(green ? "green" : "red")} frame. Last COLORREF {color:x8}");
         }
         finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); timeEndPeriod(1); }
@@ -123,6 +216,9 @@ public static class ViewerProbe
     }
 
     public static void Generate(string path, bool green)
+        => Generate(path, green, false);
+
+    public static void Generate(string path, bool green, bool stripes)
     {
         int width = Width, height = Height;
         using var file = new FileStream(path,FileMode.CreateNew);
@@ -135,7 +231,10 @@ public static class ViewerProbe
         Chunk(file,"cICP",new byte[]{9,16,0,1});
         byte[] row = new byte[1 + width * 6];
         for (int x = 0; x < width; ++x)
-            BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(1 + x*6 + (green ? 2 : 0)), (ushort)(22000 + x * 20000 / width));
+        {
+            bool g = stripes ? x % 8 >= 4 : green;
+            BinaryPrimitives.WriteUInt16BigEndian(row.AsSpan(1 + x*6 + (g ? 2 : 0)), (ushort)(22000 + x * 20000 / width));
+        }
         using var data = new MemoryStream();
         using (var z = new ZLibStream(data, CompressionLevel.Fastest, true))
             for (int y = 0; y < height; ++y) z.Write(row);

@@ -45,7 +45,40 @@ impl Key {
         if limit.is_some_and(|(available, _)| image.texture_bytes() > available) {
             return Ok(None);
         }
-        device.submit(image).map(Some)
+        let mut prepared = device.submit(image)?;
+        prepared.enable_fit_cache(|| self.on_fixed_disk());
+        Ok(Some(prepared))
+    }
+
+    // Called only by the loader. Do not rely on a network share, removable
+    // drive or offline placeholder for on-demand recovery of source data.
+    fn on_fixed_disk(&self) -> bool {
+        use std::path::{Component, Prefix};
+        use windows::{
+            Win32::{Storage::FileSystem::GetDriveTypeW, System::WindowsProgramming::DRIVE_FIXED},
+            core::HSTRING,
+        };
+        let Some(Component::Prefix(prefix)) = self.path.components().next() else {
+            return false;
+        };
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+            return false;
+        };
+        let root = HSTRING::from(format!("{}:\\", char::from(letter)));
+        unsafe { GetDriveTypeW(&root) == DRIVE_FIXED && files::can_read_background(&self.path) }
+    }
+
+    pub fn restore(
+        &self,
+        device: &Uploader,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Box<Prepared>, String> {
+        if cancelled() || !self.on_fixed_disk() || Self::read(self.path.clone())? != *self {
+            return Err(tr!(FileChanged).into());
+        }
+        self.prepare(device, None, cancelled)?
+            .map(Box::new)
+            .ok_or_else(|| tr!(FileChanged).into())
     }
 }
 
@@ -73,6 +106,12 @@ pub struct Cache {
 }
 
 impl Cache {
+    pub fn compact(&mut self, renderer: &crate::renderer::Renderer) {
+        for (_, texture) in &mut self.textures {
+            renderer.cache_fit(texture);
+        }
+    }
+
     pub fn remaining(&self) -> u64 {
         BUDGET
             - self

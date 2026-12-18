@@ -1,0 +1,129 @@
+//! Keep cached fit frames interactive. Restore the source on the loader,
+//! independent of neighbour prefetch, and preserve the latest zoom and pan.
+use super::*;
+
+#[derive(Default)]
+pub(super) struct Restore {
+    generation: u64,
+    pub task: Option<ComponentTask>,
+    pub pending: Option<Action>,
+    failed: bool,
+}
+
+impl Restore {
+    pub fn cancel(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.cancel();
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+        self.failed = false;
+    }
+}
+
+impl Viewer {
+    pub(super) fn analysis_visible(&self) -> bool {
+        self.current.is_some() && self.inspector_visible() && self.tab != 0 && !self.loading
+    }
+
+    pub(super) fn can_cache_current(&self) -> bool {
+        self.page == Page::Image
+            && self.magnification == Zoom::Fit
+            && self.crop.is_none()
+            && !self.analysis_visible()
+            && !self.tools.heatmap
+            && self.tools.split.is_none()
+            && !self.file_actions.busy()
+            && !self.file_actions.modal()
+            && !self.live.active()
+    }
+
+    pub(super) fn defer_until_restored(&mut self, action: Action) -> bool {
+        if self.page != Page::Image
+            || self.loading
+            || (matches!(action, Action::PlayMotion) && self.live.clip.is_none())
+            || (matches!(action, Action::Crop) && self.chrome.fullscreen())
+            || !self.renderer.as_ref().is_some_and(Renderer::has_fit_frame)
+        {
+            return false;
+        }
+        if self.restore.pending.is_none() && !self.file_actions.busy() && !self.file_actions.modal()
+        {
+            self.restore.pending = Some(action);
+            self.restore.failed = false;
+        }
+        true
+    }
+
+    pub(super) fn sync_fit(&mut self, ctx: &ComponentContext<Self>) {
+        let (Some(renderer), Some(key)) = (&self.renderer, &self.current) else {
+            return;
+        };
+        if self.page != Page::Image || self.loading || self.restore.task.is_some() {
+            return;
+        }
+        if renderer.can_cache_active() && self.idle.is_none() && self.can_cache_current() {
+            self.idle =
+                Some(ctx.set_timeout(std::time::Duration::from_secs(2), Message::ReleaseScratch));
+        }
+        if !renderer.has_fit_frame() {
+            return;
+        }
+        if self.restore.failed {
+            // A subsequent zoom gesture may have cleared the original error.
+            // Keep an explicit warning while only a stale frame is available.
+            self.error.get_or_insert_with(|| tr!(FileChanged).into());
+            return;
+        }
+        if self.restore.pending.is_none()
+            && self.magnification == Zoom::Fit
+            && !self.analysis_visible()
+            && !renderer.fit_needs_source()
+        {
+            return;
+        }
+        let id = self.restore.generation;
+        let device = renderer.uploader();
+        let key = key.clone();
+        self.error = None;
+        self.restore.task = Some(ctx.spawn_background(move |cancel| {
+            let result = key.restore(&device, || cancel.is_cancelled());
+            Message::Restored(id, key, result)
+        }));
+    }
+
+    pub(super) fn finish_restore(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        id: u64,
+        key: Key,
+        result: Result<Box<Prepared>, String>,
+    ) -> Result<(), String> {
+        if id != self.restore.generation
+            || self.current.as_ref() != Some(&key)
+            || self.restore.task.take().is_none()
+        {
+            return Ok(());
+        }
+        let action = self.restore.pending.take();
+        // If the source disappeared or changed, leave the last known frame on
+        // screen. Never loop on IO errors or execute a command on another file.
+        self.restore.failed = true;
+        let renderer = self
+            .renderer
+            .as_mut()
+            .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
+        renderer.restore_source(*result?)?;
+        self.restore.failed = false;
+        self.idle =
+            Some(ctx.set_timeout(std::time::Duration::from_secs(2), Message::ReleaseScratch));
+        self.draw()?;
+        if let Some(a) = action
+            && !self.file_actions.modal()
+            && !self.file_actions.busy()
+        {
+            self.handle(Message::Action(a), ctx)?;
+        }
+        Ok(())
+    }
+}
