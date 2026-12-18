@@ -36,7 +36,7 @@ $preview = .\rust\package-msix.ps1
 
 左上角出现「动态」时点击或按空格键播放，再按一次停止。每张图默认静音。支持同名 MOV、MP4、M4V，以及 JPEG、HEIC、HEIF 和 AVIF 的内嵌视频。详情面板列出视频来源与可识别的编码参数。需要可用的 Windows 媒体解码器。HDR 屏幕上，PQ、HLG 和未标记传递函数的高位深 HEVC 视频优先使用 FP16 scRGB。SDR 视频、SDR 屏幕或浮点输出失败时使用 BGRA8。播放时可在「详情」→「动态照片」核对实际纹理格式。播放结束后恢复原图。
 
-在图片上右键或按 Shift+F10 可打开文件菜单。Ctrl+C 复制图像，Ctrl+S 和右键「另存为」始终保存整图。普通 SDR 图片直接进入原文件复制，若需转换格式，可用工具栏「导出」。
+在图片上右键或按 Shift+F10 可打开文件菜单。Ctrl+C 同时提供原文件和整图位图，Ctrl+Shift+C 复制路径。常用 SDR 格式会按 EXIF 方向和色彩配置转换为 sRGB PNG，转换失败时保留原文件流。Ctrl+S 和右键「另存为」始终保存整图。普通 SDR 图片直接另存原文件，若需转换格式，可用工具栏「导出」。
 
 HDR 图片默认打开「另存为 HDR」，选好模式和参数后点击「继续」，再在 Windows 保存窗口中选择文件类型。默认使用单层 HDR 和 PQ HDR10。切到 HLG 可以设置 400 到 1000 尼特的目标峰值，默认 1000 尼特。每次打开另存为对话框都会恢复默认值。裁剪面板单独保留选择，按「完成」才会导出选区。 编辑时仍可用底部上一张和下一张按钮翻图。画布获得焦点时也可用左右方向键、Page Up / Page Down 和 Home / End。选区按画面位置换算到新图，超出图像边界的部分会被裁掉。
 
@@ -62,7 +62,7 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 
 选择「裁剪」后，拖动选区或八个手柄调整裁剪框。输出选项按原图支持的能力提供 SDR 预览、保留原增益图、转为 Ultra HDR 和单层 HDR 转换。单层 HDR 默认使用 PQ，选择 HLG 后可以调峰值。EXR、浮点 TIFF 和 JPEG XR 使用线性输出。选择「完成」后指定另存位置，按 Esc 取消，原图不变。
 
-窄窗口下裁剪控件显示在图片下方。可以在面板内滚动查看选区尺寸、坐标、重置和全选。调整窗口时保留原图像素坐标。裁剪期间底栏显示文件位置和适应窗口的缩放比例，暂时停用翻图、缩放和全屏。
+窄窗口下裁剪控件显示在图片下方。可以在面板内滚动查看选区尺寸、坐标、重置和全选。调整窗口时保留原图像素坐标。裁剪期间底栏显示文件位置和适应窗口的缩放比例，可继续翻图，暂时停用缩放和全屏。裁剪中按 Ctrl+O 或 Delete 可以打开文件选择器或删除确认框，取消后保留选区。B 和 Alt+Enter 会改变退出裁剪后胶片栏和信息栏的显示偏好。
 
 按 **I** 显示或隐藏信息栏，打开图片后也可以用 **Alt+Enter**。选择「详情」可查文件、解码器、HDR 信号、拍摄参数及显示设置。拍摄参数按需读取，受系统安装的元数据组件影响。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
 
@@ -138,6 +138,7 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-gamut-refresh.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-activation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
+.\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50 -Shortcuts
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-settings.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-save-dialog.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -192,7 +193,11 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 
 测试使用两版渲染器离屏捕获 97 对 FP16 帧，不启动查看器窗口。每次在 `rust/target/frames-*` 下保留两版原始帧、`frames.tsv`、`comparison.csv` 和 `probes.csv`，控制台列出最大的十组差异。`probes.csv` 对比 Rust 单像素回读与同版整帧的四个位置。详见[对照结果和已知偏差](PARITY.md#离屏逐像素对照)。计时仍使用原有的 `-Images` 参数，独立运行。
 
+[复制图片对照](bench/ClipboardReference.cs.txt)直接调用正式版的 WIC 编码方法，将返回的 PNG 和 Rust 复制数据包中的位图逐字节比较。使用普通 SDR 图片，例如 `.\rust\compare.ps1 -ClipboardImages @('.\a.jpg','.\b.png')`。样本副本和参考输出写入 `rust/target/clipboard-*`，不会写入系统剪贴板。
+
 ### 本机对照结果
+
+[预览包 93a68c19 的桌面实测](PARITY.md#复制和裁剪快捷键更新后的桌面实测)包含 202 项 Release 测试、223 项界面检查、[复制图片和裁剪快捷键对照](PARITY.md#复制图片和裁剪快捷键)、两组 PQ PNG 的性能与内存。
 
 [预览包 44d8b1da 的桌面实测](PARITY.md#六处入场动画更新后的桌面实测)记录 199 项 Release 测试、221 项界面检查、[六处入场动画对照](PARITY.md#检查器胶片栏裁剪和分屏过渡)、两组 PQ PNG 的性能与内存。
 
