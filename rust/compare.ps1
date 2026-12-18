@@ -1,15 +1,18 @@
-# Compare full-resolution single-layer HDR decoding and immutable D3D11
-# texture submission. Don't include CLI startup or the first three warmups.
-[CmdletBinding()]
+# -Images compares full-resolution decode and texture submission time.
+# -Integration compares FP16 output, with no timing or desktop presentation.
+[CmdletBinding(DefaultParameterSetName='Timing')]
 param(
-    [Parameter(Mandatory)][string[]]$Images,
+    [Parameter(Mandatory, ParameterSetName='Timing')][string[]]$Images,
+    [Parameter(Mandatory, ParameterSetName='Frames')][string]$Integration,
     [string]$Portable = (Join-Path $PSScriptRoot '..\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip'),
     [string]$Toolchain = '1.100.1',
-    [switch]$RustFirst
+    [Parameter(ParameterSetName='Timing')][switch]$RustFirst
 )
 $ErrorActionPreference = 'Stop'
-$paths = @($Images | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
-if ($paths.Count -eq 0) { throw 'Provide full-resolution HDR images.' }
+if ($PSCmdlet.ParameterSetName -eq 'Timing') {
+    $paths = @($Images | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
+    if ($paths.Count -eq 0) { throw 'Provide full-resolution HDR images.' }
+}
 $archive = (Resolve-Path -LiteralPath $Portable).Path
 $key = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 $stage = Join-Path $PSScriptRoot "target\compare\$key"
@@ -30,9 +33,49 @@ if (-not $pack -or -not $sdk) { throw 'Install .NET SDK 10 and the x64 .NET 10 r
 $compiler = Join-Path $sdk.FullName 'Roslyn\bincore\csc.dll'
 $refs = Get-ChildItem -Path (Join-Path $pack.FullName 'ref\net10.0\*.dll'), (Join-Path $stage 'Vortice.*.dll'), (Join-Path $stage 'SharpGen.Runtime*.dll') |
     ForEach-Object { "/r:$($_.FullName)" }
-$bench = Join-Path $stage 'Compare.dll'
-& dotnet $compiler /nologo /noconfig /nostdlib+ /optimize+ "/out:$bench" /target:exe @refs "/r:$assembly" (Join-Path $PSScriptRoot 'bench\Compare.cs.txt')
+if ($PSCmdlet.ParameterSetName -eq 'Frames') {
+    $bench = Join-Path $stage 'HdrImageViewer.IntegrationTests.dll'
+    $source = Join-Path $PSScriptRoot 'bench\PreviewReference.cs.txt'
+} else {
+    $bench = Join-Path $stage 'Compare.dll'
+    $source = Join-Path $PSScriptRoot 'bench\Compare.cs.txt'
+}
+& dotnet $compiler /nologo /noconfig /nostdlib+ /optimize+ "/out:$bench" /target:exe @refs "/r:$assembly" $source
 if ($LASTEXITCODE) { throw 'C# benchmark build failed.' }
+
+Write-Output "C# portable SHA256 $key"
+if ($PSCmdlet.ParameterSetName -eq 'Frames') {
+    $dir = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\frames-' + [guid]::NewGuid().ToString('N')))
+    $generated = New-Item -ItemType Directory -Path (Join-Path $dir 'generated')
+    Write-Output "Reference captures in $dir"
+    # Alternating opaque red / transparent green. Hidden RGB must not bleed through.
+    $bitmap = [Drawing.Bitmap]::new(4,4)
+    try {
+        foreach ($y in 0..3) {
+            foreach ($x in 0..3) {
+                $color = if ($x % 2) { [Drawing.Color]::FromArgb(0,0,255,0) } else { [Drawing.Color]::Red }
+                $bitmap.SetPixel($x,$y,$color)
+            }
+        }
+        $bitmap.Save((Join-Path $generated 'alpha.png'),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bitmap.Dispose() }
+    $old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_REFERENCE_DIR,$env:HDR_VIEWER_INTEGRATION
+    try {
+        $env:HDRIV_SETTINGS_PATH = Join-Path $dir 'official.json'
+        $env:HDRIV_METADATA_CACHE_DIR = Join-Path $dir 'metadata'
+        $env:HDR_VIEWER_REFERENCE_DIR = $dir.FullName
+        $env:HDR_VIEWER_INTEGRATION = (Resolve-Path -LiteralPath $Integration).Path
+        & dotnet exec --runtimeconfig $runtime $bench $env:HDR_VIEWER_INTEGRATION $dir.FullName
+        if ($LASTEXITCODE) { throw 'C# capture failed.' }
+        & cargo "+$Toolchain" test --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml') --locked --release --features reference-tests renderer::analysis::tests::capture_reference_cases -- --exact --ignored
+        if ($LASTEXITCODE) { throw 'Rust capture failed.' }
+        & python -X utf8 (Join-Path $PSScriptRoot 'bench\compare-frames.py') $dir.FullName
+        if ($LASTEXITCODE) { throw 'Comparison failed.' }
+    } finally {
+        $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_REFERENCE_DIR,$env:HDR_VIEWER_INTEGRATION = $old
+    }
+    return
+}
 
 function Measure-ManagedViewer {
     & dotnet exec --runtimeconfig $runtime $bench @paths
@@ -50,7 +93,6 @@ function Measure-RustViewer {
     }
 }
 
-Write-Output "C# portable SHA256 $key"
 if ($RustFirst) {
     Measure-RustViewer
     Measure-ManagedViewer

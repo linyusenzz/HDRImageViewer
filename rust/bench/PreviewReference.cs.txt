@@ -1,0 +1,99 @@
+// Compiled under the integration test assembly name that the portable build grants
+// access to LoadOffscreenForTestingAsync. No WinUI window or display attachment.
+using System;
+using System.IO;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using HdrImageViewer.Rendering;
+using HdrImageViewer.Services;
+
+static class PreviewReference
+{
+    static async Task Main(string[] args)
+    {
+        if (typeof(D3D11HdrRenderPipeline).Assembly.GetName().Version != new Version(1, 0, 50, 0))
+            throw new InvalidDataException("Expected release 1.0.50.0.");
+        string input = args[0], output = args[1];
+        using var cases = new StreamWriter(Path.Combine(output, "frames.tsv"));
+        int count = 0;
+        async Task Capture(string name, int width, int height, string modes, int canvasWidth = 0)
+        {
+            var root = name.StartsWith("generated/") ? output : input;
+            var loaded = await ImageDocumentLoader.LoadAsync(Path.Combine(root, name));
+            using var renderer = new D3D11HdrRenderPipeline
+            {
+                DisplayConfiguration = new HdrDisplayConfiguration(
+                    "HighDynamicRange", true, true, 80, 4000, 1000, "Offscreen"),
+            };
+            // On the release's Fit page only the fitted image uses a swap chain.
+            // Rust renders the whole canvas and clips the capture to this same area.
+            await renderer.LoadOffscreenForTestingAsync(loaded.Document, width, height);
+            foreach (char mode in modes)
+            {
+                renderer.ViewMode = mode switch
+                {
+                    'S' => GainmapViewMode.Sdr,
+                    'A' or 'C' => GainmapViewMode.Adaptive,
+                    'H' => GainmapViewMode.AlternateImage,
+                    'G' when loaded.Document.HasRenderableGainMap => GainmapViewMode.GainMap,
+                    _ => throw new InvalidDataException($"Unexpected mode {mode} for {name}")
+                };
+                renderer.ComparisonEnabled = mode == 'C';
+                renderer.ComparisonPosition = 0.31f;
+                using var frame = await renderer.CaptureRenderedFrameAsync()
+                    ?? throw new InvalidDataException($"Missing reference frame for {name}");
+                if (frame.Width != width || frame.Height != height ||
+                    Vector4.Distance(frame.Layout, new Vector4(1,1,0,0)) > 0.0001f)
+                    throw new InvalidDataException($"Unexpected viewport for {name}: {frame.Layout}");
+                using var data = File.Open(Path.Combine(output, $"{count}.rgba16f"), FileMode.CreateNew);
+                foreach (var strip in frame.Strips)
+                {
+                    if (data.Position != strip.StartY * width * 8)
+                        throw new InvalidDataException("Unexpected strip offset.");
+                    data.Write(strip.Pixels, 0, strip.RowCount * width * 8);
+                }
+                if (data.Length != width * height * 8) throw new InvalidDataException("Incomplete frame.");
+                cases.WriteLine($"{name}\t{width}\t{height}\t{Math.Max(canvasWidth, width)}\t{mode}");
+                count++;
+            }
+        }
+        foreach (var size in new[] { 512, 384, 128, 32, 31, 17, 16, 15, 8, 768, 1023 })
+            await Capture("gpu-pipeline/pq-checker.png", size, size, "H");
+        await Capture("gpu-pipeline/single-pixel-peak.exr", 1600, 1200, "H");
+        foreach (var file in new[] {
+            "synthetic-hdr-pq-640x320.png", "codecs/codec-Pq.jxl", "codecs/codec-Pq.avif",
+            "codecs/codec-Hlg.heic", "codecs/codec-Pq.exr", "codecs/linear-direct.tif",
+            "codecs/ultrahdr-Rgb.jpg", "codecs/gainmap-Rgb.heic", "codecs/gainmap-Monochrome.avif"
+        }) {
+            string modes = file.Contains("gainmap") || file.Contains("ultrahdr") ? "HASG" : "HAS";
+            await Capture(file, 640, 320, modes);
+            await Capture(file, 160, 80, modes);
+        }
+        foreach (var width in new[] { 549, 995 })
+            await Capture("codecs/orientation-6.jpg", 549, 1098, "SAC", width);
+
+        // The two halves have identical scene-linear means. Only the left
+        // half concentrates its light into one pixel in each group of four.
+        var radiance = new Half[4 * 2 * 4];
+        for (int i = 0; i < 8; i++)
+        {
+            var v = (Half)(i % 4 >= 2 ? 25 : i == 0 ? 100 : 0);
+            radiance[i*4] = radiance[i*4 + 1] = radiance[i*4 + 2] = v;
+            radiance[i*4 + 3] = (Half)1;
+        }
+        const string pattern = "generated/equal-means.exr";
+        NativeExrDecoder.Encode(Path.Combine(output, pattern), 4, 2,
+            MemoryMarshal.AsBytes(radiance.AsSpan()).ToArray());
+        await Capture(pattern, 4, 2, "HAS");
+        await Capture(pattern, 2, 1, "HAS");
+        foreach (var size in new[] { 4, 2, 15 })
+            await Capture("generated/alpha.png", size, size, "S");
+        foreach (var suffix in new[] { "srgb.png", "p3.png", "pq.png", "bt709.png", "bt709.jxl" })
+        {
+            await Capture($"thumbnails/transparent-{suffix}", 384, 96, "S");
+            await Capture($"thumbnails/transparent-{suffix}", 96, 24, "S");
+        }
+        Console.WriteLine($"Captured {count} reference frames.");
+    }
+}

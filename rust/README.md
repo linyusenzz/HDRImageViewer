@@ -64,7 +64,7 @@ $preview = .\rust\package-msix.ps1
 
 1. 后台线程用 libheif 解码主图，由 `Plane` 独占解码结果，同时保留真实行跨度、位深和 NCLX 色彩信息。查看器的单边上限为 131,072 像素，单层解码像素上限为 1 GiB。各格式还受解码器限制。
 2. D3D11 从原生缓冲直接初始化不可变纹理。上传仍需 CPU 到 GPU 的传输。应用无需额外分配一份 CPU 全图和一份 CPU 预览图。纹理创建完成后即可释放原生图像。
-3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩小时按线性光和透明度做面积平均，极端缩小时每个目标像素最多采样 16 × 16 个点。放大和平移使用原尺寸纹理，空闲回收后按需恢复。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。
+3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。单层图缩小时按透明度加权，最多采样 16 × 16 个点。高反差图案可能出现混叠或亮度偏差，详见[离屏对照](PARITY.md#离屏逐像素对照)。放大和平移使用原尺寸纹理，空闲回收后按需恢复。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。
 4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息，保留 16 位样本，浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
 5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
 6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。Radiance RGBE / XYZE 由 Rust 解码。
@@ -137,6 +137,16 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 ```
 
 上面的 `--include-ignored` 还会读取主屏 EDID，需要主屏连接单独的显示目标并可读取 EDID。在远程会话、复制屏幕或缺少 EDID 的设备上，可追加 `--skip primary_monitor_descriptor` 跳过这项实机检查。默认测试包含合成数据的回退阈值和损坏输入检查。
+
+### 后台画质对照
+
+在仓库根目录用 PowerShell 7 运行以下命令。需要 x64 .NET 10 SDK 与运行时、正式版便携包、Python 和 NumPy，以及集成测试生成的 `gpu-pipeline`、`codecs`、`thumbnails` 和根目录 PQ PNG 样本。先按上文完成 Rust 原生组件构建。
+
+```powershell
+.\rust\compare.ps1 -Integration .\artifacts\integration-1.0.50
+```
+
+测试使用两版渲染器离屏捕获 97 对 FP16 帧，不启动查看器窗口。每次在 `rust/target/frames-*` 下保留两版原始帧、`frames.tsv` 和 `comparison.csv`，控制台列出最大的十组差异。详见[对照结果和已知偏差](PARITY.md#离屏逐像素对照)。计时仍使用原有的 `-Images` 参数，独立运行。
 
 ### 本机对照结果
 

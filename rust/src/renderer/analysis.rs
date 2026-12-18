@@ -619,6 +619,67 @@ mod tests {
         }
     }
 
+    // Render the same image area as PreviewReference.cs.txt. Keep both FP16
+    // captures for independent analysis, including rows crossing a C# strip.
+    #[cfg(feature = "reference-tests")]
+    #[test]
+    #[ignore = "run compare.ps1 -Integration to generate the reference cases"]
+    fn capture_reference_cases() {
+        use crate::settings::Mode;
+        use std::{env, fs, io::Write, path::PathBuf};
+        let root = PathBuf::from(env::var_os("HDR_VIEWER_REFERENCE_DIR").unwrap());
+        let input = PathBuf::from(env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
+        let cases = fs::read_to_string(root.join("frames.tsv")).unwrap();
+        let mut r = Renderer::new(1, 1).unwrap();
+        r.controls.display = crate::display::Display {
+            hdr: true,
+            edid_peak: false,
+            white: 1.,
+            peak: 50.,
+            sustained: 12.5,
+        };
+        assert!(!cases.is_empty());
+        let mut last = "";
+        for (index, line) in cases.lines().enumerate() {
+            let fields: Vec<_> = line.split('\t').collect();
+            let [name, width, height, canvas, mode] = fields[..] else {
+                panic!("Bad reference case {line}");
+            };
+            let width: u32 = width.parse().unwrap();
+            let height: u32 = height.parse().unwrap();
+            r.resize(canvas.parse().unwrap(), height).unwrap();
+            r.controls.prefs.mode = match mode {
+                "S" => Mode::Sdr,
+                "H" => Mode::Alternate,
+                "A" | "C" => Mode::Adaptive,
+                "G" => Mode::Gain,
+                _ => panic!("Unknown mode {mode}"),
+            };
+            r.split = (mode == "C").then_some(0.31);
+            if name != last {
+                let base = if name.starts_with("generated/") {
+                    &root
+                } else {
+                    &input
+                };
+                r.load(&crate::decode::load(&base.join(name)).unwrap())
+                    .unwrap();
+                last = name;
+            }
+            if mode == "G" {
+                assert!(r.source_texture().unwrap().has_gain(), "{name}");
+            }
+            let frame = finish(&r, r.capture(1., None).unwrap());
+            assert_eq!(frame.region.size, (width, height), "{line}");
+            let out = fs::File::create_new(root.join(format!("{index}.rust.rgba16f"))).unwrap();
+            let mut writer = std::io::BufWriter::new(out);
+            for value in frame.pixels.as_flattened() {
+                writer.write_all(&value.to_le_bytes()).unwrap();
+            }
+            writer.flush().unwrap();
+        }
+    }
+
     fn full_canvas(r: &Renderer, zoom: f32) -> Frame {
         let buffer = r.scene_buffer(r.size, false).unwrap();
         let staging = r.scene_buffer(r.size, true).unwrap();

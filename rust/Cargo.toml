@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 
+[features]
+# Offscreen differential tests need the published C# assembly and fixtures.
+reference-tests = []
+
 [build-dependencies]
 roxmltree = "0.21.2"
 
