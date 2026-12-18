@@ -50,11 +50,18 @@ function Test-Opening([string]$Build, [int]$Delay, [int]$Index) {
         $at = $timer.ElapsedMilliseconds
         if ($Action -eq 'cached') { $pattern.Invoke() } else { Open-Control 'AnalysisAboutValuesButton' }
         $returned = $timer.ElapsedMilliseconds
-        $seen = $false
+        # Sample times are upper bounds on the first visible frame and the
+        # first subsequent dismissal. A slow Invoke can miss either event.
+        $firstVisible = $null
+        $firstMissing = $null
         do {
             if ($process.HasExited -or ![ViewerForeground]::Matches($process.Id)) { throw 'Viewer lost foreground' }
             $visible = $null -ne (Find-AnalysisControl 'AnalysisAboutValuesText')
-            $seen = $seen -or $visible
+            if ($visible -and $null -eq $firstVisible) {
+                $firstVisible = $timer.ElapsedMilliseconds - $at
+            } elseif (!$visible -and $null -ne $firstVisible -and $null -eq $firstMissing) {
+                $firstMissing = $timer.ElapsedMilliseconds - $at
+            }
             Start-Sleep -Milliseconds 25
         } while ($timer.ElapsedMilliseconds -lt $returned + 1150)
         [pscustomobject]@{
@@ -63,7 +70,9 @@ function Test-Opening([string]$Build, [int]$Delay, [int]$Index) {
             TargetMs = $Delay
             StartMs = $at
             ReturnedMs = $returned
-            Observed = $seen
+            FirstVisibleMs = $firstVisible
+            FirstMissingAfterOpenMs = $firstMissing
+            Observed = $null -ne $firstVisible
             OpenAtEnd = $visible
         }
     } finally { Close-TestViewer }

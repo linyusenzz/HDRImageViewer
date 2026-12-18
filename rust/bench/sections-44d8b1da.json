@@ -1,0 +1,3098 @@
+[
+  {
+    "Build": "official",
+    "Panel": "ViewerToolsPanel",
+    "Distance": 12,
+    "Scale": 1.5,
+    "OriginX": 1783.0,
+    "OriginY": 509.0,
+    "EndX": 1783.0,
+    "EndY": 509.0,
+    "IntermediateCount": 8,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": 11,
+        "Correlation": 0.20220326468298822,
+        "Contrast": 0.05900487765151548
+      },
+      {
+        "TimeMs": 15.51,
+        "OffsetPx": 11,
+        "Correlation": 0.20220326468298822,
+        "Contrast": 0.05900487765151548
+      },
+      {
+        "TimeMs": 28.17,
+        "OffsetPx": 11,
+        "Correlation": 0.20220326468298822,
+        "Contrast": 0.05900487765151548
+      },
+      {
+        "TimeMs": 40.66,
+        "OffsetPx": 13,
+        "Correlation": 0.9998146730643939,
+        "Contrast": 0.2688038684661651
+      },
+      {
+        "TimeMs": 57.86,
+        "OffsetPx": 9,
+        "Correlation": 0.999948387693383,
+        "Contrast": 0.48591498249361087
+      },
+      {
+        "TimeMs": 73.97,
+        "OffsetPx": 7,
+        "Correlation": 0.9999615815814356,
+        "Contrast": 0.6224914326195659
+      },
+      {
+        "TimeMs": 91.02,
+        "OffsetPx": 5,
+        "Correlation": 0.9999800234799766,
+        "Contrast": 0.7227763598803872
+      },
+      {
+        "TimeMs": 103.12,
+        "OffsetPx": 4,
+        "Correlation": 0.9999527571363803,
+        "Contrast": 0.7790492179310265
+      },
+      {
+        "TimeMs": 119.89,
+        "OffsetPx": 3,
+        "Correlation": 0.9999812594428245,
+        "Contrast": 0.8373749848067821
+      },
+      {
+        "TimeMs": 136.95,
+        "OffsetPx": 2,
+        "Correlation": 0.9999743735113702,
+        "Contrast": 0.8893338888542063
+      },
+      {
+        "TimeMs": 153.7,
+        "OffsetPx": 1,
+        "Correlation": 0.9999719258788939,
+        "Contrast": 0.9233578661130101
+      },
+      {
+        "TimeMs": 165.84,
+        "OffsetPx": 1,
+        "Correlation": 0.9999883335354167,
+        "Contrast": 0.9452690925855993
+      },
+      {
+        "TimeMs": 182.32,
+        "OffsetPx": 1,
+        "Correlation": 0.999978800684133,
+        "Contrast": 0.9719973816765684
+      },
+      {
+        "TimeMs": 198.95,
+        "OffsetPx": 0,
+        "Correlation": 0.9999887851531972,
+        "Contrast": 0.9834280780968807
+      },
+      {
+        "TimeMs": 216.06,
+        "OffsetPx": 0,
+        "Correlation": 0.9999838905082662,
+        "Contrast": 0.9942742265747563
+      },
+      {
+        "TimeMs": 228.34,
+        "OffsetPx": 0,
+        "Correlation": 0.9999876912861403,
+        "Contrast": 0.9955415647806308
+      },
+      {
+        "TimeMs": 244.6,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 261.32,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 278.18,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 294.49,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 307.06,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 323.69,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 340.71,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 357.51,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 369.75,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 386.41,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 403.45,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 420.09,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 432.38,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 449.22,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 465.61,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 478.21,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 494.84,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 511.29,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 527.87,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 540.39,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 557.1,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 573.89,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 590.76,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 602.85,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "official",
+    "Panel": "GamutToolsPanel",
+    "Distance": 12,
+    "Scale": 1.5,
+    "OriginX": 1783.0,
+    "OriginY": 509.0,
+    "EndX": 1783.0,
+    "EndY": 509.0,
+    "IntermediateCount": 7,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": -12,
+        "Correlation": 0.08856677079426936,
+        "Contrast": 0.021538391666228434
+      },
+      {
+        "TimeMs": 3.96,
+        "OffsetPx": -12,
+        "Correlation": 0.08856677079426936,
+        "Contrast": 0.021538391666228434
+      },
+      {
+        "TimeMs": 20.83,
+        "OffsetPx": -12,
+        "Correlation": 0.08856677079426936,
+        "Contrast": 0.021538391666228434
+      },
+      {
+        "TimeMs": 37.6,
+        "OffsetPx": -12,
+        "Correlation": 0.08856677079426936,
+        "Contrast": 0.021538391666228434
+      },
+      {
+        "TimeMs": 54.79,
+        "OffsetPx": 0,
+        "Correlation": 0.0,
+        "Contrast": 0.0
+      },
+      {
+        "TimeMs": 66.69,
+        "OffsetPx": 12,
+        "Correlation": 0.999913482015264,
+        "Contrast": 0.3339303770085049
+      },
+      {
+        "TimeMs": 83.41,
+        "OffsetPx": 8,
+        "Correlation": 0.999941084518034,
+        "Contrast": 0.5248719062689735
+      },
+      {
+        "TimeMs": 100.5,
+        "OffsetPx": 6,
+        "Correlation": 0.9999742550638097,
+        "Contrast": 0.6494857127831986
+      },
+      {
+        "TimeMs": 116.81,
+        "OffsetPx": 5,
+        "Correlation": 0.9999575370304438,
+        "Contrast": 0.7424442028846935
+      },
+      {
+        "TimeMs": 133.66,
+        "OffsetPx": 3,
+        "Correlation": 0.9999747436007193,
+        "Contrast": 0.8135208356241006
+      },
+      {
+        "TimeMs": 146.04,
+        "OffsetPx": 3,
+        "Correlation": 0.9999755936693873,
+        "Contrast": 0.8551079728263208
+      },
+      {
+        "TimeMs": 162.53,
+        "OffsetPx": 2,
+        "Correlation": 0.9999825367156026,
+        "Contrast": 0.8995115586141614
+      },
+      {
+        "TimeMs": 179.73,
+        "OffsetPx": 1,
+        "Correlation": 0.9999763820153692,
+        "Contrast": 0.9336936411487142
+      },
+      {
+        "TimeMs": 196.44,
+        "OffsetPx": 1,
+        "Correlation": 0.9999808057662823,
+        "Contrast": 0.9609294698646574
+      },
+      {
+        "TimeMs": 208.34,
+        "OffsetPx": 0,
+        "Correlation": 0.9999678271579795,
+        "Contrast": 0.9733920905183747
+      },
+      {
+        "TimeMs": 225.4,
+        "OffsetPx": 0,
+        "Correlation": 0.9999868150453476,
+        "Contrast": 0.982492661576781
+      },
+      {
+        "TimeMs": 241.74,
+        "OffsetPx": 0,
+        "Correlation": 0.9999898755527243,
+        "Contrast": 0.9948744579845391
+      },
+      {
+        "TimeMs": 258.44,
+        "OffsetPx": 0,
+        "Correlation": 0.9999898755527243,
+        "Contrast": 0.9948744579845391
+      },
+      {
+        "TimeMs": 270.84,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 287.78,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 304.62,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 321.43,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 333.31,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 350.59,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 366.87,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 383.7,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 395.65,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 412.24,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 429.36,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 441.41,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 458.13,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 475.1,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 491.62,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 508.09,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 520.57,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 537.22,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 554.37,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 566.46,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 583.44,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 595.57,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 612.23,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "official",
+    "Panel": "InspectorScroll",
+    "Distance": 12,
+    "Scale": 1.5,
+    "OriginX": 1783.0,
+    "OriginY": 509.0,
+    "EndX": 1783.0,
+    "EndY": 509.0,
+    "IntermediateCount": 8,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": -5,
+        "Correlation": 0.12756914477792752,
+        "Contrast": 0.06315322418919192
+      },
+      {
+        "TimeMs": 3.95,
+        "OffsetPx": -5,
+        "Correlation": 0.12756914477792752,
+        "Contrast": 0.06315322418919192
+      },
+      {
+        "TimeMs": 13.2,
+        "OffsetPx": 0,
+        "Correlation": 0.0,
+        "Contrast": 0.0
+      },
+      {
+        "TimeMs": 29.55,
+        "OffsetPx": 11,
+        "Correlation": 0.9998274837083717,
+        "Contrast": 0.3948221284910798
+      },
+      {
+        "TimeMs": 41.99,
+        "OffsetPx": 8,
+        "Correlation": 0.9998555356467161,
+        "Contrast": 0.524134494171493
+      },
+      {
+        "TimeMs": 59.02,
+        "OffsetPx": 6,
+        "Correlation": 0.9999253079363086,
+        "Contrast": 0.6490989078482254
+      },
+      {
+        "TimeMs": 75.43,
+        "OffsetPx": 5,
+        "Correlation": 0.9999502838721301,
+        "Contrast": 0.7421304363743861
+      },
+      {
+        "TimeMs": 87.63,
+        "OffsetPx": 4,
+        "Correlation": 0.9999651090017836,
+        "Contrast": 0.7971440233828783
+      },
+      {
+        "TimeMs": 104.58,
+        "OffsetPx": 3,
+        "Correlation": 0.999965808040332,
+        "Contrast": 0.8555258114911175
+      },
+      {
+        "TimeMs": 121.17,
+        "OffsetPx": 2,
+        "Correlation": 0.9999632053831807,
+        "Contrast": 0.8971791589005151
+      },
+      {
+        "TimeMs": 133.47,
+        "OffsetPx": 1,
+        "Correlation": 0.9999644637509885,
+        "Contrast": 0.92221990899737
+      },
+      {
+        "TimeMs": 150.19,
+        "OffsetPx": 1,
+        "Correlation": 0.9999733374186596,
+        "Contrast": 0.9530828821178794
+      },
+      {
+        "TimeMs": 167.19,
+        "OffsetPx": 0,
+        "Correlation": 0.999970317722671,
+        "Contrast": 0.9695856467858651
+      },
+      {
+        "TimeMs": 184.16,
+        "OffsetPx": 0,
+        "Correlation": 0.9999883007470767,
+        "Contrast": 0.9839480409626585
+      },
+      {
+        "TimeMs": 196.08,
+        "OffsetPx": 0,
+        "Correlation": 0.9999785232537184,
+        "Contrast": 0.9942602880675301
+      },
+      {
+        "TimeMs": 213.2,
+        "OffsetPx": 0,
+        "Correlation": 0.9999818732311065,
+        "Contrast": 0.9953088892859622
+      },
+      {
+        "TimeMs": 229.15,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 241.54,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 258.2,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 274.86,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 291.98,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 308.4,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 320.7,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 337.42,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 354.04,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 366.54,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 383.25,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 399.97,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 417.06,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 429.03,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 445.7,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 462.37,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 479.12,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 491.55,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 508.2,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 525.19,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 537.41,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 554.09,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 571.23,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 583.44,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 599.95,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 617.01,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "official",
+    "Panel": "ImageFilmstrip",
+    "Distance": 12,
+    "Scale": 1.5,
+    "OriginX": 700.0,
+    "OriginY": 1694.0,
+    "EndX": 700.0,
+    "EndY": 1694.0,
+    "IntermediateCount": 8,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": 20,
+        "Correlation": 0.4001313388594332,
+        "Contrast": 0.013598294949382847
+      },
+      {
+        "TimeMs": 7.26,
+        "OffsetPx": 20,
+        "Correlation": 0.4001313388594332,
+        "Contrast": 0.013598294949382847
+      },
+      {
+        "TimeMs": 28.43,
+        "OffsetPx": 12,
+        "Correlation": 0.6948953857434871,
+        "Contrast": 0.16934045187634414
+      },
+      {
+        "TimeMs": 44.96,
+        "OffsetPx": 8,
+        "Correlation": 0.6955582801063613,
+        "Contrast": 0.25947900567747295
+      },
+      {
+        "TimeMs": 57.76,
+        "OffsetPx": 7,
+        "Correlation": 0.69209275492844,
+        "Contrast": 0.29837999470025256
+      },
+      {
+        "TimeMs": 73.98,
+        "OffsetPx": 5,
+        "Correlation": 0.6924230716803182,
+        "Contrast": 0.3455398446004477
+      },
+      {
+        "TimeMs": 90.67,
+        "OffsetPx": 4,
+        "Correlation": 0.6937706297627535,
+        "Contrast": 0.37519911368836256
+      },
+      {
+        "TimeMs": 103.18,
+        "OffsetPx": 3,
+        "Correlation": 0.9327944668948513,
+        "Contrast": 0.6247167716987165
+      },
+      {
+        "TimeMs": 119.63,
+        "OffsetPx": 2,
+        "Correlation": 0.9991872678598693,
+        "Contrast": 0.8936317160206377
+      },
+      {
+        "TimeMs": 136.8,
+        "OffsetPx": 1,
+        "Correlation": 0.9996499156445051,
+        "Contrast": 0.9290142908795702
+      },
+      {
+        "TimeMs": 153.01,
+        "OffsetPx": 1,
+        "Correlation": 0.9998329323126555,
+        "Contrast": 0.9549909554840532
+      },
+      {
+        "TimeMs": 165.58,
+        "OffsetPx": 1,
+        "Correlation": 0.9998869972940989,
+        "Contrast": 0.9704255479434856
+      },
+      {
+        "TimeMs": 182.56,
+        "OffsetPx": 0,
+        "Correlation": 0.9999487582525944,
+        "Contrast": 0.9848100247760558
+      },
+      {
+        "TimeMs": 198.93,
+        "OffsetPx": 0,
+        "Correlation": 0.9999773071066236,
+        "Contrast": 0.9927141643213206
+      },
+      {
+        "TimeMs": 211.32,
+        "OffsetPx": 0,
+        "Correlation": 0.9999840251402312,
+        "Contrast": 0.9945033997932431
+      },
+      {
+        "TimeMs": 227.81,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 244.69,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 261.51,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 277.87,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 290.21,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 306.88,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 323.78,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 340.51,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 353.17,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 369.66,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 386.81,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 398.82,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 415.84,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 432.71,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 449.03,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 461.33,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 478.0,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 494.96,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 511.8,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 528.64,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 540.3,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 557.39,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 573.6,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 586.07,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 602.74,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "official",
+    "Panel": "CropPanelTitle",
+    "Distance": 16,
+    "Scale": 1.5,
+    "OriginX": 1783.0,
+    "OriginY": 415.0,
+    "EndX": 1783.0,
+    "EndY": 415.0,
+    "IntermediateCount": 9,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": 1,
+        "Correlation": 0.13145003721202989,
+        "Contrast": 0.030763645535910225
+      },
+      {
+        "TimeMs": 8.06,
+        "OffsetPx": 1,
+        "Correlation": 0.13145003721202989,
+        "Contrast": 0.030763645535910225
+      },
+      {
+        "TimeMs": 28.67,
+        "OffsetPx": 15,
+        "Correlation": 0.9998127419945547,
+        "Contrast": 0.35798033839555393
+      },
+      {
+        "TimeMs": 41.51,
+        "OffsetPx": 12,
+        "Correlation": 0.9999186043207744,
+        "Contrast": 0.508407957591548
+      },
+      {
+        "TimeMs": 57.97,
+        "OffsetPx": 9,
+        "Correlation": 0.9999494546568088,
+        "Contrast": 0.6382640984386879
+      },
+      {
+        "TimeMs": 74.56,
+        "OffsetPx": 6,
+        "Correlation": 0.9999660252118374,
+        "Contrast": 0.7302546952915581
+      },
+      {
+        "TimeMs": 86.83,
+        "OffsetPx": 5,
+        "Correlation": 0.9999615728869978,
+        "Contrast": 0.7880996534486063
+      },
+      {
+        "TimeMs": 103.55,
+        "OffsetPx": 4,
+        "Correlation": 0.9999703947398416,
+        "Contrast": 0.8431419989608963
+      },
+      {
+        "TimeMs": 120.15,
+        "OffsetPx": 3,
+        "Correlation": 0.9999546644982628,
+        "Contrast": 0.8966177914569972
+      },
+      {
+        "TimeMs": 137.29,
+        "OffsetPx": 2,
+        "Correlation": 0.9999691290960845,
+        "Contrast": 0.9258694476931394
+      },
+      {
+        "TimeMs": 153.63,
+        "OffsetPx": 1,
+        "Correlation": 0.9999728152074178,
+        "Contrast": 0.9485165010968982
+      },
+      {
+        "TimeMs": 165.89,
+        "OffsetPx": 1,
+        "Correlation": 0.9999720728247169,
+        "Contrast": 0.966605569663148
+      },
+      {
+        "TimeMs": 183.15,
+        "OffsetPx": 0,
+        "Correlation": 0.9999606484704382,
+        "Contrast": 0.9794742307293757
+      },
+      {
+        "TimeMs": 195.1,
+        "OffsetPx": 0,
+        "Correlation": 0.9999877673481027,
+        "Contrast": 0.9903300171516735
+      },
+      {
+        "TimeMs": 211.73,
+        "OffsetPx": 0,
+        "Correlation": 0.999989384751564,
+        "Contrast": 0.9953304945841922
+      },
+      {
+        "TimeMs": 228.17,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 240.7,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 257.3,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 273.98,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 286.44,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 303.08,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 320.2,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 332.28,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 348.94,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 365.61,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 382.28,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 394.77,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 411.78,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 428.1,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 445.18,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 461.91,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 473.91,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 491.05,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 507.39,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 519.75,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 536.91,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 553.08,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 565.76,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 582.24,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 599.23,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 616.04,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "official",
+    "Panel": "ComparisonPositionText",
+    "Distance": 8,
+    "Scale": 1.5,
+    "OriginX": 1783.0,
+    "OriginY": 1277.0,
+    "EndX": 1783.0,
+    "EndY": 1277.0,
+    "IntermediateCount": 7,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": -14,
+        "Correlation": 0.1177951993895813,
+        "Contrast": 0.014579517691139908
+      },
+      {
+        "TimeMs": 3.47,
+        "OffsetPx": -14,
+        "Correlation": 0.1177951993895813,
+        "Contrast": 0.014579517691139908
+      },
+      {
+        "TimeMs": 15.91,
+        "OffsetPx": 10,
+        "Correlation": 0.9866570108970091,
+        "Contrast": 0.16552616554018976
+      },
+      {
+        "TimeMs": 33.31,
+        "OffsetPx": 7,
+        "Correlation": 0.9645599457758902,
+        "Contrast": 0.38580717300727396
+      },
+      {
+        "TimeMs": 45.12,
+        "OffsetPx": 5,
+        "Correlation": 0.9850811497916485,
+        "Contrast": 0.5171851894603726
+      },
+      {
+        "TimeMs": 61.92,
+        "OffsetPx": 4,
+        "Correlation": 0.9943094724048689,
+        "Contrast": 0.6404644927159048
+      },
+      {
+        "TimeMs": 78.6,
+        "OffsetPx": 3,
+        "Correlation": 0.9926686583051716,
+        "Contrast": 0.7206247355289677
+      },
+      {
+        "TimeMs": 95.33,
+        "OffsetPx": 2,
+        "Correlation": 0.9989938754466742,
+        "Contrast": 0.8139669292880312
+      },
+      {
+        "TimeMs": 107.52,
+        "OffsetPx": 2,
+        "Correlation": 0.9543983758120912,
+        "Contrast": 0.7412225283875689
+      },
+      {
+        "TimeMs": 124.15,
+        "OffsetPx": 1,
+        "Correlation": 0.9981787334910492,
+        "Contrast": 0.8845567256483704
+      },
+      {
+        "TimeMs": 141.34,
+        "OffsetPx": 1,
+        "Correlation": 0.9774603176978417,
+        "Contrast": 0.8454100234824655
+      },
+      {
+        "TimeMs": 158.1,
+        "OffsetPx": 0,
+        "Correlation": 0.9543337281925897,
+        "Contrast": 0.8289882096824783
+      },
+      {
+        "TimeMs": 169.99,
+        "OffsetPx": 0,
+        "Correlation": 0.9836143645134784,
+        "Contrast": 0.8918436526817396
+      },
+      {
+        "TimeMs": 187.17,
+        "OffsetPx": 0,
+        "Correlation": 0.997355649106348,
+        "Contrast": 0.9541092696540577
+      },
+      {
+        "TimeMs": 203.5,
+        "OffsetPx": 0,
+        "Correlation": 0.9998384968595521,
+        "Contrast": 0.9877409501350235
+      },
+      {
+        "TimeMs": 215.92,
+        "OffsetPx": 0,
+        "Correlation": 0.9999819417597164,
+        "Contrast": 0.996144689961064
+      },
+      {
+        "TimeMs": 232.66,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 249.23,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 266.05,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 278.31,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 294.83,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 311.92,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 328.59,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 341.37,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 358.14,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 374.48,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 386.75,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 403.4,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 420.39,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 437.21,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 449.18,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 466.23,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 482.76,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 499.28,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 511.43,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 528.08,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 544.75,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 557.4,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 573.94,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 590.57,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 607.25,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "rust",
+    "Panel": "ViewerToolsPanel",
+    "Distance": 12,
+    "Scale": 1.5,
+    "OriginX": 1821.0,
+    "OriginY": 547.0,
+    "EndX": 1821.0,
+    "EndY": 547.0,
+    "IntermediateCount": 7,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": 11,
+        "Correlation": 0.2005682945922067,
+        "Contrast": 0.06184971362684855
+      },
+      {
+        "TimeMs": 2.97,
+        "OffsetPx": 11,
+        "Correlation": 0.2005682945922067,
+        "Contrast": 0.06184971362684855
+      },
+      {
+        "TimeMs": 20.41,
+        "OffsetPx": 17,
+        "Correlation": 0.9937540800486505,
+        "Contrast": 0.046128733607275
+      },
+      {
+        "TimeMs": 32.33,
+        "OffsetPx": 11,
+        "Correlation": 0.9999157156836712,
+        "Contrast": 0.37072902215328923
+      },
+      {
+        "TimeMs": 49.34,
+        "OffsetPx": 8,
+        "Correlation": 0.9999567871913975,
+        "Contrast": 0.5354902194489772
+      },
+      {
+        "TimeMs": 66.21,
+        "OffsetPx": 6,
+        "Correlation": 0.99995822825223,
+        "Contrast": 0.6579095636713604
+      },
+      {
+        "TimeMs": 82.49,
+        "OffsetPx": 5,
+        "Correlation": 0.9999708698724084,
+        "Contrast": 0.7452988016725198
+      },
+      {
+        "TimeMs": 94.86,
+        "OffsetPx": 3,
+        "Correlation": 0.9999818521816908,
+        "Contrast": 0.8131526053641502
+      },
+      {
+        "TimeMs": 111.51,
+        "OffsetPx": 2,
+        "Correlation": 0.9999826712659732,
+        "Contrast": 0.8815287856035006
+      },
+      {
+        "TimeMs": 128.19,
+        "OffsetPx": 2,
+        "Correlation": 0.9999722444286971,
+        "Contrast": 0.9045532530551594
+      },
+      {
+        "TimeMs": 141.15,
+        "OffsetPx": 1,
+        "Correlation": 0.9999796910871966,
+        "Contrast": 0.9341424345872996
+      },
+      {
+        "TimeMs": 157.58,
+        "OffsetPx": 1,
+        "Correlation": 0.9999647658946753,
+        "Contrast": 0.9556253130637848
+      },
+      {
+        "TimeMs": 174.36,
+        "OffsetPx": 0,
+        "Correlation": 0.999977562926157,
+        "Contrast": 0.9773211575081558
+      },
+      {
+        "TimeMs": 191.16,
+        "OffsetPx": 0,
+        "Correlation": 0.9999889161641269,
+        "Contrast": 0.9882820431822809
+      },
+      {
+        "TimeMs": 203.2,
+        "OffsetPx": 0,
+        "Correlation": 0.9999905185791546,
+        "Contrast": 0.9945777543069063
+      },
+      {
+        "TimeMs": 220.34,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 237.15,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 253.44,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 265.74,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 282.48,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 299.18,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 311.19,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 327.89,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 344.58,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 357.39,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 373.76,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 390.75,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 407.01,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 419.57,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 436.23,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 452.91,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 469.55,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 486.22,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 498.7,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 515.74,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 532.09,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 549.2,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 561.22,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 577.89,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 595.07,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 607.04,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "rust",
+    "Panel": "GamutToolsPanel",
+    "Distance": 12,
+    "Scale": 1.5,
+    "OriginX": 1821.0,
+    "OriginY": 547.0,
+    "EndX": 1821.0,
+    "EndY": 547.0,
+    "IntermediateCount": 7,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": -12,
+        "Correlation": 0.08826016857015971,
+        "Contrast": 0.02157539661380743
+      },
+      {
+        "TimeMs": 3.8,
+        "OffsetPx": -12,
+        "Correlation": 0.08826016857015971,
+        "Contrast": 0.02157539661380743
+      },
+      {
+        "TimeMs": 20.73,
+        "OffsetPx": -12,
+        "Correlation": 0.08826016857015971,
+        "Contrast": 0.02157539661380743
+      },
+      {
+        "TimeMs": 33.42,
+        "OffsetPx": 11,
+        "Correlation": 0.9999281487398678,
+        "Contrast": 0.4016302520335001
+      },
+      {
+        "TimeMs": 49.98,
+        "OffsetPx": 8,
+        "Correlation": 0.9999413975685768,
+        "Contrast": 0.5368492622503913
+      },
+      {
+        "TimeMs": 62.42,
+        "OffsetPx": 6,
+        "Correlation": 0.999960268167446,
+        "Contrast": 0.6575006726708252
+      },
+      {
+        "TimeMs": 78.99,
+        "OffsetPx": 5,
+        "Correlation": 0.9999615243830219,
+        "Contrast": 0.7433707635222246
+      },
+      {
+        "TimeMs": 95.88,
+        "OffsetPx": 3,
+        "Correlation": 0.9999706462999215,
+        "Contrast": 0.8086044230148659
+      },
+      {
+        "TimeMs": 112.74,
+        "OffsetPx": 2,
+        "Correlation": 0.9999670478162483,
+        "Contrast": 0.8639273990153886
+      },
+      {
+        "TimeMs": 129.09,
+        "OffsetPx": 2,
+        "Correlation": 0.9999720738621296,
+        "Contrast": 0.9038598514607205
+      },
+      {
+        "TimeMs": 141.34,
+        "OffsetPx": 1,
+        "Correlation": 0.9999768487702846,
+        "Contrast": 0.9346344261370448
+      },
+      {
+        "TimeMs": 158.0,
+        "OffsetPx": 1,
+        "Correlation": 0.9999738582490278,
+        "Contrast": 0.9600119154428887
+      },
+      {
+        "TimeMs": 174.96,
+        "OffsetPx": 0,
+        "Correlation": 0.9999801132677416,
+        "Contrast": 0.9782774325641719
+      },
+      {
+        "TimeMs": 191.92,
+        "OffsetPx": 0,
+        "Correlation": 0.9999854600215133,
+        "Contrast": 0.9874934081341237
+      },
+      {
+        "TimeMs": 203.85,
+        "OffsetPx": 0,
+        "Correlation": 0.9999888822865456,
+        "Contrast": 0.9952228813488799
+      },
+      {
+        "TimeMs": 220.87,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 237.85,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 249.65,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 267.01,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 283.74,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 300.11,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 312.18,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 329.06,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 345.91,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 358.0,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 374.46,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 391.48,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 403.65,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 420.28,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 437.33,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 449.4,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 466.58,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 482.94,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 495.3,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 511.94,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 528.62,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 545.68,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 557.78,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 574.81,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 591.66,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 603.62,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "rust",
+    "Panel": "InspectorScroll",
+    "Distance": 12,
+    "Scale": 1.5,
+    "OriginX": 1821.0,
+    "OriginY": 547.0,
+    "EndX": 1821.0,
+    "EndY": 547.0,
+    "IntermediateCount": 6,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": -5,
+        "Correlation": 0.12900227124867664,
+        "Contrast": 0.060649049586604574
+      },
+      {
+        "TimeMs": 4.39,
+        "OffsetPx": -5,
+        "Correlation": 0.12900227124867664,
+        "Contrast": 0.060649049586604574
+      },
+      {
+        "TimeMs": 16.59,
+        "OffsetPx": -5,
+        "Correlation": 0.12900227124867664,
+        "Contrast": 0.060649049586604574
+      },
+      {
+        "TimeMs": 34.23,
+        "OffsetPx": 17,
+        "Correlation": 0.9905845294930599,
+        "Contrast": 0.04433785851577907
+      },
+      {
+        "TimeMs": 50.54,
+        "OffsetPx": 9,
+        "Correlation": 0.999881191984293,
+        "Contrast": 0.49567060535433594
+      },
+      {
+        "TimeMs": 67.29,
+        "OffsetPx": 6,
+        "Correlation": 0.9998944663389713,
+        "Contrast": 0.665183057249951
+      },
+      {
+        "TimeMs": 83.81,
+        "OffsetPx": 4,
+        "Correlation": 0.9999208010203438,
+        "Contrast": 0.7476505463991028
+      },
+      {
+        "TimeMs": 96.11,
+        "OffsetPx": 3,
+        "Correlation": 0.9999685985384572,
+        "Contrast": 0.817294021505735
+      },
+      {
+        "TimeMs": 112.87,
+        "OffsetPx": 2,
+        "Correlation": 0.9999517677231369,
+        "Contrast": 0.8692696889215028
+      },
+      {
+        "TimeMs": 129.3,
+        "OffsetPx": 2,
+        "Correlation": 0.9999675478967408,
+        "Contrast": 0.9110871486764258
+      },
+      {
+        "TimeMs": 146.37,
+        "OffsetPx": 1,
+        "Correlation": 0.9999340645922249,
+        "Contrast": 0.9401572070062499
+      },
+      {
+        "TimeMs": 163.16,
+        "OffsetPx": 1,
+        "Correlation": 0.9999639017899106,
+        "Contrast": 0.9642213864903291
+      },
+      {
+        "TimeMs": 175.12,
+        "OffsetPx": 0,
+        "Correlation": 0.9999618478446785,
+        "Contrast": 0.9808296468940099
+      },
+      {
+        "TimeMs": 192.33,
+        "OffsetPx": 0,
+        "Correlation": 0.9999779202899322,
+        "Contrast": 0.9892903899634344
+      },
+      {
+        "TimeMs": 204.47,
+        "OffsetPx": 0,
+        "Correlation": 0.9999790576103535,
+        "Contrast": 0.99623243121542
+      },
+      {
+        "TimeMs": 221.14,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 238.2,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 254.33,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 266.88,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 283.52,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 300.59,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 317.25,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 329.5,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 346.25,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 363.13,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 379.71,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 391.9,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 408.61,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 425.44,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 441.97,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 458.64,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 475.39,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 487.63,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 504.5,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 521.36,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 538.14,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 554.51,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 566.59,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 583.29,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 600.31,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "rust",
+    "Panel": "ImageFilmstrip",
+    "Distance": 12,
+    "Scale": 1.5,
+    "OriginX": 738.0,
+    "OriginY": 1732.0,
+    "EndX": 738.0,
+    "EndY": 1732.0,
+    "IntermediateCount": 8,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": 20,
+        "Correlation": 0.3598517681866293,
+        "Contrast": 0.009851804105415298
+      },
+      {
+        "TimeMs": 3.22,
+        "OffsetPx": 20,
+        "Correlation": 0.3598517681866293,
+        "Contrast": 0.009851804105415298
+      },
+      {
+        "TimeMs": 11.82,
+        "OffsetPx": 20,
+        "Correlation": 0.3598517681866293,
+        "Contrast": 0.009851804105415298
+      },
+      {
+        "TimeMs": 28.04,
+        "OffsetPx": 11,
+        "Correlation": 0.8746406695648904,
+        "Contrast": 0.2637988910627189
+      },
+      {
+        "TimeMs": 44.89,
+        "OffsetPx": 9,
+        "Correlation": 0.9810163176265267,
+        "Contrast": 0.2691890588514794
+      },
+      {
+        "TimeMs": 57.16,
+        "OffsetPx": 7,
+        "Correlation": 0.9997170278638484,
+        "Contrast": 0.5943068763387275
+      },
+      {
+        "TimeMs": 74.32,
+        "OffsetPx": 5,
+        "Correlation": 0.9982046911818574,
+        "Contrast": 0.586182462586618
+      },
+      {
+        "TimeMs": 90.76,
+        "OffsetPx": 4,
+        "Correlation": 0.9994118499438795,
+        "Contrast": 0.6942211457188642
+      },
+      {
+        "TimeMs": 102.98,
+        "OffsetPx": 3,
+        "Correlation": 0.9979817722978102,
+        "Contrast": 0.668231138080486
+      },
+      {
+        "TimeMs": 119.46,
+        "OffsetPx": 2,
+        "Correlation": 0.9999566942254345,
+        "Contrast": 0.8785547563811693
+      },
+      {
+        "TimeMs": 136.11,
+        "OffsetPx": 1,
+        "Correlation": 0.9946044070547654,
+        "Contrast": 0.6658488774802249
+      },
+      {
+        "TimeMs": 153.26,
+        "OffsetPx": 1,
+        "Correlation": 0.9988536178306335,
+        "Contrast": 0.7960639399454996
+      },
+      {
+        "TimeMs": 165.61,
+        "OffsetPx": 0,
+        "Correlation": 0.9785831893897106,
+        "Contrast": 0.53495965951953
+      },
+      {
+        "TimeMs": 181.98,
+        "OffsetPx": 0,
+        "Correlation": 0.9971712424252959,
+        "Contrast": 0.7735849123574193
+      },
+      {
+        "TimeMs": 198.87,
+        "OffsetPx": 0,
+        "Correlation": 0.9997775936541463,
+        "Contrast": 0.9305897878575343
+      },
+      {
+        "TimeMs": 215.58,
+        "OffsetPx": 0,
+        "Correlation": 0.9999867782828236,
+        "Contrast": 0.9920810983741707
+      },
+      {
+        "TimeMs": 231.93,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 244.37,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 261.09,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 278.19,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 290.24,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 306.9,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 323.71,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 340.23,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 352.86,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 369.39,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 386.45,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 398.54,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 415.54,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 431.9,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 444.32,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 461.1,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 477.8,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 490.21,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 507.32,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 523.53,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 540.18,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 557.35,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 569.36,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 586.03,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 603.03,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "rust",
+    "Panel": "CropPanelTitle",
+    "Distance": 16,
+    "Scale": 1.5,
+    "OriginX": 1821.0,
+    "OriginY": 453.0,
+    "EndX": 1821.0,
+    "EndY": 453.0,
+    "IntermediateCount": 9,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": 23,
+        "Correlation": 0.11379543478385547,
+        "Contrast": 0.03305045064421682
+      },
+      {
+        "TimeMs": 3.98,
+        "OffsetPx": 23,
+        "Correlation": 0.11379543478385547,
+        "Contrast": 0.03305045064421682
+      },
+      {
+        "TimeMs": 11.85,
+        "OffsetPx": 23,
+        "Correlation": 0.11379543478385547,
+        "Contrast": 0.03305045064421682
+      },
+      {
+        "TimeMs": 28.49,
+        "OffsetPx": 19,
+        "Correlation": 0.9997482202696851,
+        "Contrast": 0.21685055227053077
+      },
+      {
+        "TimeMs": 45.12,
+        "OffsetPx": 14,
+        "Correlation": 0.9999207805308934,
+        "Contrast": 0.4313456782942736
+      },
+      {
+        "TimeMs": 62.1,
+        "OffsetPx": 9,
+        "Correlation": 0.9999625803743571,
+        "Contrast": 0.6389265605518339
+      },
+      {
+        "TimeMs": 74.08,
+        "OffsetPx": 7,
+        "Correlation": 0.9999596854141473,
+        "Contrast": 0.7298038623299596
+      },
+      {
+        "TimeMs": 91.02,
+        "OffsetPx": 5,
+        "Correlation": 0.9999733264735057,
+        "Contrast": 0.7955110069834267
+      },
+      {
+        "TimeMs": 107.66,
+        "OffsetPx": 4,
+        "Correlation": 0.9999766962506098,
+        "Contrast": 0.8518554473782545
+      },
+      {
+        "TimeMs": 124.88,
+        "OffsetPx": 3,
+        "Correlation": 0.9999781976938755,
+        "Contrast": 0.900336332048847
+      },
+      {
+        "TimeMs": 136.74,
+        "OffsetPx": 2,
+        "Correlation": 0.9999889888661075,
+        "Contrast": 0.9310489311313648
+      },
+      {
+        "TimeMs": 153.8,
+        "OffsetPx": 1,
+        "Correlation": 0.9999807780917832,
+        "Contrast": 0.9500576268344798
+      },
+      {
+        "TimeMs": 170.19,
+        "OffsetPx": 1,
+        "Correlation": 0.99996979377417,
+        "Contrast": 0.9711179577992756
+      },
+      {
+        "TimeMs": 186.76,
+        "OffsetPx": 0,
+        "Correlation": 0.9999695349289591,
+        "Contrast": 0.9851499490264392
+      },
+      {
+        "TimeMs": 199.1,
+        "OffsetPx": 0,
+        "Correlation": 0.9999917398788879,
+        "Contrast": 0.9940836077983062
+      },
+      {
+        "TimeMs": 215.81,
+        "OffsetPx": 0,
+        "Correlation": 0.999993703771659,
+        "Contrast": 0.9977553221655974
+      },
+      {
+        "TimeMs": 232.21,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 248.89,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 261.27,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 278.41,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 294.89,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 311.28,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 323.77,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 340.41,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 357.54,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 373.78,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 386.24,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 402.95,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 419.89,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 436.28,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 448.77,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 465.42,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 482.6,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 494.58,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 511.29,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 528.07,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 544.63,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 557.1,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 573.78,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 590.75,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 607.63,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  },
+  {
+    "Build": "rust",
+    "Panel": "ComparisonPositionText",
+    "Distance": 8,
+    "Scale": 1.5,
+    "OriginX": 1821.0,
+    "OriginY": 1322.0,
+    "EndX": 1821.0,
+    "EndY": 1322.0,
+    "IntermediateCount": 6,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": -17,
+        "Correlation": 0.09363271286157536,
+        "Contrast": 0.01780328093400719
+      },
+      {
+        "TimeMs": 2.96,
+        "OffsetPx": -17,
+        "Correlation": 0.09363271286157536,
+        "Contrast": 0.01780328093400719
+      },
+      {
+        "TimeMs": 19.6,
+        "OffsetPx": 12,
+        "Correlation": 0.9747192273007751,
+        "Contrast": 0.03593626273734925
+      },
+      {
+        "TimeMs": 36.22,
+        "OffsetPx": 7,
+        "Correlation": 0.9937339911544941,
+        "Contrast": 0.41229419166119996
+      },
+      {
+        "TimeMs": 53.31,
+        "OffsetPx": 6,
+        "Correlation": 0.99312416220555,
+        "Contrast": 0.5690894539304588
+      },
+      {
+        "TimeMs": 70.39,
+        "OffsetPx": 4,
+        "Correlation": 0.9969819071989664,
+        "Contrast": 0.6831368052014062
+      },
+      {
+        "TimeMs": 82.1,
+        "OffsetPx": 3,
+        "Correlation": 0.9978109418622381,
+        "Contrast": 0.7587042444529597
+      },
+      {
+        "TimeMs": 98.7,
+        "OffsetPx": 3,
+        "Correlation": 0.993562603727233,
+        "Contrast": 0.8166396208185298
+      },
+      {
+        "TimeMs": 115.65,
+        "OffsetPx": 2,
+        "Correlation": 0.9973660951792346,
+        "Contrast": 0.8705472694824913
+      },
+      {
+        "TimeMs": 132.49,
+        "OffsetPx": 1,
+        "Correlation": 0.9993131614641748,
+        "Contrast": 0.9139831657283163
+      },
+      {
+        "TimeMs": 149.33,
+        "OffsetPx": 1,
+        "Correlation": 0.9987183787571928,
+        "Contrast": 0.9410064677971397
+      },
+      {
+        "TimeMs": 161.2,
+        "OffsetPx": 1,
+        "Correlation": 0.9970610184614959,
+        "Contrast": 0.9608589882117081
+      },
+      {
+        "TimeMs": 178.04,
+        "OffsetPx": 1,
+        "Correlation": 0.9952760332199034,
+        "Contrast": 0.977070082801614
+      },
+      {
+        "TimeMs": 194.48,
+        "OffsetPx": 1,
+        "Correlation": 0.9938626031435581,
+        "Contrast": 0.9876550372349728
+      },
+      {
+        "TimeMs": 206.84,
+        "OffsetPx": 0,
+        "Correlation": 0.9999951010429334,
+        "Contrast": 0.9996626579946376
+      },
+      {
+        "TimeMs": 223.63,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 240.48,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 256.76,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 269.29,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 286.03,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 302.63,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 319.26,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 331.75,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 348.51,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 365.3,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 377.67,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 394.26,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 410.91,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 427.99,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 440.07,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 457.2,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 473.57,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 490.39,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 502.67,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 519.24,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 536.28,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 553.1,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 569.51,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 581.72,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 598.53,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      },
+      {
+        "TimeMs": 615.08,
+        "OffsetPx": 0,
+        "Correlation": 1.0,
+        "Contrast": 1.0
+      }
+    ]
+  }
+]

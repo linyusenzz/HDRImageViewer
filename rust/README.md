@@ -133,6 +133,7 @@ $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Has
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-zoom-motion.ps1 -Official $official
 .\rust\test-inspector-motion.ps1 -Official $official
+.\rust\test-inspector-sections.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-pan-anchor.ps1 -Official $official
 .\rust\test-gamut-refresh.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-activation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -148,7 +149,9 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 
 [分析面板计时](compare-analysis.ps1)按轮换顺序启动两版，可用 `-Previous` 指定第三个可执行文件。脚本从调用「分析」起计时，直到 UI 自动化首次读到完整像素数，在 1.25 秒后记录进程专用内存。结果保存到 `rust/target/analysis-*/analysis.csv`。详见[分块回读和桌面实测](PARITY.md#分析面板的回读量)。
 
-首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。最后一种操作在本机仍能复现说明自动收起，脚本会报告失败。
+[入场动画对照](test-inspector-sections.ps1)需要启用系统动画并保持测试窗口无遮挡。传入 `-Integration` 时检查三个标签页、胶片栏、裁剪工具和分屏滑块。不传时仅检查标签页。输出的 `sections.json` 包含逐次偏移与匹配值。
+
+首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。最后一种操作在本机仍能复现说明自动收起，脚本会报告失败。 输出表中的 `FirstVisibleMs`、`FirstMissingAfterOpenMs` 记录从调用开始到第一次检测到打开、首次检测到随后关闭的时间，单位为毫秒。
 
 批量和动态照片测试还需要本地 FFmpeg。所有桌面测试脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
 
@@ -190,6 +193,8 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 测试使用两版渲染器离屏捕获 97 对 FP16 帧，不启动查看器窗口。每次在 `rust/target/frames-*` 下保留两版原始帧、`frames.tsv`、`comparison.csv` 和 `probes.csv`，控制台列出最大的十组差异。`probes.csv` 对比 Rust 单像素回读与同版整帧的四个位置。详见[对照结果和已知偏差](PARITY.md#离屏逐像素对照)。计时仍使用原有的 `-Images` 参数，独立运行。
 
 ### 本机对照结果
+
+[预览包 44d8b1da 的桌面实测](PARITY.md#六处入场动画更新后的桌面实测)记录 199 项 Release 测试、221 项界面检查、[六处入场动画对照](PARITY.md#检查器胶片栏裁剪和分屏过渡)、两组 PQ PNG 的性能与内存。
 
 [预览包 8fcccded 的桌面实测](PARITY.md#详情栏和视口修复后的桌面实测)包含四图组和全景图的首帧、连续翻图中位数与 P95、工作集和显存占用。本轮还验证 24 种窗宽，完成 221 项界面检查和 194 项 Release 测试。
 
