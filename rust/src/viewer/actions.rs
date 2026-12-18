@@ -9,6 +9,8 @@ use windows::Storage::Streams::InMemoryRandomAccessStream;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Save,
+    Export,
+    ApplyCrop,
     Copy,
     Path,
     Reveal,
@@ -17,9 +19,11 @@ pub enum Command {
 }
 
 pub enum Update {
-    ExportFormat(Option<usize>),
-    HlgPeak(Option<f64>),
-    GainMode(Option<usize>),
+    ExportMode(Target, Option<ExportMode>),
+    Transfer(Target, Option<usize>),
+    HlgPeak(Target, Option<f64>),
+    GainMode(Target, Option<usize>),
+    Page(Option<Target>, i32),
     AutoWeight(bool),
     Weight(Option<f64>),
     Closed(ContentDialogResult),
@@ -43,7 +47,8 @@ pub(super) struct FileActions {
     busy: bool,
     stream: Option<InMemoryRandomAccessStream>,
     pub notice: Option<String>,
-    pub format: ExportFormat,
+    crop: ExportOptions,
+    save: ExportOptions,
     manual_weight: bool,
     weight_percent: f32,
     timer: Option<ComponentTimer>,
@@ -88,63 +93,101 @@ fn remaining(paths: &[PathBuf], path: &std::path::Path) -> (Vec<PathBuf>, Option
     (paths, next)
 }
 
-// Only offer export modes supported by the current source. The concrete
-// encoder remains selectable within a mode, including the linear formats.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CropMode {
+// Keep crop edits across toggles. Whole-image Save As starts a fresh session.
+// The file type is chosen later, in the Windows save picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Whole,
+    Crop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportMode {
     Sdr,
     Preserve,
     Gain,
     Single,
+    Original,
 }
 
-impl CropMode {
-    fn for_format(format: ExportFormat) -> Self {
-        match format {
-            ExportFormat::Preserve => Self::Preserve,
-            ExportFormat::Gain(..) => Self::Gain,
-            ExportFormat::Png | ExportFormat::Jpeg | ExportFormat::Tiff => Self::Sdr,
-            _ => Self::Single,
+impl ExportMode {
+    fn label(self, target: Target) -> &'static str {
+        match (self, target) {
+            (Self::Sdr, _) => tr!(CropModeSdrPreview),
+            (Self::Original, _) => tr!(OriginalCopy),
+            (Self::Preserve, Target::Crop) => tr!(CropModeGainMapLossless),
+            (Self::Gain, Target::Crop) => tr!(CropModeConvertToUltraHdr),
+            (Self::Single, Target::Crop) => tr!(CropModeSingleLayerHdr),
+            (Self::Preserve, Target::Whole) => tr!(SaveAsModeGainMapPreserve),
+            (Self::Gain, Target::Whole) => tr!(SaveAsModeUltraHdrConvert),
+            (Self::Single, Target::Whole) => tr!(SaveAsModeSingleLayerHdr),
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Sdr => tr!(CropModeSdrPreview),
-            Self::Preserve => tr!(CropModeGainMapLossless),
-            Self::Gain => tr!(CropModeConvertToUltraHdr),
-            Self::Single => tr!(CropModeSingleLayerHdr),
+    fn choices(target: Target, hdr: bool, preserve: bool) -> &'static [Self] {
+        use ExportMode::*;
+        match (target, hdr, preserve) {
+            (Target::Crop, false, _) => &[Sdr],
+            (Target::Crop, true, false) => &[Sdr, Gain, Single],
+            (Target::Crop, true, true) => &[Sdr, Preserve, Gain, Single],
+            (Target::Whole, false, _) => &[Original, Sdr],
+            (Target::Whole, true, false) => &[Single, Gain, Sdr, Original],
+            (Target::Whole, true, true) => &[Single, Gain, Preserve, Sdr, Original],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ExportOptions {
+    mode: ExportMode,
+    hlg: bool,
+    peak: u16,
+    rgb: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            mode: ExportMode::Sdr,
+            hlg: false,
+            peak: 1000,
+            rgb: false,
+        }
+    }
+}
+
+impl ExportOptions {
+    fn format(self) -> Option<ExportFormat> {
+        match self.mode {
+            ExportMode::Original => None,
+            ExportMode::Preserve => Some(ExportFormat::Preserve),
+            ExportMode::Sdr => Some(ExportFormat::Png),
+            ExportMode::Gain => Some(ExportFormat::Gain(GainCodec::Jpeg, self.rgb)),
+            ExportMode::Single if self.hlg => Some(ExportFormat::Hlg(Codec::Png, self.peak)),
+            ExportMode::Single => Some(ExportFormat::Pq(Codec::Png)),
+        }
+    }
+}
+
+impl FileActions {
+    fn options(&mut self, target: Target) -> &mut ExportOptions {
+        match target {
+            Target::Crop => &mut self.crop,
+            Target::Whole => &mut self.save,
         }
     }
 
-    fn options(formats: &[ExportFormat]) -> Vec<(Self, ExportFormat)> {
-        [Self::Sdr, Self::Preserve, Self::Gain, Self::Single]
-            .into_iter()
-            .filter_map(|mode| {
-                formats
-                    .iter()
-                    .copied()
-                    .find(|&f| Self::for_format(f) == mode)
-                    .map(|f| (mode, f))
-            })
-            .collect()
-    }
-
-    fn codecs(current: ExportFormat, formats: &[ExportFormat]) -> Vec<ExportFormat> {
-        formats
-            .iter()
-            .copied()
-            .filter(|&candidate| {
-                if Self::for_format(current) != Self::for_format(candidate) {
-                    return false;
-                }
-                match candidate {
-                    ExportFormat::Pq(_) => !matches!(current, ExportFormat::Hlg(..)),
-                    ExportFormat::Hlg(..) => matches!(current, ExportFormat::Hlg(..)),
-                    _ => true,
-                }
-            })
-            .collect()
+    fn begin_save(&mut self, hdr: bool) {
+        self.save = ExportOptions {
+            mode: if hdr {
+                ExportMode::Single
+            } else {
+                ExportMode::Original
+            },
+            ..Default::default()
+        };
+        self.manual_weight = false;
+        self.weight_percent = 100.;
     }
 }
 
@@ -180,195 +223,247 @@ impl Viewer {
                 .is_some_and(|key| file::is_jpeg(&key.path))
     }
 
-    fn formats(&self) -> &'static [ExportFormat] {
-        if self.jpeg_gain() && self.renderer.as_ref().is_some_and(Renderer::can_keep_gain) {
-            ExportFormat::available(self.hdr, true)
-        } else {
-            ExportFormat::choices(self.hdr)
+    fn modes(&self, target: Target) -> &'static [ExportMode] {
+        // A full-frame gain JPEG can be copied unchanged even when the
+        // renderer can't safely crop its auxiliary image (e.g. Apple).
+        let keep = self.jpeg_gain()
+            && (target == Target::Whole
+                || self.renderer.as_ref().is_some_and(Renderer::can_keep_gain));
+        ExportMode::choices(target, self.hdr, keep)
+    }
+
+    pub(super) fn validate_crop_mode(&mut self) {
+        if !self
+            .modes(Target::Crop)
+            .contains(&self.file_actions.crop.mode)
+        {
+            self.file_actions.crop.mode = ExportMode::Sdr;
         }
     }
-    fn strength_selector(&self, ctx: &ViewContext<Self>) -> Option<View> {
+
+    fn strength_fields(&self, ctx: &ViewContext<Self>, fields: &mut Vec<View>) {
         if !self.jpeg_gain() {
-            return None;
+            return;
         }
-        let value = self.renderer.as_ref()?.save_reconstruction(
-            self.file_actions.format,
-            self.controls,
-            true,
-            self.file_actions.weight(),
-        )?;
-        let auto = !self.file_actions.manual_weight;
-        let check =
+        let state = &self.file_actions;
+        let Some(value) = self.renderer.as_ref().and_then(|r| {
+            r.save_reconstruction(state.save.format()?, self.controls, true, state.weight())
+        }) else {
+            return;
+        };
+        let auto = !state.manual_weight;
+        fields.push(
             CheckBox::new()
                 .automation_id("ExportAutoGainWeight")
                 .content(tr!(SaveAsDialogAutoGainMapWeight))
                 .is_checked(auto)
                 .on_is_checked_changed(ctx.callback(|v: Option<bool>| {
                     Message::File(Update::AutoWeight(v.unwrap_or(false)))
-                }));
-        let detail: View = if auto {
-            inspector::caption(tr!(AutoPercent, format_args!("{:.0}", value.weight * 100.))).into()
-        } else {
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .children((
-                    inspector::caption(tr!(SaveAsDialogGainMapWeight))
-                        .vertical_alignment(VerticalAlignment::Center),
-                    NumberBox::new()
-                        .grid_column(1)
-                        .automation_id("ExportGainWeightBox")
-                        .automation_name(tr!(SaveAsDialogGainMapWeight))
-                        .minimum(0.)
-                        .maximum(100.)
-                        .small_change(5.)
-                        .value(f64::from(self.file_actions.weight_percent))
-                        .width(150.)
-                        .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
-                        .on_value_changed(ctx.callback(|v| Message::File(Update::Weight(v)))),
-                ))
-                .into()
-        };
-        Some(
-            StackPanel::new()
-                .spacing(4.)
-                .children((check, detail))
+                }))
                 .into(),
-        )
+        );
+        if auto {
+            fields.push(
+                TextBlock::new()
+                    .text(tr!(
+                        SaveAsAutoEstimateFormat,
+                        format_args!("{:.0}", value.weight * 100.)
+                    ))
+                    .opacity(0.70)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            );
+        } else {
+            let weight = NumberBox::new()
+                .automation_id("ExportGainWeightBox")
+                .header(tr!(SaveAsDialogGainMapWeight))
+                .automation_name(tr!(SaveAsDialogGainMapWeight))
+                .minimum(0.)
+                .maximum(100.)
+                .small_change(5.)
+                .value(f64::from(state.weight_percent))
+                .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
+                .on_value_changed(ctx.callback(|v| Message::File(Update::Weight(v))));
+            fields.push(Self::number_field(ctx, weight, None));
+        }
     }
 
-    fn crop_output(&self, ctx: &ViewContext<Self>, current: ExportFormat) -> View {
-        let mode = CropMode::for_format(current);
-        let options = CropMode::options(self.formats());
-        let selected = options
-            .iter()
-            .position(|&(m, _)| m == mode)
-            .unwrap_or_default();
-        let modes = ComboBox::new()
-            .automation_id("CropExportModeSelector")
-            .automation_name(tr!(CropExportMode))
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .items_source(options.iter().map(|(m, _)| m.label()))
-            .selected_index(selected)
-            .on_selection_changed(ctx.callback(move |i: Option<usize>| {
-                let format = i
-                    .filter(|&i| i != selected)
-                    .and_then(|i| options.get(i))
-                    .map(|(_, f)| f.index());
-                Message::File(Update::ExportFormat(format))
-            }));
-        let mut fields: Vec<View> =
-            vec![inspector::caption(tr!(CropExportMode)).into(), modes.into()];
-        if mode == CropMode::Preserve {
-            fields.push(inspector::caption(tr!(PreserveNote)).into());
+    // Reactor exposes SmallChange but not NumberBox.LargeChange.
+    fn number_field(ctx: &ViewContext<Self>, field: NumberBox, peak: Option<Target>) -> View {
+        let sender = ctx.sender();
+        Border::new()
+            .on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
+                let direction = match (key.key, key.modifiers) {
+                    (VirtualKey::PAGE_UP, InputModifiers::NONE) => 1,
+                    (VirtualKey::PAGE_DOWN, InputModifiers::NONE) => -1,
+                    _ => return false,
+                };
+                _ = sender.send(Message::File(Update::Page(peak, direction)));
+                true
+            }))
+            .content(field)
+            .into()
+    }
+
+    pub(super) fn crop_output(&self, ctx: &ViewContext<Self>) -> View {
+        self.output_selector(ctx, Target::Crop)
+    }
+
+    fn output_selector(&self, ctx: &ViewContext<Self>, target: Target) -> View {
+        let crop = target == Target::Crop;
+        let state = if crop {
+            self.file_actions.crop
         } else {
-            if let Some((codec, transfer)) = current.coded() {
-                let curve = ComboBox::new()
-                    .automation_id("CropHdrTransferSelector")
-                    .automation_name(tr!(CropHdrCurve))
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .items_source(["PQ HDR10", "HLG"])
-                    .selected_index(usize::from(transfer == 18))
-                    .on_selection_changed(ctx.callback(move |i| {
-                        let format = match i {
-                            Some(0) => Some(ExportFormat::Pq(codec)),
-                            Some(1) => Some(ExportFormat::Hlg(codec, 1000)),
-                            _ => None,
-                        };
-                        Message::File(Update::ExportFormat(format.map(ExportFormat::index)))
-                    }));
-                fields.push(inspector::caption(tr!(CropHdrCurve)).into());
-                fields.push(curve.into());
-            }
-            let codecs = CropMode::codecs(current, self.formats());
-            let index = codecs
-                .iter()
-                .position(|f| f.index() == current.index())
-                .unwrap_or_default();
-            let selector = ComboBox::new()
-                .automation_id("ExportFormatSelector")
-                .automation_name(format!("{} · {}", tr!(OutputFormat), current.label()))
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .items_source(codecs.iter().copied().map(ExportFormat::label))
-                .selected_index(index)
-                .on_selection_changed(ctx.callback(move |i: Option<usize>| {
-                    Message::File(Update::ExportFormat(
-                        i.and_then(|i| codecs.get(i)).map(|f| f.index()),
-                    ))
-                }));
-            fields.push(inspector::caption(tr!(OutputFormat)).into());
-            fields.push(self.format_options(ctx, selector, current));
-            if mode == CropMode::Gain {
+            self.file_actions.save
+        };
+        let modes = self.modes(target);
+        let index = modes
+            .iter()
+            .position(|&m| m == state.mode)
+            .unwrap_or_default();
+        let label = if crop {
+            tr!(CropExportMode)
+        } else {
+            tr!(SaveAsDialogExportMode)
+        };
+        let mut selector = ComboBox::new()
+            .automation_id(if crop {
+                "CropExportModeSelector"
+            } else {
+                "ExportModeSelector"
+            })
+            .automation_name(label)
+            .header(label)
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .items_source(modes.iter().map(|m| m.label(target)))
+            .selected_index(index)
+            .on_selection_changed(ctx.callback(move |i: Option<usize>| {
+                Message::File(Update::ExportMode(
+                    target,
+                    i.and_then(|i| modes.get(i).copied()),
+                ))
+            }));
+        if !crop {
+            selector = selector.min_width(320.);
+        }
+        let mut fields: Vec<View> = vec![selector.into()];
+        match state.mode {
+            ExportMode::Single => {
+                let title = if crop {
+                    tr!(CropHdrCurve)
+                } else {
+                    tr!(SaveAsDialogSingleLayerCurve)
+                };
                 fields.push(
                     ComboBox::new()
-                        .automation_id("CropUltraHdrBaseGamutSelector")
-                        .automation_name(tr!(CropUltraHdrBaseGamut))
+                        .automation_id(if crop {
+                            "CropHdrTransferSelector"
+                        } else {
+                            "ExportTransferSelector"
+                        })
+                        .automation_name(title)
+                        .header(title)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .items_source(["PQ HDR10", "HLG"])
+                        .selected_index(usize::from(state.hlg))
+                        .on_selection_changed(
+                            ctx.callback(move |i| Message::File(Update::Transfer(target, i))),
+                        )
+                        .into(),
+                );
+                if state.hlg {
+                    let title = tr!(SaveAsDialogHlgPeak);
+                    let field = NumberBox::new()
+                        .automation_id(if crop {
+                            "CropHlgPeakBox"
+                        } else {
+                            "ExportHlgPeakBox"
+                        })
+                        .automation_name(title)
+                        .header(title)
+                        .minimum(400.)
+                        .maximum(1000.)
+                        .small_change(100.)
+                        .value(f64::from(state.peak))
+                        .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
+                        .on_value_changed(
+                            ctx.callback(move |v| Message::File(Update::HlgPeak(target, v))),
+                        );
+                    fields.push(Self::number_field(ctx, field, Some(target)));
+                }
+                if !crop {
+                    self.strength_fields(ctx, &mut fields);
+                }
+            }
+            ExportMode::Gain => {
+                let title = if crop {
+                    tr!(CropUltraHdrGainMapMode)
+                } else {
+                    tr!(SaveAsDialogUltraHdrGainMap)
+                };
+                fields.push(
+                    ComboBox::new()
+                        .automation_id(if crop {
+                            "CropUltraHdrGainMapModeSelector"
+                        } else {
+                            "ExportGainMapMode"
+                        })
+                        .automation_name(if !crop {
+                            title
+                        } else if state.rgb {
+                            tr!(GainRgb)
+                        } else {
+                            tr!(GainMono)
+                        })
+                        .header(title)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .items_source([
+                            if crop {
+                                tr!(CropUltraHdrMonochrome)
+                            } else {
+                                tr!(SaveAsGainMapMonochrome)
+                            },
+                            tr!(SaveAsGainMapRgb),
+                        ])
+                        .selected_index(usize::from(state.rgb))
+                        .on_selection_changed(
+                            ctx.callback(move |i| Message::File(Update::GainMode(target, i))),
+                        )
+                        .into(),
+                );
+                let gamut = if crop {
+                    tr!(CropUltraHdrBaseGamut)
+                } else {
+                    tr!(SaveAsDialogUltraHdrSdrGamut)
+                };
+                fields.push(
+                    ComboBox::new()
+                        .automation_id(if crop {
+                            "CropUltraHdrBaseGamutSelector"
+                        } else {
+                            "ExportBaseGamutSelector"
+                        })
+                        .automation_name(gamut)
+                        .header(gamut)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .is_enabled(false)
-                        .items_source([tr!(CropUltraHdrBaseGamutP3)])
+                        .items_source([if crop {
+                            tr!(CropUltraHdrBaseGamutP3)
+                        } else {
+                            tr!(SaveAsGamutDisplayP3AutoToneMapping)
+                        }])
                         .selected_index(0)
                         .into(),
                 );
             }
+            ExportMode::Preserve if crop => {
+                fields.push(inspector::caption(tr!(PreserveNote)).into())
+            }
+            _ => {}
         }
-        StackPanel::new().spacing(6.).children(fields).into()
-    }
-
-    pub(super) fn output_selector(&self, ctx: &ViewContext<Self>) -> View {
-        let t = self.file_actions.format;
-        if self.crop.is_some() {
-            return self.crop_output(ctx, t);
-        }
-        let selector = ComboBox::new()
-            .automation_id("ExportFormatSelector")
-            .automation_name(format!("{} · {}", tr!(OutputFormat), t.label()))
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .items_source(self.formats().iter().copied().map(ExportFormat::label))
-            .selected_index(t.index())
-            .on_selection_changed(ctx.callback(|i| Message::File(Update::ExportFormat(i))));
-        self.format_options(ctx, selector, t)
-    }
-
-    fn format_options(&self, ctx: &ViewContext<Self>, selector: ComboBox, t: ExportFormat) -> View {
-        if let ExportFormat::Gain(_, rgb) = t {
-            let mode = ComboBox::new()
-                .automation_id(if self.crop.is_some() {
-                    "CropUltraHdrGainMapModeSelector"
-                } else {
-                    "ExportGainMapMode"
-                })
-                .automation_name(if rgb { tr!(GainRgb) } else { tr!(GainMono) })
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .items_source([tr!(CropUltraHdrMonochrome), tr!(SaveAsGainMapRgb)])
-                .selected_index(usize::from(rgb))
-                .on_selection_changed(ctx.callback(|i| Message::File(Update::GainMode(i))));
-            return StackPanel::new()
-                .spacing(6.)
-                .children((selector, mode))
-                .into();
-        }
-        let ExportFormat::Hlg(_, peak) = t else {
-            return selector.into();
-        };
-        let field = NumberBox::new()
-            .grid_column(1)
-            .automation_id("ExportHlgPeakBox")
-            .automation_name(tr!(HlgPeak))
-            .minimum(400.)
-            .maximum(1000.)
-            .small_change(100.)
-            .value(f64::from(peak))
-            .width(150.)
-            .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
-            .on_value_changed(ctx.callback(|value| Message::File(Update::HlgPeak(value))));
-        let peak_row = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
-            .children((
-                inspector::caption(tr!(HlgPeak)).vertical_alignment(VerticalAlignment::Center),
-                field,
-            ));
         StackPanel::new()
-            .spacing(6.)
-            .children((selector, peak_row))
+            .spacing(if crop { 6. } else { 12. })
+            .children(fields)
             .into()
     }
     pub(super) fn file_dialog(&self, ctx: &ViewContext<Self>) -> ContentDialog {
@@ -391,61 +486,15 @@ impl Viewer {
                         .text_wrapping(TextWrapping::Wrap),
                 )
         } else {
-            let button = match self.file_actions.format {
-                ExportFormat::Tiff | ExportFormat::FloatTiff => tr!(ExportTiff),
-                ExportFormat::Exr => tr!(ExportExr),
-                ExportFormat::Jxr => tr!(ExportJxr),
-                ExportFormat::Pq(Codec::Jxl) | ExportFormat::Hlg(Codec::Jxl, _) => tr!(ExportJxl),
-                ExportFormat::Pq(Codec::Avif) | ExportFormat::Hlg(Codec::Avif, _) => {
-                    tr!(ExportAvif)
-                }
-                ExportFormat::Pq(Codec::Heic) | ExportFormat::Hlg(Codec::Heic, _) => {
-                    tr!(ExportHeic)
-                }
-                ExportFormat::Gain(GainCodec::Avif, _) => tr!(ExportAvif),
-                ExportFormat::Gain(GainCodec::Heic, _) => tr!(ExportHeic),
-                ExportFormat::Preserve => tr!(SaveGain),
-                ExportFormat::Jpeg | ExportFormat::Gain(GainCodec::Jpeg, _) => tr!(ExportJpeg),
-                _ => tr!(ExportPng),
-            };
-            let note = match self.file_actions.format {
-                ExportFormat::Preserve => tr!(KeepOriginal),
-                ExportFormat::Gain(..) => {
-                    tr!(MakeGain)
-                }
-                ExportFormat::Png => tr!(NotePng),
-                ExportFormat::Tiff => tr!(NoteTiff),
-                ExportFormat::Jpeg => tr!(NoteJpeg),
-                ExportFormat::Jxr | ExportFormat::Exr => {
-                    tr!(NoteHalf)
-                }
-                ExportFormat::FloatTiff => tr!(NoteFloat),
-                ExportFormat::Pq(Codec::Avif | Codec::Heic) => tr!(NotePq10),
-                ExportFormat::Hlg(Codec::Avif | Codec::Heic, _) => {
-                    tr!(NoteHlg10)
-                }
-                ExportFormat::Pq(_) => tr!(NotePq16),
-                ExportFormat::Hlg(..) => {
-                    tr!(NoteHlg16)
-                }
-            };
-            let preserve = self.file_actions.format == ExportFormat::Preserve;
-            let message = if preserve {
-                name.to_string()
-            } else {
-                format!("{name}\n\n{}", tr!(CopyNote))
-            };
-            let description = TextBlock::new()
-                .text(message)
-                .text_wrapping(TextWrapping::Wrap);
-            let mut fields: Vec<View> = vec![description.into(), self.output_selector(ctx)];
-            fields.extend(self.strength_selector(ctx));
-            fields.push(inspector::caption(note).into());
             dialog
-                .title(tr!(ExportImage))
-                .primary_button_text(if preserve { "" } else { tr!(OriginalCopy) })
-                .secondary_button_text(button)
-                .content(StackPanel::new().spacing(12.).children(fields))
+                .title(if self.hdr {
+                    tr!(SaveAsDialogTitle)
+                } else {
+                    tr!(ExportImage)
+                })
+                .primary_button_text(tr!(SaveAsDialogContinue))
+                .default_button(ContentDialogButton::Primary)
+                .content(self.output_selector(ctx, Target::Whole))
         }
     }
 
@@ -462,10 +511,20 @@ impl Viewer {
         }
         self.error = None;
         match command {
-            Command::Save | Command::Delete => {
+            Command::ApplyCrop => {
+                if let Some(crop) = &self.crop {
+                    self.choose_output(ctx, key, self.file_actions.crop.format(), Some(crop.rect));
+                }
+            }
+            Command::Save if !self.hdr => {
                 self.stop_live()?;
-                self.file_actions.manual_weight = false;
-                self.file_actions.weight_percent = 100.;
+                self.choose_output(ctx, key, None, None);
+            }
+            Command::Save | Command::Export | Command::Delete => {
+                self.stop_live()?;
+                if command != Command::Delete {
+                    self.file_actions.begin_save(self.hdr);
+                }
                 self.file_actions.dialog = Some((key, command));
                 self.file_actions.modal_guard.set(true);
             }
@@ -508,22 +567,13 @@ impl Viewer {
         Ok(())
     }
 
-    pub(super) fn save_crop(&mut self, ctx: &ComponentContext<Self>) {
-        if self.file_actions.busy {
-            return;
-        }
-        if let (Some(key), Some(crop)) = (self.current.clone(), self.crop.as_ref()) {
-            self.choose_output(ctx, key, true, Some(crop.rect));
-        }
-    }
     fn choose_output(
         &mut self,
         ctx: &ComponentContext<Self>,
         key: Key,
-        convert: bool,
+        format: Option<ExportFormat>,
         rect: Option<[u32; 4]>,
     ) {
-        let format = convert.then_some(self.file_actions.format);
         let source_hdr = self.hdr;
         self.file_actions.busy = ctx.run_window(move |window| {
             let result = file::choose_destination(
@@ -544,28 +594,16 @@ impl Viewer {
         update: Update,
     ) -> Result<(), String> {
         match update {
-            Update::ExportFormat(index) => {
-                if let Some(&t) = index.and_then(|i| self.formats().get(i))
-                    && t.index() != self.file_actions.format.index()
-                {
-                    self.file_actions.format = match (self.file_actions.format, t) {
-                        (ExportFormat::Gain(_, rgb), ExportFormat::Gain(codec, _)) => {
-                            ExportFormat::Gain(codec, rgb)
-                        }
-                        (ExportFormat::Hlg(_, peak), ExportFormat::Hlg(codec, _)) => {
-                            ExportFormat::Hlg(codec, peak)
-                        }
-                        _ => t,
-                    };
-                }
+            Update::ExportMode(target, Some(mode)) if self.modes(target).contains(&mode) => {
+                self.file_actions.options(target).mode = mode;
             }
-            Update::GainMode(index) => {
-                if let (ExportFormat::Gain(c, _), Some(i @ 0..=1)) =
-                    (self.file_actions.format, index)
-                {
-                    self.file_actions.format = ExportFormat::Gain(c, i == 1);
-                }
+            Update::Transfer(target, Some(index @ 0..=1)) => {
+                self.file_actions.options(target).hlg = index == 1;
             }
+            Update::GainMode(target, Some(index @ 0..=1)) => {
+                self.file_actions.options(target).rgb = index == 1;
+            }
+            Update::ExportMode(..) | Update::Transfer(..) | Update::GainMode(..) => {}
             Update::AutoWeight(auto) => self.file_actions.manual_weight = !auto,
             Update::Weight(value) => {
                 if self.file_actions.manual_weight {
@@ -576,15 +614,21 @@ impl Viewer {
                         as f32;
                 }
             }
-            Update::HlgPeak(value) => {
-                if let ExportFormat::Hlg(codec, _) = self.file_actions.format {
-                    let nits = value
-                        .filter(|v| v.is_finite())
-                        .unwrap_or(1000.)
-                        .round()
-                        .clamp(400., 1000.);
-                    self.file_actions.format = ExportFormat::Hlg(codec, nits as u16);
-                }
+            Update::HlgPeak(target, value) => {
+                self.file_actions.options(target).peak = value
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1000.)
+                    .round()
+                    .clamp(400., 1000.)
+                    as u16;
+            }
+            Update::Page(Some(target), direction) => {
+                let peak = &mut self.file_actions.options(target).peak;
+                *peak = (i32::from(*peak) + direction * 500).clamp(400, 1000) as u16;
+            }
+            Update::Page(None, direction) => {
+                let value = &mut self.file_actions.weight_percent;
+                *value = (*value + direction as f32 * 25.).clamp(0., 100.);
             }
             Update::ClearNotice => {
                 self.file_actions.notice = None;
@@ -613,12 +657,8 @@ impl Viewer {
                             Message::File(Update::Deleted(key, result))
                         });
                     }
-                    (
-                        Command::Save,
-                        ContentDialogResult::Primary | ContentDialogResult::Secondary,
-                    ) => {
-                        let convert = result == ContentDialogResult::Secondary;
-                        self.choose_output(ctx, key, convert, None);
+                    (Command::Save | Command::Export, ContentDialogResult::Primary) => {
+                        self.choose_output(ctx, key, self.file_actions.save.format(), None);
                     }
                     _ => {}
                 }
@@ -630,7 +670,7 @@ impl Viewer {
                 };
                 if self.current.as_ref() != Some(&key)
                     || self.loading
-                    || self.crop.as_ref().map(|crop| crop.rect) != rect
+                    || (rect.is_some() && self.crop.as_ref().map(|crop| crop.rect) != rect)
                 {
                     return Err(tr!(FileChanged).into());
                 }
@@ -743,36 +783,70 @@ impl Viewer {
 mod tests {
     use super::*;
     #[test]
-    fn crop_modes_reach_every_supported_encoder_and_transfer() {
-        use CropMode::*;
-        for (hdr, keep, expected) in [
-            (false, false, vec![Sdr]),
-            (true, false, vec![Sdr, Gain, Single]),
-            (true, true, vec![Sdr, Preserve, Gain, Single]),
-        ] {
-            let formats = ExportFormat::available(hdr, keep);
-            let choices = CropMode::options(formats);
-            assert_eq!(
-                choices.iter().map(|&(m, _)| m).collect::<Vec<_>>(),
-                expected
-            );
-            let mut reached = Vec::new();
-            for (mode, first) in choices {
-                let available = CropMode::codecs(first, formats);
-                for f in available {
-                    assert_eq!(CropMode::for_format(f), mode);
-                    reached.push(f);
-                    if let ExportFormat::Pq(codec) = f {
-                        let hlg = ExportFormat::Hlg(codec, 1000);
-                        assert!(CropMode::codecs(hlg, formats).contains(&hlg));
-                        assert!(!CropMode::codecs(hlg, formats).contains(&f));
-                        reached.push(hlg);
-                    }
-                }
-            }
-            reached.sort_by_key(|f| f.index());
-            assert_eq!(reached, formats);
-        }
+    fn crop_and_whole_image_modes_follow_source_capabilities() {
+        use ExportMode::*;
+        assert_eq!(ExportMode::choices(Target::Crop, false, false), [Sdr]);
+        assert_eq!(
+            ExportMode::choices(Target::Crop, true, false),
+            [Sdr, Gain, Single]
+        );
+        assert_eq!(
+            ExportMode::choices(Target::Crop, true, true),
+            [Sdr, Preserve, Gain, Single]
+        );
+        assert_eq!(
+            ExportMode::choices(Target::Whole, false, false),
+            [Original, Sdr]
+        );
+        assert_eq!(
+            ExportMode::choices(Target::Whole, true, false),
+            [Single, Gain, Sdr, Original]
+        );
+        assert_eq!(
+            ExportMode::choices(Target::Whole, true, true),
+            [Single, Gain, Preserve, Sdr, Original]
+        );
+    }
+
+    #[test]
+    fn save_resets_only_whole_image_options_and_keeps_curve_across_modes() {
+        let mut state = FileActions::default();
+        assert_eq!(state.crop.format(), Some(ExportFormat::Png));
+        state.crop = ExportOptions {
+            mode: ExportMode::Single,
+            hlg: true,
+            peak: 600,
+            rgb: true,
+        };
+        state.begin_save(true);
+        assert_eq!(state.save.format(), Some(ExportFormat::Pq(Codec::Png)));
+        state.save.hlg = true;
+        state.save.peak = 725;
+        state.manual_weight = true;
+        state.weight_percent = 37.5;
+        state.save.mode = ExportMode::Gain;
+        assert_eq!(
+            state.save.format(),
+            Some(ExportFormat::Gain(GainCodec::Jpeg, false))
+        );
+        state.save.rgb = true;
+        state.save.mode = ExportMode::Single;
+        assert_eq!(
+            state.save.format(),
+            Some(ExportFormat::Hlg(Codec::Png, 725))
+        );
+        assert_eq!(state.weight(), Some(37.5));
+        state.begin_save(true);
+        assert_eq!(state.weight(), None);
+        assert_eq!(state.weight_percent, 100.);
+        assert_eq!(state.save.peak, 1000);
+        assert!(!state.save.hlg && !state.save.rgb);
+        assert_eq!(
+            state.crop.format(),
+            Some(ExportFormat::Hlg(Codec::Png, 600))
+        );
+        state.begin_save(false);
+        assert_eq!(state.save.format(), None);
     }
 
     #[test]

@@ -220,8 +220,12 @@ impl Viewer {
                 id: "SingleLayerHdrSaveAsButton",
                 label: tr!(ViewerCommandExport),
                 glyph: "\u{e74e}",
-                tip: tr!(SaveShortcut),
-                action: Action::File(actions::Command::Save),
+                tip: if self.hdr {
+                    tr!(ToolbarSingleLayerSaveAs)
+                } else {
+                    tr!(ViewerCommandExport)
+                },
+                action: Action::File(actions::Command::Export),
                 active: false,
                 enabled: loaded,
             },

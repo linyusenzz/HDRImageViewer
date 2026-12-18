@@ -152,7 +152,7 @@ try {
     Assert-ViewerText 'CropSize Text "461 × 230 px"'
     Invoke-ViewerInput drag CropTopLeftThumb CropFrame
     Assert-ViewerText 'CropSize Text "461 × 230 px"' -Absent
-    Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · SDR PNG"'
+    Assert-ViewerText 'CropHdrTransferSelector' -Absent
     Assert-ViewerText 'CropExportModeSelector ComboBox "裁切导出模式"'
     Assert-ViewerText 'ApplyCropButton Button "完成"'
     Assert-ViewerText 'FolderPositionText Text "3 / 3"'
@@ -160,21 +160,18 @@ try {
     Start-Sleep -Milliseconds 300
     Invoke-ViewerInput invoke '单层 HDR 转换' --type ListItem
     Assert-ViewerText 'CropHdrTransferSelector ComboBox "裁切 HDR 曲线"'
-    Assert-ViewerText '输出格式 · HDR PNG (PQ)'
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'OpenEXR (16 位浮点)' --type ListItem
-    Assert-ViewerText '输出格式 · OpenEXR (16 位浮点)'
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'HDR PNG (PQ)' --type ListItem
-    Assert-ViewerText '输出格式 · HDR PNG (PQ)'
+    Assert-ViewerText 'CropHlgPeakBox' -Absent
     Invoke-ViewerInput invoke CropHdrTransferSelector
     Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'HLG' --type ListItem
-    Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · HDR PNG (HLG)"'
-    Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
-    Invoke-ViewerInput set-value ExportHlgPeakBox 600
+    Assert-ViewerText 'CropHlgPeakBox Spinner "HLG 目标峰值"'
+    Invoke-ViewerInput set-value CropHlgPeakBox 600
+    Assert-ViewerText '最大1000" value="600"'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+S'
+    Assert-ViewerText 'ExportTransferSelector'
+    Assert-ViewerText 'ExportHlgPeakBox' -Absent
+    Invoke-ViewerInput invoke CloseButton
+    Assert-ViewerText 'ExportTransferSelector' -Absent
     Assert-ViewerText '最大1000" value="600"'
     Invoke-ViewerInput invoke CropAll
     Assert-ViewerText 'CropSize Text "640 × 320 px"'
@@ -333,23 +330,11 @@ try {
     Invoke-ViewerInput send-keys --via send-input 'ESC'
     Assert-ViewerText '复制路径' -Absent
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
-    Assert-ViewerText 'PrimaryButton Button "原文件副本"'
-    Assert-ViewerText 'SecondaryButton Button "导出 PNG"'
-    Assert-ViewerText 'ExportFormatSelector ComboBox "输出格式 · SDR PNG"'
+    Assert-ViewerText 'Window "另存为 HDR"'
+    Assert-ViewerText 'PrimaryButton Button "继续"'
+    Assert-ViewerText 'ExportModeSelector ComboBox "导出模式"'
+    Assert-ViewerText 'ExportTransferSelector ComboBox "单层 HDR 曲线"'
     Assert-ViewerText 'ExportHlgPeakBox' -Absent
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'SDR JPEG' --type ListItem
-    Assert-ViewerText 'SecondaryButton Button "导出 JPEG"'
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'SDR TIFF (16 位)' --type ListItem
-    Assert-ViewerText 'SecondaryButton Button "导出 TIFF"'
-    Assert-ViewerText '16 位 sRGB，保留透明度。'
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'HDR TIFF (32 位浮点)' --type ListItem
-    Assert-ViewerText '32 位浮点，线性 scRGB'
     Assert-ViewerText 'ExportAutoGainWeight CheckBox "自动计算 Gain-map 重建强度" [on]'
     Assert-ViewerText '匹配当前预览'
     Assert-ViewerText 'ExportGainWeightBox' -Absent
@@ -357,53 +342,45 @@ try {
     Assert-ViewerText 'ExportGainWeightBox Spinner'
     Invoke-ViewerInput set-value ExportGainWeightBox 37.5
     Assert-ViewerText '最大100" value="37.5"'
-    Assert-ViewerText 'SecondaryButton Button "导出 TIFF"'
-    Invoke-ViewerInput invoke ExportFormatSelector
+    Invoke-ViewerInput invoke ExportTransferSelector
     Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'OpenEXR (16 位浮点)' --type ListItem
-    Assert-ViewerText '16 位半精度浮点'
-    Assert-ViewerText 'SecondaryButton Button "导出 EXR"'
-    foreach ($item in @(@('JPEG XR (16 位浮点)','JXR'),@('JPEG XL (PQ)','JXL'),@('HDR AVIF (PQ)','AVIF'),@('HDR HEIC (HLG)','HEIC'))) {
-        Invoke-ViewerInput invoke ExportFormatSelector
-        Start-Sleep -Milliseconds 250
-        Invoke-ViewerInput invoke $item[0] --type ListItem
-        Assert-ViewerText ('SecondaryButton Button "导出 ' + $item[1] + '"')
-    }
-    Assert-ViewerText '10 位 BT.2020 HLG'
-    Assert-ViewerText 'ExportHlgPeakBox Spinner'
-    Invoke-ViewerInput invoke ExportFormatSelector
+    Invoke-ViewerInput invoke 'HLG' --type ListItem
+    Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 目标峰值"'
+    Invoke-ViewerInput set-value ExportHlgPeakBox 725
+    Assert-ViewerText '最大1000" value="725"'
+    Invoke-ViewerInput invoke ExportModeSelector
     Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'JPEG · Ultra HDR 增益图' --type ListItem
-    Assert-ViewerText 'ExportGainMapMode ComboBox'
+    Invoke-ViewerInput invoke '转为 Gain Map HDR' --type ListItem
+    Assert-ViewerText 'ExportGainMapMode ComboBox "Ultra HDR Gain-map"'
     Assert-ViewerText 'ExportAutoGainWeight' -Absent
     Assert-ViewerText 'ExportGainWeightBox' -Absent
-    Assert-ViewerText 'SecondaryButton Button "导出 JPEG"'
+    Assert-ViewerText 'ExportHlgPeakBox' -Absent
+    Assert-ViewerText 'ExportBaseGamutSelector ComboBox "Ultra HDR SDR base 色域"'
     Invoke-ViewerInput invoke ExportGainMapMode
     Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke 'RGB Gain-map' --type ListItem
-    Assert-ViewerText '增益图模式 · RGB'
-    Assert-ViewerText 'Display P3（自动色调映射）'
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'JPEG · 保留原增益图' --type ListItem
-    Assert-ViewerText '完整复制原 JPEG 和增益图'
-    Assert-ViewerText 'SecondaryButton Button "保真另存为"'
-    Assert-ViewerText 'PrimaryButton Button "原文件副本"' -Absent
-    Assert-ViewerText 'ExportGainMapMode' -Absent
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 250
-    Invoke-ViewerInput invoke 'HDR PNG (HLG)' --type ListItem
-    Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 峰值（尼特）"'
-    Assert-ViewerText 'PrimaryButton Button "原文件副本"'
+    foreach ($mode in 'Gain-map 保真另存为','原文件副本','SDR 预览','单层 HDR') {
+        Invoke-ViewerInput invoke ExportModeSelector
+        Start-Sleep -Milliseconds 250
+        Invoke-ViewerInput invoke $mode --type ListItem
+        Assert-ViewerText 'ExportGainMapMode' -Absent
+        if ($mode -ne '单层 HDR') { Assert-ViewerText 'ExportTransferSelector' -Absent }
+    }
+    Assert-ViewerText 'ExportHlgPeakBox Spinner "HLG 目标峰值"'
+    Assert-ViewerText '最大1000" value="725"'
     Assert-ViewerText '最大100" value="37.5"'
     Invoke-ViewerInput invoke ExportAutoGainWeight
     Assert-ViewerText 'ExportGainWeightBox' -Absent
     Invoke-ViewerInput invoke ExportAutoGainWeight
     Assert-ViewerText '最大100" value="37.5"'
-    Invoke-ViewerInput set-value ExportHlgPeakBox 725
-    Assert-ViewerText '最大1000" value="725"'
     Invoke-ViewerInput invoke CloseButton
-    Assert-ViewerText 'PrimaryButton Button "原文件副本"' -Absent
+    Assert-ViewerText 'Window "另存为 HDR"' -Absent
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+S'
+    Assert-ViewerText 'ExportTransferSelector'
+    Assert-ViewerText 'ExportHlgPeakBox' -Absent
+    Assert-ViewerText 'ExportAutoGainWeight CheckBox "自动计算 Gain-map 重建强度" [on]'
+    Invoke-ViewerInput invoke CloseButton
+    Assert-ViewerText 'Window "另存为 HDR"' -Absent
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x2e'
     Assert-ViewerText '删除“a.jpg”？'
     Invoke-ViewerInput invoke CloseButton
@@ -456,7 +433,7 @@ try {
         Assert-ViewerText '16 bit · PQ'
         if ($dialog -eq 'save') {
             Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
-            Assert-ViewerText 'PrimaryButton Button "原文件副本"'
+            Assert-ViewerText 'PrimaryButton Button "继续"'
         } else {
             Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x2e'
             Assert-ViewerText '删除“b.png”？'

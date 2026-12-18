@@ -11,35 +11,44 @@ $decoder = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\external\encoders
 . (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
 
 Add-Type -AssemblyName PresentationCore
-function Get-MeanNits([string]$Path) {
+function Read-TestFrame([string]$Path) {
     $file = [IO.File]::OpenRead($Path)
     try {
         $decode = [Windows.Media.Imaging.BitmapDecoder]::Create($file,
             [Windows.Media.Imaging.BitmapCreateOptions]'PreservePixelFormat,IgnoreColorProfile',
             [Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
-        $frame = $decode.Frames[0]
-        if ($frame.Format -ne [Windows.Media.PixelFormats]::Rgb48 -or $frame.PixelWidth -ne 640 -or $frame.PixelHeight -ne 320) { throw 'Expected RGB48 PQ PNG, 640 x 320' }
-        $pixels = [UInt16[]]::new(640*320*3)
-        $frame.CopyPixels($pixels,640*6,0)
-        $sum = 0.0
-        $weights = @(0.2627,0.6780,0.0593)
-        for ($i=0; $i -lt $pixels.Length; $i++) {
-            $p = [Math]::Pow($pixels[$i]/65535.0,32.0/2523)
-            $v = [Math]::Max(0.0,$p - 3424.0/4096) / (2413.0/128 - $p*2392.0/128)
-            $sum += $weights[$i%3] * [Math]::Pow($v,16384.0/2610)
-        }
-        return 10000*$sum/(640*320)
+        return $decode.Frames[0]
     } finally { $file.Dispose() }
 }
 
-. (Join-Path $PSScriptRoot 'bench/ViewerSave.ps1')
-
-function Select-TestFormat([string]$Name) {
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 300
-    Invoke-ViewerInput invoke $Name --type ListItem
-    Assert-ViewerText "输出格式 · $Name"
+function Get-MeanNits([string]$Path) {
+    $frame = Read-TestFrame $Path
+    if ($frame.Format -ne [Windows.Media.PixelFormats]::Rgb48 -or $frame.PixelWidth -ne 640 -or $frame.PixelHeight -ne 320) { throw 'Expected RGB48 PQ PNG, 640 x 320' }
+    $pixels = [UInt16[]]::new(640*320*3)
+    $frame.CopyPixels($pixels,640*6,0)
+    $sum = 0.0
+    $weights = @(0.2627,0.6780,0.0593)
+    for ($i=0; $i -lt $pixels.Length; $i++) {
+        $p = [Math]::Pow($pixels[$i]/65535.0,32.0/2523)
+        $v = [Math]::Max(0.0,$p - 3424.0/4096) / (2413.0/128 - $p*2392.0/128)
+        $sum += $weights[$i%3] * [Math]::Pow($v,16384.0/2610)
+    }
+    return 10000*$sum/(640*320)
 }
+
+function Assert-ExrFrame([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $header = [Text.Encoding]::Latin1.GetString($bytes)
+    $box = [regex]::Match($header,'dataWindow\x00box2i\x00\x10\x00\x00\x00')
+    if ([BitConverter]::ToUInt32($bytes,0) -ne 20000630 -or !$box.Success) { throw 'Missing OpenEXR header' }
+    $bounds = foreach ($offset in 0,4,8,12) {
+        [BitConverter]::ToInt32($bytes,$box.Index + $box.Length + $offset)
+    }
+    if (($bounds -join ',') -ne '0,0,639,319') { throw "Unexpected OpenEXR data window $bounds" }
+    Write-Output 'Verified full-resolution OpenEXR data window'
+}
+
+. (Join-Path $PSScriptRoot 'bench/ViewerSave.ps1')
 
 $old = $env:HDR_VIEWER_SETTINGS_DIR
 $process = $null
@@ -54,13 +63,32 @@ try {
     Start-TestViewer $source
     Assert-ViewerText 'JPG 增益图'
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
-    Assert-ViewerText 'ExportFormatSelector'
-    Select-TestFormat 'JPEG · 保留原增益图'
-    Save-TestImage SecondaryButton '副本.jpg' '样片.原图-gainmap-preserve.jpg'
+    Assert-ViewerText 'ExportModeSelector'
+    Invoke-ViewerInput invoke ExportModeSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke 'Gain-map 保真另存为' --type ListItem
+    Assert-ViewerText 'ExportTransferSelector' -Absent
+    Save-TestImage PrimaryButton '副本.jpg' '样片.原图-gainmap-preserve.jpg' -Types 'JPEG Ultra HDR / gain-map'
     if ((Get-FileHash -LiteralPath "$out\副本.jpg").Hash -ne $hash) { throw 'Copy changed' }
     Write-Output 'Verified byte-identical JPEG'
     Invoke-ViewerInput invoke TopCropButton
     Assert-ViewerText '461 × 230 px'
+    # Whole-image preserve must not overwrite the crop's default SDR mode.
+    Save-TestImage ApplyCropButton '裁剪-SDR.tif' '样片.原图-crop-sdr-preview.png' -Types @(
+        'PNG SDR 预览','TIFF 16-bit SDR 预览','JPEG SDR 预览'
+    ) -TypeIndex 1
+    Assert-ViewerText 'CropSize' -Absent
+    $frame = Read-TestFrame "$out\裁剪-SDR.tif"
+    if ($frame.Decoder -isnot [Windows.Media.Imaging.TiffBitmapDecoder] -or $frame.PixelWidth -ne 461 -or
+        $frame.PixelHeight -ne 230 -or $frame.Format -notin [Windows.Media.PixelFormats]::Rgba64,[Windows.Media.PixelFormats]::Rgb48) {
+        throw "Expected a 461 x 230 16-bit SDR TIFF, got $($frame.Decoder) $($frame.PixelWidth) x $($frame.PixelHeight) $($frame.Format)"
+    }
+    Write-Output 'Verified 16-bit SDR TIFF crop'
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-ViewerText 'CropExportModeSelector'
+    Invoke-ViewerInput invoke CropExportModeSelector
+    Start-Sleep -Milliseconds 300
+    Invoke-ViewerInput invoke 'Gain-map 保真裁切' --type ListItem
     Assert-ViewerText '保留原映射参数和色彩配置'
     Save-TestImage ApplyCropButton '裁剪.jpg' '样片.原图-crop-gainmap-preserve.jpg'
     Assert-ViewerText 'CropSize' -Absent
@@ -75,12 +103,13 @@ try {
     Invoke-ViewerInput invoke CropExportModeSelector
     Start-Sleep -Milliseconds 300
     Invoke-ViewerInput invoke '单层 HDR 转换' --type ListItem
-    Assert-ViewerText '输出格式 · HDR PNG (PQ)'
+    Assert-ViewerText 'CropHdrTransferSelector'
+    Assert-ViewerText 'CropHlgPeakBox' -Absent
     Invoke-ViewerInput invoke CropHdrTransferSelector
     Start-Sleep -Milliseconds 300
     Invoke-ViewerInput invoke 'HLG' --type ListItem
-    Assert-ViewerText '输出格式 · HDR PNG (HLG)'
-    Invoke-ViewerInput set-value ExportHlgPeakBox 600
+    Assert-ViewerText 'CropHlgPeakBox'
+    Invoke-ViewerInput set-value CropHlgPeakBox 600
     Assert-ViewerText '最大1000" value="600"'
     Save-TestImage ApplyCropButton '裁剪-HLG.png' '样片.原图-crop-single-layer-hdr.png'
     Assert-ViewerText 'CropSize' -Absent
@@ -102,7 +131,9 @@ try {
     Start-Sleep -Milliseconds 300
     Invoke-ViewerInput invoke 'RGB Gain-map' --type ListItem
     Assert-ViewerText '增益图模式 · RGB'
-    Save-TestImage ApplyCropButton '裁剪-RGB.jpg' '样片.原图-crop-ultra-hdr.jpg'
+    Save-TestImage ApplyCropButton '裁剪-RGB.jpg' '样片.原图-crop-ultra-hdr.jpg' -Types @(
+        'JPEG Ultra HDR / gain-map','AVIF Gain Map','HEIC Gain Map'
+    )
     Assert-ViewerText 'CropSize' -Absent
     & $decoder -m 1 -j "$out\裁剪-RGB.jpg" -o 0 -O 4 -z "$out\rgb.raw"
     if ($LASTEXITCODE -or (Get-Item -LiteralPath "$out\rgb.raw").Length -ne 461*230*8) {
@@ -114,23 +145,44 @@ try {
         throw 'Expected an RGB auxiliary JPEG'
     }
     Write-Output 'Verified regenerated three-channel gain map crop with libultrahdr'
+    # Ctrl+S with a pending crop saves the full image and leaves the selection intact.
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-ViewerText 'CropUltraHdrGainMapModeSelector'
+    Invoke-ViewerInput send-keys --via send-input --target '图片查看区' 'CTRL+S'
+    Assert-ViewerText 'ExportTransferSelector'
+    Assert-ViewerText 'ExportHlgPeakBox' -Absent
+    Save-TestImage PrimaryButton '浮点.exr' '样片.原图-single-layer-hdr.png' -Types @(
+        'PNG 16-bit HDR','TIFF float HDR','JPEG XR HDR','OpenEXR','JPEG XL HDR','AVIF HDR','HEIF/HEIC HDR'
+    ) -TypeIndex 3
+    Assert-ExrFrame "$out\浮点.exr"
+    Assert-ViewerText 'CropSize Text "461 × 230 px"'
+    Invoke-ViewerInput invoke CancelCropButton
+    Assert-ViewerText 'CropFrame' -Absent
     foreach ($case in @(@('0',79.2),@('37.5',106.4),@('100',175.7))) {
         $weight = $case[0]
         Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
-        Assert-ViewerText 'ExportFormatSelector'
-        if ($weight -eq '0') { Select-TestFormat 'HDR PNG (PQ)' }
+        Assert-ViewerText 'ExportTransferSelector'
         Assert-ViewerText 'ExportAutoGainWeight CheckBox "自动计算 Gain-map 重建强度" [on]'
         Invoke-ViewerInput invoke ExportAutoGainWeight
         Assert-ViewerText 'ExportGainWeightBox Spinner'
         Invoke-ViewerInput set-value ExportGainWeightBox $weight
         Assert-ViewerText ('最大100" value="' + $weight + '"')
-        Save-TestImage SecondaryButton "$weight.png" '样片.原图-single-layer-hdr.png'
+        Save-TestImage PrimaryButton "$weight.png" '样片.原图-single-layer-hdr.png'
         $mean = Get-MeanNits "$out\$weight.png"
         if ([Math]::Abs($mean - $case[1]) -gt 1.0) { throw "Unexpected PQ mean $mean at $weight%" }
         Write-Output "Verified $weight% mean $mean nits"
     }
     if ((Get-FileHash -LiteralPath $source).Hash -ne $hash) { throw 'Source changed' }
     Write-Output 'Verified original file unchanged'
+    Close-TestViewer
+    $sdr = Join-Path $out '裁剪-SDR.tif'
+    Start-TestViewer $sdr
+    Assert-ViewerText 'ViewerFileName Text "裁剪-SDR.tif"'
+    Save-TestImage 'Ctrl+S' '复制.tif' '裁剪-SDR.tif'
+    if ((Get-FileHash -LiteralPath "$out\复制.tif").Hash -ne (Get-FileHash -LiteralPath $sdr).Hash) {
+        throw 'SDR Ctrl+S changed file contents'
+    }
+    Write-Output 'Verified direct byte-identical SDR Save As'
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $old
     Close-TestViewer

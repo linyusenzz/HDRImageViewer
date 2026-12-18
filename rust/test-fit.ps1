@@ -106,12 +106,10 @@ try {
     Invoke-ViewerInput invoke InspectorDetailsTab
     Wait-IdleViewer
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
-    Assert-ViewerText 'SecondaryButton Button "导出 PNG"'
-    Invoke-ViewerInput invoke ExportFormatSelector
-    Start-Sleep -Milliseconds 300
-    Invoke-ViewerInput invoke 'HDR PNG (PQ)' --type ListItem
-    Assert-ViewerText '输出格式 · HDR PNG (PQ)'
-    Save-TestImage SecondaryButton 'full.png'
+    Assert-ViewerText 'PrimaryButton Button "继续"'
+    Assert-ViewerText 'ExportTransferSelector ComboBox "单层 HDR 曲线"'
+    Assert-ViewerText 'ExportHlgPeakBox' -Absent
+    Save-TestImage PrimaryButton 'full.png' '1-single-layer-hdr.png'
     Test-FullResolutionExport (Join-Path $out 'full.png')
     Wait-IdleViewer
     Invoke-ViewerInput invoke TopCropButton

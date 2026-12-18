@@ -6,7 +6,7 @@ mod tiff;
 use super::*;
 use crate::{
     cache::Key,
-    renderer::output::{Bitmap, Codec, ExportFormat, JpegCrop},
+    renderer::output::{Bitmap, Codec, ExportFormat, GainCodec, JpegCrop},
 };
 use std::{
     fs,
@@ -17,7 +17,7 @@ use windows::{
     ApplicationModel::DataTransfer::{Clipboard, DataPackage, DataPackageOperation},
     Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat},
     Storage::{IStorageItem, StorageDeleteOption, StorageFile, Streams::*},
-    Win32::{System::WinRT::*, UI::Shell::*},
+    Win32::{Foundation::E_INVALIDARG, System::WinRT::*, UI::Shell::*},
     core::{Interface, Result as WinResult},
 };
 
@@ -138,6 +138,18 @@ pub struct Destination {
     pub format: Option<ExportFormat>,
 }
 
+impl Destination {
+    fn extension_matches(&self, source: &Path) -> bool {
+        let expected = match self.format {
+            Some(format) => std::ffi::OsStr::new(format.extension()),
+            None => source.extension().unwrap_or_default(),
+        };
+        self.path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+    }
+}
+
 pub fn is_jpeg(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
         ["jpeg", "jpg", "jpe"]
@@ -175,6 +187,87 @@ fn suggested_name(
     name
 }
 
+struct SaveFilter {
+    format: Option<ExportFormat>,
+    description: HSTRING,
+    pattern: HSTRING,
+}
+
+// Keep the order of HomePage.Export.cs and HdrExportBackendCatalog. The
+// transfer curve or gain-map channels come from the preceding options dialog.
+fn save_filters(source: &Path, default: Option<ExportFormat>) -> Vec<SaveFilter> {
+    use ExportFormat::*;
+    let filter = |format: ExportFormat, description: &str| SaveFilter {
+        format: Some(format),
+        description: HSTRING::from(description),
+        pattern: HSTRING::from(format!("*.{}", format.extension())),
+    };
+    match default {
+        None => {
+            let ext = source.extension().unwrap_or_default().to_string_lossy();
+            vec![SaveFilter {
+                format: None,
+                description: HSTRING::from(format!("{} ({ext})", tr!(Original))),
+                pattern: HSTRING::from(format!("*.{ext}")),
+            }]
+        }
+        Some(Png | Tiff | Jpeg) => vec![
+            filter(Png, tr!(CropFormatPngSdr)),
+            filter(Tiff, tr!(CropFormatTiffSdr)),
+            filter(Jpeg, tr!(CropFormatJpegSdr)),
+        ],
+        Some(Preserve) => vec![filter(Preserve, "JPEG Ultra HDR / gain-map")],
+        Some(Gain(_, rgb)) => vec![
+            filter(
+                Gain(GainCodec::Jpeg, rgb),
+                "JPEG Ultra HDR / gain-map (libultrahdr)",
+            ),
+            filter(Gain(GainCodec::Avif, rgb), "AVIF Gain Map (libultrahdr)"),
+            filter(Gain(GainCodec::Heic, rgb), "HEIC Gain Map (libultrahdr)"),
+        ],
+        Some(single) => {
+            let coded = |codec| match single {
+                Hlg(_, nits) => Hlg(codec, nits),
+                _ => Pq(codec),
+            };
+            vec![
+                filter(coded(Codec::Png), "PNG 16-bit HDR (built-in PNG writer)"),
+                filter(FloatTiff, "TIFF float HDR (built-in TIFF writer)"),
+                filter(Jxr, "JPEG XR HDR (WIC JPEG XR encoder)"),
+                filter(Exr, "OpenEXR (HdrImageViewer.Native OpenEXR)"),
+                filter(coded(Codec::Jxl), "JPEG XL HDR (libjxl)"),
+                filter(coded(Codec::Avif), "AVIF HDR (libavif)"),
+                filter(coded(Codec::Heic), "HEIF/HEIC HDR (libheif)"),
+            ]
+        }
+    }
+}
+
+fn selected_destination(
+    source: &Path,
+    path: PathBuf,
+    filters: &[SaveFilter],
+    index: u32,
+) -> WinResult<Destination> {
+    // IFileDialog indexes filters from 1. Never infer an encoder from a
+    // typed extension or change the name after the overwrite prompt.
+    let filter = index
+        .checked_sub(1)
+        .and_then(|i| filters.get(i as usize))
+        .ok_or(E_INVALIDARG)?;
+    let dest = Destination {
+        path,
+        format: filter.format,
+    };
+    if !dest.extension_matches(source) {
+        return Err(windows::core::Error::new(
+            E_INVALIDARG,
+            tr!(ExtensionMismatch),
+        ));
+    }
+    Ok(dest)
+}
+
 pub fn choose_destination(
     owner: isize,
     path: &Path,
@@ -182,20 +275,20 @@ pub fn choose_destination(
     cropped: bool,
     source_hdr: bool,
 ) -> WinResult<Option<Destination>> {
-    let ext = path.extension().unwrap_or_default().to_string_lossy();
-    let ending = if let Some(t) = format {
-        t.extension()
-    } else {
-        &ext
-    };
-    let description = if let Some(t) = format {
-        t.label().to_string()
-    } else {
-        format!("{} ({ext})", tr!(Original))
-    };
-    let description = HSTRING::from(description);
-    let pattern = HSTRING::from(format!("*.{ending}"));
+    let filters = save_filters(path, format);
+    let specs: Vec<_> = filters
+        .iter()
+        .map(|filter| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(filter.description.as_ptr()),
+            pszSpec: PCWSTR(filter.pattern.as_ptr()),
+        })
+        .collect();
+    let default = filters
+        .iter()
+        .position(|f| f.format == format)
+        .ok_or(E_INVALIDARG)?;
     let name = suggested_name(path, format, cropped, source_hdr);
+    let ending = Path::new(&name).extension().unwrap_or_default();
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -206,10 +299,8 @@ pub fn choose_destination(
                 | FOS_NOCHANGEDIR
                 | FOS_STRICTFILETYPES,
         )?;
-        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-            pszName: PCWSTR(description.as_ptr()),
-            pszSpec: PCWSTR(pattern.as_ptr()),
-        }])?;
+        dialog.SetFileTypes(&specs)?;
+        dialog.SetFileTypeIndex(default as u32 + 1)?;
         dialog.SetDefaultExtension(&HSTRING::from(ending))?;
         dialog.SetFileName(&HSTRING::from(name.as_os_str()))?;
         if let Err(e) = dialog.Show(Some(HWND(owner as *mut _))) {
@@ -219,10 +310,11 @@ pub fn choose_destination(
                 Err(e)
             };
         }
+        let index = dialog.GetFileTypeIndex()?;
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        let target = PathBuf::from(OsString::from_wide(name.as_wide()));
         CoTaskMemFree(Some(name.as_ptr().cast()));
-        Ok(Some(Destination { path, format }))
+        selected_destination(path, target, &filters, index).map(Some)
     }
 }
 
@@ -381,7 +473,6 @@ fn save_inner(
 ) -> Result<(), String> {
     mode.check().map_err(|e| e.to_string())?;
     unchanged(key)?;
-    let path = dest.path;
     let actual = match &image {
         SaveData::Original => None,
         SaveData::OriginalGainJpeg if is_jpeg(&key.path) => Some(ExportFormat::Preserve),
@@ -392,17 +483,10 @@ fn save_inner(
     if dest.format != actual {
         return Err(tr!(PixelMismatch).into());
     }
-    let expected = if let Some(format) = dest.format {
-        std::ffi::OsStr::new(format.extension())
-    } else {
-        key.path.extension().unwrap_or_default()
-    };
-    if !path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
-    {
+    if !dest.extension_matches(&key.path) {
         return Err(tr!(ExtensionMismatch).into());
     }
+    let path = dest.path;
     match fs::canonicalize(&path) {
         Ok(existing) => {
             let source = fs::canonicalize(&key.path).map_err(|e| e.to_string())?;
@@ -480,7 +564,73 @@ fn save_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::output::GainCodec;
+
+    #[test]
+    fn save_dialog_preserves_mode_and_parameters_in_catalog_order() {
+        use ExportFormat::*;
+        let source = Path::new("source.JPEG");
+        let check = |default, choices: &[(Option<ExportFormat>, &str)]| {
+            let filters = save_filters(source, default);
+            assert_eq!(filters.len(), choices.len());
+            assert!(filters.iter().any(|f| f.format == default));
+            for (i, &(format, ext)) in choices.iter().enumerate() {
+                assert_eq!(filters[i].pattern.to_string_lossy(), format!("*.{ext}"));
+                let target = PathBuf::from(format!("导出.{}", ext.to_ascii_uppercase()));
+                let dest =
+                    selected_destination(source, target.clone(), &filters, i as u32 + 1).unwrap();
+                assert_eq!(dest.path, target);
+                assert_eq!(dest.format, format);
+            }
+        };
+        check(None, &[(None, "JPEG")]);
+        check(Some(Preserve), &[(Some(Preserve), "jpg")]);
+        check(
+            Some(Jpeg),
+            &[(Some(Png), "png"), (Some(Tiff), "tif"), (Some(Jpeg), "jpg")],
+        );
+        for rgb in [false, true] {
+            check(
+                Some(Gain(GainCodec::Jpeg, rgb)),
+                &[
+                    (Some(Gain(GainCodec::Jpeg, rgb)), "jpg"),
+                    (Some(Gain(GainCodec::Avif, rgb)), "avif"),
+                    (Some(Gain(GainCodec::Heic, rgb)), "heic"),
+                ],
+            );
+        }
+        for hlg in [false, true] {
+            let coded = |c| Some(if hlg { Hlg(c, 725) } else { Pq(c) });
+            check(
+                coded(Codec::Png),
+                &[
+                    (coded(Codec::Png), "png"),
+                    (Some(FloatTiff), "tif"),
+                    (Some(Jxr), "jxr"),
+                    (Some(Exr), "exr"),
+                    (coded(Codec::Jxl), "jxl"),
+                    (coded(Codec::Avif), "avif"),
+                    (coded(Codec::Heic), "heic"),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn save_dialog_rejects_unknown_types_and_mismatched_names() {
+        let source = Path::new("source.JPEG");
+        let filters = save_filters(source, Some(ExportFormat::Png));
+        for (index, target) in [
+            (0, "a.png"),
+            (4, "a.png"),
+            (1, "a"),
+            (2, "a.png"),
+            (3, "a.jpeg"),
+        ] {
+            assert!(selected_destination(source, target.into(), &filters, index).is_err());
+        }
+        let copy = save_filters(source, None);
+        assert!(selected_destination(source, "a.jpg".into(), &copy, 1).is_err());
+    }
 
     #[test]
     fn single_image_names_distinguish_crops_and_keep_the_source_stem() {

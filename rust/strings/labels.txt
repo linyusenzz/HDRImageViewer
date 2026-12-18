@@ -45,45 +45,17 @@ JxlThreads|CreateFailed|JPEG XL · JxlThreadParallelRunner · {}|无法创建 JP
 JxlEncoder|EncoderError|JPEG XL · {}|无法创建 JPEG XL 编码器
 JxlFrame|CreateFailed|JPEG XL · JxlEncoderFrameSettings · {}|无法创建 JPEG XL 帧
 JxlEmpty|NoOutput|JPEG XL · {}|JPEG XL 编码器没有输出数据
-OriginalGain|SaveAsModeGainMapPreserve|JPEG · {}|JPEG · 保留原增益图
-SdrTiff|-|SDR TIFF (16-bit)|SDR TIFF (16 位)
-HdrTiff|FloatType|HDR TIFF (32-bit {})|HDR TIFF (32 位浮点)
-HdrExr|FloatType|OpenEXR (16-bit {})|OpenEXR (16 位浮点)
-HdrJxr|FloatType|JPEG XR (16-bit {})|JPEG XR (16 位浮点)
 SaveMenu|ContextMenuSaveAs|{}…    Ctrl+S|
 CopyMenu|ContextMenuCopy|{}    Ctrl+C|复制图像    Ctrl+C
 CopyPathMenu|ContextMenuCopyPath|{}    Ctrl+Shift+C|复制路径    Ctrl+Shift+C
 RevealMenu|ContextMenuShowInExplorer|{}    Ctrl+E|
 InfoMenu|ContextMenuFileInfo|{}    I|
 DeleteMenu|ContextMenuDelete|{}    Delete|
-AutoPercent|SaveAsAutoEstimateFormat|{}|自动参考 {0}%（匹配当前预览）
 GainRgb|HdrPreviewModeGainMap|{} · RGB|增益图模式 · RGB
 GainMono|SaveAsGainMapMonoLabel|Gain Map · {}|增益图模式 · 单色
-HlgPeak|SaveAsDialogHlgPeak|{} (nits)|HLG 峰值（尼特）
-ExportTiff|ViewerCommandExport|{} TIFF|
-ExportExr|ViewerCommandExport|{} EXR|
-ExportJxr|ViewerCommandExport|{} JXR|
-ExportJxl|ViewerCommandExport|{} JXL|
-ExportAvif|ViewerCommandExport|{} AVIF|
-ExportHeic|ViewerCommandExport|{} HEIC|
-SaveGain|SaveAsModeGainMapPreserve|{}|保真另存为
-ExportJpeg|ViewerCommandExport|{} JPEG|
-ExportPng|ViewerCommandExport|{} PNG|
-KeepOriginal|BatchFormatNoteOriginal|{}|完整复制原 JPEG 和增益图，不重新编码。
-MakeGain|SaveAsGamutDisplayP3AutoToneMapping|{} · Gain Map|Display P3（自动色调映射）。将根据当前 HDR 图像重新生成增益图。
-NotePng|KeepAlpha|8-bit sRGB · {}|8 位 sRGB，保留透明度。
-NoteTiff|KeepAlpha|16-bit sRGB · {}|16 位 sRGB，保留透明度。
-NoteJpeg|BlackAlpha|8-bit sRGB · {}|8 位 sRGB，透明区域合成到黑底。
-NoteHalf|BlackAlpha|16-bit FP · scRGB · {}|16 位半精度浮点，线性 scRGB，透明区域合成到黑底。
-NoteFloat|BlackAlpha|32-bit FP · scRGB · {}|32 位浮点，线性 scRGB，透明区域合成到黑底。
-NotePq10|Opaque|10-bit BT.2020 PQ · {}|10 位 BT.2020 PQ，不保留透明度。
-NoteHlg10|Opaque|10-bit BT.2020 HLG (400–1000 nits) · {}|10 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。
-NotePq16|Opaque|16-bit BT.2020 PQ · {}|16 位 BT.2020 PQ，不保留透明度。
-NoteHlg16|Opaque|16-bit BT.2020 HLG (400–1000 nits) · {}|16 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。
 ExportImage|ViewerCommandExport|{}|导出图片
 ExitCrop|CropExit|{}|退出裁剪
 ExitCropShortcut|CropExit|{} (Esc)|退出裁剪 (Esc)
-SaveShortcut|ContextMenuSaveAs|{} (Ctrl+S)|
 InspectorShortcut|ToolbarToggleInspector|{} (I)|
 ReloadShortcut|ToolbarReload|{} (F5)|刷新 (F5)
 StripShortcut|ViewerFilmstripToggle|{}|胶片栏 (B)

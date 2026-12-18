@@ -422,11 +422,6 @@ impl Viewer {
         self.live.reset();
         self.has_gain = texture.has_gain();
         self.hdr = texture.is_hdr();
-        if (!self.hdr && self.file_actions.format.hdr())
-            || self.file_actions.format == crate::renderer::output::ExportFormat::Preserve
-        {
-            self.file_actions.format = Default::default();
-        }
         self.apple = texture.apple();
         if let Some(job) = self.exif_job.take() {
             job.cancel();
@@ -461,6 +456,7 @@ impl Viewer {
         let path = key.path.clone();
         let compact = self.can_cache_current();
         let old = self.current.replace(key);
+        self.validate_crop_mode();
         self.tools.clear_probe();
         self.magnification = Zoom::Fit;
         self.contacts = Default::default();
@@ -568,7 +564,9 @@ impl Viewer {
             Message::Action(
                 a @ (Action::Crop
                 | Action::PlayMotion
-                | Action::File(actions::Command::Copy | actions::Command::Save)),
+                | Action::File(
+                    actions::Command::Copy | actions::Command::Save | actions::Command::Export,
+                )),
             ) if self.defer_until_restored(a) => {}
             Message::Action(Action::Escape) if self.restore.pending.is_some() => {
                 self.restore.pending = None;
@@ -584,8 +582,12 @@ impl Viewer {
                 self.toggle_crop(ctx)?
             }
             Message::Action(Action::Escape) if self.crop.is_some() => self.toggle_crop(ctx)?,
-            Message::Action(Action::File(actions::Command::Save)) if self.crop.is_some() => {
-                self.save_crop(ctx)
+            Message::Action(Action::File(
+                command @ (actions::Command::Save
+                | actions::Command::Export
+                | actions::Command::ApplyCrop),
+            )) if self.crop.is_some() => {
+                self.command(ctx, command)?;
             }
             Message::Action(_) | Message::Drag(_) | Message::Wheel(..) | Message::Selected(_)
                 if self.crop.is_some() => {}

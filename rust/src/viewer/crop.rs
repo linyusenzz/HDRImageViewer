@@ -271,7 +271,7 @@ impl Crop {
                 .automation_id("CropOutputLabel")
                 .text(tr!(ViewerCropOutput))
                 .font_weight(FontWeight::SEMI_BOLD),
-            viewer.output_selector(ctx),
+            viewer.crop_output(ctx),
             TextBlock::new()
                 .automation_id("CropSize")
                 .text(format!("{w} × {h} px"))
@@ -291,28 +291,29 @@ impl Crop {
                         .on_click(ctx.callback(|()| Message::Crop(Update::All))),
                 )),
         ));
-        let actions = Grid::new()
-            .grid_row(1)
-            .margin(Thickness::new(0., 8., 0., 0.))
-            .columns([GridLength::STAR; 2])
-            .children((
-                Button::new()
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .content(tr!(CropCancel))
-                    .automation_id("CancelCropButton")
-                    .margin(Thickness::new(0., 0., 4., 0.))
-                    .on_click(ctx.callback(|()| Message::Action(Action::Crop))),
-                Button::new()
-                    .grid_column(1)
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .margin(Thickness::new(4., 0., 0., 0.))
-                    .style(ButtonStyle::Accent)
-                    .content(tr!(CropApply))
-                    .automation_id("ApplyCropButton")
-                    .on_click(
-                        ctx.callback(|()| Message::Action(Action::File(actions::Command::Save))),
-                    ),
-            ));
+        let actions =
+            Grid::new()
+                .grid_row(1)
+                .margin(Thickness::new(0., 8., 0., 0.))
+                .columns([GridLength::STAR; 2])
+                .children((
+                    Button::new()
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .content(tr!(CropCancel))
+                        .automation_id("CancelCropButton")
+                        .margin(Thickness::new(0., 0., 4., 0.))
+                        .on_click(ctx.callback(|()| Message::Action(Action::Crop))),
+                    Button::new()
+                        .grid_column(1)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .margin(Thickness::new(4., 0., 0., 0.))
+                        .style(ButtonStyle::Accent)
+                        .content(tr!(CropApply))
+                        .automation_id("ApplyCropButton")
+                        .on_click(ctx.callback(|()| {
+                            Message::Action(Action::File(actions::Command::ApplyCrop))
+                        })),
+                ));
         let panel = Border::new()
             .automation_id("CropToolsPanel")
             .margin(Thickness::new(8., 8., 12., 8.))

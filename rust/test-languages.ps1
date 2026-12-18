@@ -64,7 +64,9 @@ try {
         $process.Refresh()
         if (!$process.MainWindowTitle.Contains($t['AppTitle'])) { throw "Wrong title for $tag" }
         Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
-        Confirm-Labels @('ExportFormatSelector','SecondaryButton',$t['CropCancel'])
+        Confirm-Labels @('ExportModeSelector', 'ExportTransferSelector', 'PrimaryButton',
+            $t['SaveAsDialogTitle'], $t['SaveAsDialogExportMode'], $t['SaveAsDialogSingleLayerCurve'],
+            $t['SaveAsDialogContinue'], $t['SaveAsDialogAutoGainMapWeight'], $t['CropCancel'])
         Invoke-ViewerInput invoke CloseButton
         Start-Sleep -Milliseconds 400
         if (![ProbeSize]::Resize($process.MainWindowHandle, 420, 570)) { throw "Could not shrink window for $tag" }

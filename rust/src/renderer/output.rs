@@ -50,9 +50,11 @@ impl ExportFormat {
         (1..=limit).contains(&width) && (1..=limit).contains(&height)
     }
 
+    #[cfg(test)]
     pub fn choices(hdr: bool) -> &'static [Self] {
         Self::available(hdr, false)
     }
+    #[cfg(test)]
     pub fn available(hdr: bool, preserve: bool) -> &'static [Self] {
         use ExportFormat::*;
         const ALL: &[ExportFormat] = &[
@@ -83,6 +85,7 @@ impl ExportFormat {
             &ALL[..ALL.len() - 1]
         }
     }
+    #[cfg(test)]
     pub fn index(self) -> usize {
         let key = match self {
             Self::Hlg(codec, _) => Self::Hlg(codec, 1000),
@@ -105,28 +108,6 @@ impl ExportFormat {
             Self::Pq(codec) => Some((codec, 16)),
             Self::Hlg(codec, _) => Some((codec, 18)),
             _ => None,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Preserve => tr!(OriginalGain),
-            Self::Png => "SDR PNG",
-            Self::Jpeg => "SDR JPEG",
-            Self::Tiff => tr!(SdrTiff),
-            Self::Pq(Codec::Png) => "HDR PNG (PQ)",
-            Self::Hlg(Codec::Png, _) => "HDR PNG (HLG)",
-            Self::Pq(Codec::Jxl) => "JPEG XL (PQ)",
-            Self::Hlg(Codec::Jxl, _) => "JPEG XL (HLG)",
-            Self::Pq(Codec::Avif) => "HDR AVIF (PQ)",
-            Self::Hlg(Codec::Avif, _) => "HDR AVIF (HLG)",
-            Self::Pq(Codec::Heic) => "HDR HEIC (PQ)",
-            Self::Hlg(Codec::Heic, _) => "HDR HEIC (HLG)",
-            Self::FloatTiff => tr!(HdrTiff),
-            Self::Exr => tr!(HdrExr),
-            Self::Jxr => tr!(HdrJxr),
-            Self::Gain(GainCodec::Jpeg, _) => tr!(BatchFormatGainMapJpeg),
-            Self::Gain(GainCodec::Heic, _) => "HEIC · Gain Map",
-            Self::Gain(GainCodec::Avif, _) => "AVIF · Gain Map",
         }
     }
     pub fn suffix(self) -> &'static str {
