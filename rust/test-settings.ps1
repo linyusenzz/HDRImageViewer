@@ -37,12 +37,27 @@ function Get-SettingsBounds([string]$Tree, [int]$Width) {
         if ($x -lt $left -or $y -lt $top -or $x+$cw -gt $left+$w -or $y+$ch -gt $top+$h -or !$cw -or !$ch) {
             throw "Clipped $id at $Width DIP"
         }
-        # The reference exposes the switch track, Reactor the full hit target.
+        if ($id -in $toggles -and $build -eq 'rust') {
+            # SettingsCard exposes one bounding box for the state and track.
+            # Check the Rust text before measuring the same pair of edges.
+            if ($tree -notmatch ("\b${id}State " + 'Text "开启" ' + $bounds)) {
+                throw "Missing state text for $id at $Width DIP"
+            }
+            $sx,$sy,$sw,$sh = [int[]]$Matches[1,2,3,4]
+            $gap = $x - $sx - $sw
+            if ($sx -lt $left -or $sw -le 0 -or $gap -le 0 -or
+                [math]::Abs($gap - $cw * 12 / 40) -gt 2 -or
+                [math]::Abs($sy + $sh / 2 - $y - $ch / 2) -gt 3) {
+                throw "Misplaced state text for $id at $Width DIP"
+            }
+            $cw += $x - $sx
+            $x = $sx
+        }
         $result[$id] = @{
             Edge = if ($Width -lt 523) { $x - $left } else { $left + $w - $x - $cw }
             CenterY = $y - $top + $ch / 2
+            Width = $cw
         }
-        if ($type -eq 'ComboBox') { $result[$id].Width = $cw }
     }
     return $result
 }
@@ -92,6 +107,19 @@ try {
                 }
             }
             if ($max -le 3) { Write-Output "Verified $width DIP - 7 controls, maximum difference $max px" }
+        }
+        if ($build -eq 'rust') {
+            Invoke-ViewerInput click TouchpadGesturesToggleState
+            Assert-ViewerText 'TouchpadGesturesToggle Button "触摸板 / 触控缩放" [off]'
+            Assert-ViewerText 'TouchpadGesturesToggleState Text "关闭"'
+            # A click on the state text should leave focus on the native switch.
+            Invoke-ViewerInput send-keys --via send-input SPACE
+            Assert-ViewerText 'TouchpadGesturesToggle Button "触摸板 / 触控缩放" [on]'
+            Assert-ViewerText 'TouchpadGesturesToggleState Text "开启"'
+            Invoke-ViewerInput click TouchpadGesturesToggle
+            Assert-ViewerText 'TouchpadGesturesToggleState Text "关闭"'
+            Invoke-ViewerInput invoke TouchpadGesturesToggle
+            Assert-ViewerText 'TouchpadGesturesToggleState Text "开启"'
         }
         # Return before closing. A settings tooltip can otherwise be mistaken
         # for the main window when Close-TestViewer refreshes the process.

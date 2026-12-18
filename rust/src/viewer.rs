@@ -138,6 +138,7 @@ pub struct Viewer {
     renderer: Option<Renderer>,
     panel: ElementRef<SwapChainPanel>,
     canvas: ElementRef<Border>,
+    settings_switches: pages::Switches,
     binding: Option<SwapChainPanelBinding>,
     _observation: Option<ElementObservation>,
     visuals: WindowVisuals,

@@ -26,6 +26,15 @@ pub enum Change {
     SkipCloud(bool),
 }
 
+#[derive(Default)]
+pub(super) struct Switches {
+    pinch: ElementRef<ToggleSwitch>,
+    inspector: ElementRef<ToggleSwitch>,
+    filmstrip: ElementRef<ToggleSwitch>,
+    preload: ElementRef<ToggleSwitch>,
+    cloud: ElementRef<ToggleSwitch>,
+}
+
 impl Viewer {
     pub(super) fn light(&self) -> bool {
         match self.controls.prefs.theme {
@@ -313,17 +322,67 @@ impl Viewer {
                         ),
                 )
             };
-            let toggle = |id: &'static str, label: &'static str, on, change: fn(bool) -> Change| {
+            let toggle = |switch_ref: &ElementRef<ToggleSwitch>,
+                          id: &'static str,
+                          label: &'static str,
+                          on: bool,
+                          change: fn(bool) -> Change| {
+                // SettingsCard shows the state before the switch. Keep the
+                // native control as the only tab stop and toggle provider.
+                let pressed = Rc::new(Cell::new(None));
+                let exited = pressed.clone();
+                let released = pressed.clone();
+                let canceled = pressed.clone();
+                let lost = pressed.clone();
+                let focus = switch_ref.clone();
+                let switch = ToggleSwitch::new()
+                    .min_width(0.)
+                    .width(40.)
+                    .automation_id(id)
+                    .automation_name(label)
+                    .element_ref(switch_ref)
+                    .is_on(on)
+                    .off_content("")
+                    .on_content("")
+                    .on_toggled(ctx.callback(move |v| Message::Preference(change(v))));
+                let sender = ctx.sender();
+                let state = Border::new()
+                    .is_tab_stop(false)
+                    .allow_focus_on_interaction(false)
+                    .background(Color::argb(0, 0, 0, 0))
+                    .padding(Thickness::new(0., 0., 12., 0.))
+                    .on_pointer_pressed(RoutedCallback::new(move |p: PointerEventInfo| {
+                        if !p.is_left_button_pressed {
+                            return false;
+                        }
+                        pressed.set(Some(p.pointer_id));
+                        true
+                    }))
+                    .on_pointer_exited(move |_: PointerEventInfo| exited.set(None))
+                    .on_pointer_canceled(move || canceled.set(None))
+                    .on_pointer_capture_lost(move || lost.set(None))
+                    .on_pointer_released(RoutedCallback::new(move |p: PointerEventInfo| {
+                        if released.take() != Some(p.pointer_id) {
+                            return false;
+                        }
+                        _ = focus.request_focus();
+                        sender.send(Message::Preference(change(!on)))
+                    }))
+                    .content(
+                        TextBlock::new()
+                            .automation_id(format!("{id}State"))
+                            .text(if on {
+                                tr!(SettingsToggleOn)
+                            } else {
+                                tr!(SettingsToggleOff)
+                            })
+                            .vertical_alignment(VerticalAlignment::Center),
+                    );
                 View::from(
-                    ToggleSwitch::new()
-                        .min_width(0.)
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
                         .margin(Thickness::xy(0., -2.))
-                        .automation_id(id)
-                        .automation_name(label)
-                        .is_on(on)
-                        .off_content(tr!(SettingsToggleOff))
-                        .on_content(tr!(SettingsToggleOn))
-                        .on_toggled(ctx.callback(move |v| Message::Preference(change(v)))),
+                        .children((state, switch)),
                 )
             };
             let p = self.controls.prefs;
@@ -404,6 +463,7 @@ impl Viewer {
                         tr!(SettingsTouchpadGesturesToggle_Header),
                         tr!(SettingsTouchDescription),
                         toggle(
+                            &self.settings_switches.pinch,
                             "TouchpadGesturesToggle",
                             tr!(SettingsTouchpadGesturesToggle_Header),
                             p.pinch,
@@ -420,6 +480,7 @@ impl Viewer {
                         tr!(SettingsShowInspectorPanelToggle_Header),
                         tr!(SettingsInspectorDescription),
                         toggle(
+                            &self.settings_switches.inspector,
                             "ShowInspectorPanelToggle",
                             tr!(SettingsShowInspectorPanelToggle_Header),
                             p.inspector,
@@ -431,6 +492,7 @@ impl Viewer {
                         tr!(SettingsShowFilmstripToggle_Header),
                         tr!(SettingsFilmstripDescription),
                         toggle(
+                            &self.settings_switches.filmstrip,
                             "ShowFilmstripToggle",
                             tr!(SettingsShowFilmstripToggle_Header),
                             p.filmstrip,
@@ -460,6 +522,7 @@ impl Viewer {
                         tr!(SettingsPreloadAdjacentImagesToggle_Header),
                         tr!(SettingsPreloadDescription),
                         toggle(
+                            &self.settings_switches.preload,
                             "PreloadAdjacentImagesToggle",
                             tr!(SettingsPreloadAdjacentImagesToggle_Header),
                             p.loading.preload,
@@ -504,6 +567,7 @@ impl Viewer {
                         tr!(SettingsSkipCloudPlaceholdersToggle_Header),
                         tr!(SettingsSkipCloudPlaceholdersDescription),
                         toggle(
+                            &self.settings_switches.cloud,
                             "SkipCloudPlaceholdersToggle",
                             tr!(SettingsSkipCloudPlaceholdersToggle_Header),
                             p.loading.skip_cloud,
