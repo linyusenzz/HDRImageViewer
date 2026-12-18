@@ -63,7 +63,7 @@ function Measure-Batch([string]$Build, [string]$Exe, [int]$Round) {
         $null = Add-BatchFiles $names
         $null = Assert-BatchText "完成 0 / $Count"
         $null = Select-OutputDirectory $out
-        if ($Format -ne 'SDR') { $null = Select-BatchFormat $label }
+        if ($Format -ne 'SDR') { $null = Select-BatchFormat $label -ReleaseViewer:($Build -eq 'official') }
         Start-Sleep -Milliseconds 500
         $memory = [BatchMemory]::new($process.Id, $Exe, $codec)
         try {

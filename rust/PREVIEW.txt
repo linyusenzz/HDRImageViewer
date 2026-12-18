@@ -1,6 +1,6 @@
 HDR 图片查看器 · Rust 预览版
 
-这是用于本地测试的 Windows x64 构建。使用 ZIP 时请完整解压后运行 hdr-image-viewer.exe，并保留旁边的 encoders 文件夹。
+这是用于本地测试的 Windows x64 构建。主程序与正式版同名，请将 ZIP 完整解压到独立目录，运行 HdrImageViewer.exe，并保留旁边的 encoders 文件夹。不要覆盖正式版。
 依赖已安装的 Windows App Runtime 2.x（Reactor 目标为 2.6.4）。打开 WebP 等图片还需要相应的系统解码器。
 
 按 Ctrl+O 打开，左右方向键翻图，按住 Ctrl 滚动滚轮缩放。Ctrl+1 显示实际像素，Ctrl+0 适应窗口。按 G 切换显示模式，I 或 Alt+Enter 开关信息栏，F11 全屏，Esc 退出。

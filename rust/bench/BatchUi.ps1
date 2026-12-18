@@ -68,14 +68,14 @@ function Add-BatchFiles([string[]]$Names) {
     Invoke-ViewerInput invoke '打开(O)'
 }
 
-function Select-BatchFormat([string]$Name) {
+function Select-BatchFormat([string]$Name, [switch]$ReleaseViewer) {
     Invoke-ViewerInput invoke FormatSelector -w $batch
     Start-Sleep -Milliseconds 250
     Invoke-ViewerInput invoke $Name --type ListItem
     # The release ComboBox exposes only its "格式" header when collapsed.
-    if ($process.ProcessName -eq 'HdrImageViewer' -and $Name -match 'HDR PQ \(') {
+    if ($ReleaseViewer -and $Name -match 'HDR PQ \(') {
         Assert-BatchText 'PQ，BT.2020'
-    } elseif ($process.ProcessName -eq 'HdrImageViewer' -and $Name -match 'JPEG XR') {
+    } elseif ($ReleaseViewer -and $Name -match 'JPEG XR') {
         Assert-BatchText '保留线性浮点数据'
     } elseif ($Name -match 'HDR (HLG|PQ)$') {
         Assert-BatchText "16 位 $($Matches[1])"

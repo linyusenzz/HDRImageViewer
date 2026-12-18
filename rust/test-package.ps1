@@ -12,7 +12,7 @@ $originalSettings = $env:HDR_VIEWER_SETTINGS_DIR
 $root = Join-Path $PSScriptRoot ('target\package-tests\' + [guid]::NewGuid().ToString('N'))
 $layout = Join-Path $root 'ZIP 解压'
 [IO.Compression.ZipFile]::ExtractToDirectory((Get-Item -LiteralPath $Zip).FullName, $layout)
-$exe = Join-Path $layout 'hdr-image-viewer.exe'
+$exe = Join-Path $layout 'HdrImageViewer.exe'
 $process = $null
 try {
     $env:HDR_VIEWER_SETTINGS_DIR = Join-Path $root 'settings'
@@ -37,7 +37,7 @@ try {
     # Exercise the same executable and quoted paths the shell will pass.
     # This does not test activation through an installed association.
     if ($Unpacked) {
-        $other = Join-Path (Get-Item -LiteralPath $Unpacked).FullName 'hdr-image-viewer.exe'
+        $other = Join-Path (Get-Item -LiteralPath $Unpacked).FullName 'HdrImageViewer.exe'
         if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $other).Hash) {
             throw 'Different executables in ZIP and unpacked MSIX'
         }

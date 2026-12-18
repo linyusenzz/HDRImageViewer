@@ -9,6 +9,10 @@ $id = [guid]::NewGuid().ToString('N')
 $stage = Join-Path $PSScriptRoot "target\packages\$id"
 $exe = & (Join-Path $PSScriptRoot 'build.ps1') -Toolchain $Toolchain -StageTo $stage
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'No staged executable.' }
+# Keep Cargo's output separate. Both packages use the release executable
+# name, which also affects first-flyout focus on some desktop configurations.
+$appName = 'HdrImageViewer.exe'
+Rename-Item -LiteralPath $exe -NewName $appName -ErrorAction Stop
 $codecDir = Join-Path $stage 'encoders\x64'
 foreach ($name in 'HdrImageViewer.Native.dll','libheif.dll','libuhdr.dll','libheif-uhdr.dll','libavif-16.dll','libyuv.dll','libjxl.dll','libjxl_threads.dll') {
     if (!(Test-Path -LiteralPath (Join-Path $codecDir $name) -PathType Leaf)) {
@@ -43,7 +47,11 @@ $notices = foreach ($package in $metadata.packages | Where-Object source | Sort-
     "$name  $($package.license)  $($package.repository)"
 }
 $notices | Set-Content -LiteralPath (Join-Path $stage 'rust-licenses\packages.txt') -Encoding utf8
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'PREVIEW.txt') -Destination $stage
+$instructions = Join-Path $PSScriptRoot 'PREVIEW.txt'
+if (!(Select-String -LiteralPath $instructions -SimpleMatch $appName -Quiet)) {
+    throw "Missing $appName in preview instructions."
+}
+Copy-Item -LiteralPath $instructions -Destination $stage
 $target = New-Item -ItemType Directory -Path (Join-Path $repo 'artifacts') -Force
 $zip = Join-Path $target.FullName "HDRImageViewer-Rust-$version-win-x64-preview-$($id.Substring(0,8)).zip"
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)

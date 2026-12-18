@@ -21,7 +21,7 @@ $index = Join-Path $work 'index'
 [IO.Compression.ZipFile]::ExtractToDirectory($preview.Zip, $stage)
 $msix = [IO.Path]::ChangeExtension($preview.Zip, '.msix')
 $identity = 'LinYuSen.HDRImageViewer.RustPreview'
-$exe = 'hdr-image-viewer.exe'
+$exe = 'HdrImageViewer.exe'
 if ([IO.Path]::GetFileName($preview.Zip) -notmatch '^HDRImageViewer-Rust-(\d+\.\d+\.\d+)-win-x64-') {
     throw 'Expected a numeric x64 preview version'
 }
