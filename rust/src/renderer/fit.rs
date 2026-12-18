@@ -5,6 +5,7 @@ use super::*;
 
 pub(super) enum State {
     Source,
+    NeighbourOnly,
     Reloadable,
     Cached(Box<Frame>),
 }
@@ -21,8 +22,17 @@ pub(super) struct Frame {
 
 impl Prepared {
     pub fn enable_fit_cache(&mut self, local: impl FnOnce() -> bool) {
-        if self.texture.bytes > crate::cache::BUDGET / 2 && !self.texture.has_gain() && local() {
-            self.texture.fit = State::Reloadable;
+        use crate::cache::BUDGET;
+        let bytes = self.texture.bytes;
+        // A high-bit-depth photo can occupy over a quarter of the cache.
+        // Medium uploads keep the source as long as they remain active.
+        // A neighbour (including a prefetch) can use two exact views instead.
+        if bytes > BUDGET / 4 && !self.texture.has_gain() && local() {
+            self.texture.fit = if bytes > BUDGET / 2 {
+                State::Reloadable
+            } else {
+                State::NeighbourOnly
+            };
         }
     }
 }
@@ -33,7 +43,7 @@ impl Texture {
     }
 
     pub fn can_cache_fit(&self) -> bool {
-        matches!(self.fit, State::Reloadable)
+        matches!(self.fit, State::Reloadable | State::NeighbourOnly)
     }
 
     // Count the two retained FP16 surfaces once each. Keep Texture::bytes
@@ -48,7 +58,9 @@ impl Texture {
 
 impl Renderer {
     pub fn can_cache_active(&self) -> bool {
-        self.texture.as_ref().is_some_and(Texture::can_cache_fit)
+        self.texture
+            .as_ref()
+            .is_some_and(|t| matches!(t.fit, State::Reloadable) && self.fit_saves_memory(t))
     }
     pub fn has_fit_frame(&self) -> bool {
         self.texture.as_ref().is_some_and(Texture::cached_frame)
@@ -105,24 +117,27 @@ impl Renderer {
             // Release it only once the compact frame has taken its place.
             if self.cache_fit(&mut texture) {
                 self.clear_previews();
-            }
-            // Avoid waking an idle window repeatedly if allocation or geometry
-            // prevents compaction. A future upload can opt in again.
-            if texture.can_cache_fit() {
+            } else {
+                // Do not retry failed allocations on every idle timer.
                 texture.fit = State::Source;
             }
             self.texture = Some(texture);
         }
     }
 
-    pub fn cache_fit(&self, texture: &mut Texture) -> bool {
-        // Two scRGB frames must together cost at most half the original.
+    // A window resize can make the two scRGB frames affordable again. Check
+    // geometry before scheduling idle work, without changing reloadability.
+    fn fit_saves_memory(&self, texture: &Texture) -> bool {
         let bytes = u64::from(self.size.0) * u64::from(self.size.1) * 8;
-        if !texture.can_cache_fit() || bytes > texture.bytes / 4 {
+        if bytes > texture.bytes / 4 {
             return false;
         }
         let (w, h) = self.extents(texture, 1.);
-        if w * (self.size.0 as f32) < 1. || h * (self.size.1 as f32) < 1. {
+        w * (self.size.0 as f32) >= 1. && h * (self.size.1 as f32) >= 1.
+    }
+
+    pub fn cache_fit(&self, texture: &mut Texture) -> bool {
+        if !texture.can_cache_fit() || !self.fit_saves_memory(texture) {
             return false;
         }
         let layout = self.layout(texture, 1.);
@@ -390,6 +405,85 @@ mod tests {
         assert!(r.has_fit_frame());
         r.clear();
         assert!(!r.has_fit_frame());
+    }
+
+    #[test]
+    fn medium_photos_compact_as_neighbours_but_retain_the_active_source() {
+        use crate::cache::{BUDGET, Cache, Key};
+        let mut r = Renderer::new(67, 46).unwrap();
+        let image = Image {
+            width: 320,
+            height: 240,
+            pixels: Pixels::Half(
+                (0..320 * 240)
+                    .flat_map(|i| [0x3400 + (i % 2048) as u16, 0xb000, 0x4600, 0x3c00])
+                    .collect(),
+                0.,
+            ),
+        };
+        // Use a small real GPU surface with a 12 MP nominal admission cost.
+        let prepare = |bytes: u64| {
+            let mut p = r.uploader().prepare(&image).unwrap();
+            p.texture.bytes = bytes;
+            p
+        };
+        let mut small = prepare(BUDGET / 4);
+        small.enable_fit_cache(|| panic!("small texture checked storage"));
+        assert!(!small.texture.can_cache_fit());
+        let mut remote = prepare(BUDGET / 4 + 1);
+        remote.enable_fit_cache(|| false);
+        assert!(!remote.texture.can_cache_fit());
+        let mut boundary = prepare(BUDGET / 2);
+        boundary.enable_fit_cache(|| true);
+        assert!(matches!(boundary.texture.fit, State::NeighbourOnly));
+        let bytes = 4000 * 3000 * 8;
+        let mut p = prepare(bytes);
+        p.enable_fit_cache(|| true);
+        r.select(r.finish(p));
+        assert!(!r.can_cache_active());
+        r.cache_active_fit();
+        assert_eq!(r.source_texture().unwrap().cache_bytes(), bytes);
+        let fit = readback(&r).unwrap();
+        let zoom = 1. / r.scales().unwrap().0;
+        let actual = readback_at(&r, zoom).unwrap();
+        let mut cache = Cache::default();
+        let key = Key::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Assets/TitleBarIcon.png"),
+        )
+        .unwrap();
+        cache.leave(key.clone(), r.texture.take().unwrap());
+        cache.compact(&r);
+        assert_eq!(cache.remaining(), BUDGET - 67 * 46 * 16);
+        r.select(cache.take(&key).unwrap());
+        assert!(r.has_fit_frame());
+        assert!(r.source_texture().is_err());
+        assert_eq!(readback(&r).unwrap(), fit);
+        assert_eq!(readback_at(&r, zoom).unwrap(), actual);
+        assert!(r.capture(1., None).is_err());
+        r.restore_source(r.uploader().prepare(&image).unwrap())
+            .unwrap();
+        assert!(r.capture(1., None).is_ok());
+    }
+
+    #[test]
+    fn large_source_can_compact_after_a_window_shrink() {
+        let mut r = Renderer::new(256, 192).unwrap();
+        let image = Image {
+            width: 256,
+            height: 192,
+            pixels: Pixels::Rgba8(vec![255; 256 * 192 * 4]),
+        };
+        r.load(&image).unwrap();
+        r.texture.as_mut().unwrap().fit = State::Reloadable;
+        assert!(!r.can_cache_active());
+        r.cache_active_fit();
+        assert!(!r.has_fit_frame());
+        r.resize(80, 60).unwrap();
+        assert!(r.can_cache_active());
+        let expected = readback(&r).unwrap();
+        r.cache_active_fit();
+        assert!(r.has_fit_frame());
+        assert_eq!(expected, readback(&r).unwrap());
     }
 
     #[test]

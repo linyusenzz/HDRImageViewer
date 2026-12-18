@@ -1,6 +1,9 @@
 #Requires -Version 7.3
 # Exercise source recovery on a fixed local drive using a Chinese Windows desktop.
-param([string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'))
+param(
+    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
+    [switch]$Photo
+)
 $ErrorActionPreference = 'Stop'
 $exe = (Get-Item -LiteralPath $Viewer).FullName
 . (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
@@ -8,7 +11,7 @@ $exe = (Get-Item -LiteralPath $Viewer).FullName
 . (Join-Path $PSScriptRoot 'bench/ViewerSize.ps1')
 Add-Type -AssemblyName PresentationCore
 Add-Type -TypeDefinition (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'bench/ScreenProbe.cs.txt') -Raw)
-[ViewerProbe]::Panorama = $true
+[ViewerProbe]::Panorama = !$Photo
 $root = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\fit-' + [guid]::NewGuid().ToString('N')))).FullName
 $out = (New-Item -ItemType Directory -Path (Join-Path $root 'output')).FullName
 $source = Join-Path $root '1.png'
@@ -23,6 +26,14 @@ function Wait-IdleViewer {
     Start-Sleep -Milliseconds 3900
     $process.Refresh()
     Write-Output ('Idle private MiB {0:F1}' -f ($process.PrivateMemorySize64/1MB))
+    if ($Photo) {
+        # A 12 MP image keeps its source while active. Navigate away to put
+        # it in the neighbour cache before testing the next recovery action.
+        Invoke-ViewerInput invoke NextImageButton
+        Assert-ViewerText 'ViewerFileName Text "2.png"'
+        Invoke-ViewerInput invoke PreviousImageButton
+        Assert-ViewerText 'ViewerFileName Text "1.png"'
+    }
 }
 
 function Test-FullResolutionExport([string]$Path) {
@@ -32,21 +43,22 @@ function Test-FullResolutionExport([string]$Path) {
             [Windows.Media.Imaging.BitmapCreateOptions]'PreservePixelFormat,IgnoreColorProfile',
             [Windows.Media.Imaging.BitmapCacheOption]::OnDemand)
         $frame = $decode.Frames[0]
-        if ($frame.Format -ne [Windows.Media.PixelFormats]::Rgb48 -or $frame.PixelWidth -ne 20003 -or $frame.PixelHeight -ne 1408) {
+        if ($frame.Format -ne [Windows.Media.PixelFormats]::Rgb48 -or $frame.PixelWidth -ne [ViewerProbe]::Width -or $frame.PixelHeight -ne [ViewerProbe]::Height) {
             throw 'Expected a native-size RGB48 export'
         }
-        # Cross the first texture boundary. A resized cached preview cannot
-        # reproduce all four-pixel colour runs at these source coordinates.
+        # Cross the first texture boundary on the panorama, or inspect a
+        # native photo row outside the centre of the cached 100% view.
+        $x = if ($Photo) { 1968 } else { 6880 }
         $row = [UInt16[]]::new(64*3)
-        $frame.CopyPixels([Windows.Int32Rect]::new(6880,704,64,1),$row,384,0)
+        $frame.CopyPixels([Windows.Int32Rect]::new($x,704,64,1),$row,384,0)
         for ($i=0;$i -lt 64;$i++) {
             $r = [int]$row[$i*3]
             $g = [int]$row[$i*3+1]
             if (($i%8 -lt 4 -and $r-$g -lt 10000) -or ($i%8 -ge 4 -and $g-$r -lt 10000)) {
-                throw "Lost source detail at column $(6880+$i)"
+                throw "Lost source detail at column $($x+$i)"
             }
         }
-        Write-Output 'Verified original RGB48 detail across the first strip boundary'
+        Write-Output "Verified original RGB48 detail at $x,704"
     } finally { $file.Dispose() }
 }
 
@@ -105,7 +117,7 @@ try {
     Invoke-ViewerInput invoke TopCropButton
     Assert-ViewerText 'CropFrame'
     Invoke-ViewerInput invoke CropAll
-    Assert-ViewerText 'CropSize Text "20003 × 1408 px"'
+    Assert-ViewerText "CropSize Text `"$([ViewerProbe]::Width) × $([ViewerProbe]::Height) px`""
     Invoke-ViewerInput invoke CancelCropButton
     Assert-ViewerText 'CropFrame' -Absent
     Wait-IdleViewer
