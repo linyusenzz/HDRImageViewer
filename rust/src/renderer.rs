@@ -466,9 +466,9 @@ impl Renderer {
         }
     }
 
-    // Flush pending uploads and release driver-internal staging allocations
-    // only when idle. DXGI retains the active texture and views across Trim.
-    pub fn trim_idle(&self) {
+    // Release driver-internal allocations after large sources are retired,
+    // or on idle. DXGI retains the active texture and views across Trim.
+    pub fn trim_allocations(&self) {
         if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
             self.flush();
             unsafe { device.Trim() };
@@ -1084,11 +1084,11 @@ mod tests {
         let first = readback(&r).unwrap();
         let second = r.uploader().prepare(&upload(3.)).unwrap();
         let waiting = r.finish(second);
-        r.trim_idle();
+        r.trim_allocations();
         assert_eq!(first, readback(&r).unwrap());
         let previous = r.select(waiting).unwrap();
         assert!((red(&r) - 3.).abs() < 0.01);
-        r.trim_idle();
+        r.trim_allocations();
         r.select(previous);
         assert_eq!(first, readback(&r).unwrap());
     }

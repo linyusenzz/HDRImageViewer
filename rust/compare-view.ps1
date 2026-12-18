@@ -11,15 +11,35 @@ param(
     [ValidateRange(1, 20)][int]$Rounds = 4,
     [ValidateRange(2, 100)][int]$Steps = 12,
     [ValidateSet('png', 'avif', 'heic', 'jxl')][string]$Codec = 'png',
-    [ValidateRange(25, 60000)][int]$InitialDwellMs = 1100
+    [ValidateRange(25, 60000)][int]$InitialDwellMs = 1100,
+    [ValidateRange(2, 100)][int]$SequenceCount = 2,
+    [switch]$GpuMemory
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Edges -and $SequenceCount -gt 2) {
+    throw 'Choose either sequential navigation or Home/End.'
+}
 if (Get-Process -Name HdrImageViewer -ErrorAction SilentlyContinue) {
     throw 'The official viewer is already running. The test needs a separate instance.'
 }
 $officialPath = (Get-Item -LiteralPath $Official).FullName
 $rustPath = (Get-Item -LiteralPath $Viewer).FullName
+if ($GpuMemory) {
+    $gpuCategory = [Diagnostics.PerformanceCounterCategory]::new('GPU Process Memory')
+    $null = $gpuCategory.GetInstanceNames()
+}
+function Get-ViewerDedicatedMiB([int]$ProcessId) {
+    # Sum this process across adapters. Fail rather than report a missing instance as zero.
+    $instances = @($gpuCategory.GetInstanceNames() | Where-Object { $_ -like "pid_${ProcessId}_*" })
+    if (!$instances.Count) { throw "No GPU memory counters for viewer PID $ProcessId" }
+    $bytes = 0L
+    foreach ($instance in $instances) {
+        $counter = [Diagnostics.PerformanceCounter]::new('GPU Process Memory', 'Dedicated Usage', $instance)
+        try { $bytes += $counter.RawValue } finally { $counter.Dispose() }
+    }
+    $bytes / 1MB
+}
 $code = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'bench\ScreenProbe.cs.txt') -Raw
 Add-Type -TypeDefinition $code
 [ViewerProbe]::Panorama = $Panorama.IsPresent
@@ -57,11 +77,10 @@ function New-ProbePicture([int]$Index, [bool]$Green) {
 }
 $red = New-ProbePicture 1 $false
 $green = New-ProbePicture 2 $true
-if ($Edges) {
-    for ($i = 3; $i -le $EdgeCount; $i++) {
-        $source = if ($i -eq $EdgeCount -or $i % 2 -eq 0) { $green } else { $red }
-        Copy-Item -LiteralPath $source -Destination (Join-Path $folder "$i.$extension")
-    }
+$count = if ($Edges) { $EdgeCount } else { $SequenceCount }
+for ($i = 3; $i -le $count; $i++) {
+    $source = if (($Edges -and $i -eq $count) -or $i % 2 -eq 0) { $green } else { $red }
+    Copy-Item -LiteralPath $source -Destination (Join-Path $folder "$i.$extension")
 }
 function Measure-VisibleViewer([string]$Build, [string]$Exe) {
     $state = Join-Path $root $Build
@@ -78,34 +97,48 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
         # visit. Sample the process outside the timed navigation loop.
         $process.Refresh()
         $initialPrivate = $process.PrivateMemorySize64 / 1MB
+        $index = 1
         $times = for ($i=0; $i -lt ($Steps+2); $i++) {
+            # Always start with a visit and return. Then traverse the album
+            # in both directions. Target colour alternates at every step.
+            if ($i -eq 1 -or $index -eq $SequenceCount) { $next = $false }
+            elseif ($index -eq 1) { $next = $true }
+            if ($next) { $index++ } else { $index-- }
             try {
-                $ms = [ViewerProbe]::Step($process, $i % 2 -eq 0, $Edges.IsPresent)
+                $ms = [ViewerProbe]::Step($process, $next, $Edges.IsPresent, $index % 2 -eq 0)
             } catch {
                 $process.Refresh()
                 throw "$Build switch $($i+1) failed in '$($process.MainWindowTitle)'. $($_.Exception.Message)"
             }
-            # Report the first visit and return separately from warm switches.
+            # Longer sequences include first visits to the remaining files.
             if ($i -eq 0) { $firstVisit = $ms }
             elseif ($i -eq 1) { $firstReturn = $ms }
             else { $ms }
             Start-Sleep -Milliseconds $DwellMs
+            if ($SequenceCount -gt 2) {
+                $process.Refresh()
+                if ($process.MainWindowTitle -notmatch "^$index\.$extension\b") {
+                    throw "Expected $index.$extension, got '$($process.MainWindowTitle)'"
+                }
+            }
         }
-        # Sample after the last visible frame to keep process queries out of the timing loop.
-        # The peak includes shared resident pages. Neither measure includes dedicated VRAM.
+        # Sample outside the timed steps. Working set and private bytes
+        # differ from the optional per-process dedicated GPU counter.
         $process.Refresh()
         $activePrivate = $process.PrivateMemorySize64 / 1MB
         $activePeak = $process.PeakWorkingSet64 / 1MB
+        $settle = [Diagnostics.Stopwatch]::StartNew()
+        if ($GpuMemory) { $activeGpu = Get-ViewerDedicatedMiB $process.Id }
         # Include deferred prefetches and allow the decoding scratch timer to run.
-        Start-Sleep -Milliseconds 3500
+        Start-Sleep -Milliseconds ([Math]::Max(0L,3500L - $settle.ElapsedMilliseconds))
         $process.Refresh()
-        [PSCustomObject]@{
+        $sample = [PSCustomObject]@{
             Build = $Build
             Codec = $extension
             ImageWidth = [ViewerProbe]::Width
             ImageHeight = [ViewerProbe]::Height
             Edges = $Edges.IsPresent
-            PictureCount = if ($Edges) { $EdgeCount } else { 2 }
+            PictureCount = $count
             InitialDwellMs = $InitialDwellMs
             InitialPrivateMiB = $initialPrivate
             DwellMs = $DwellMs
@@ -118,6 +151,11 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
             SettledPeakMiB = $process.PeakWorkingSet64 / 1MB
             SettledPrivateMiB = $process.PrivateMemorySize64 / 1MB
         }
+        if ($GpuMemory) {
+            $sample | Add-Member -NotePropertyName FinalDedicatedMiB -NotePropertyValue $activeGpu
+            $sample | Add-Member -NotePropertyName SettledDedicatedMiB -NotePropertyValue (Get-ViewerDedicatedMiB $process.Id)
+        }
+        $sample
     } finally {
         $process.Refresh()
         if (!$process.HasExited -and (!$process.CloseMainWindow() -or !$process.WaitForExit(8000))) {

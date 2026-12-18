@@ -372,8 +372,11 @@ mod tests {
                 &|| false,
             )?;
             let source = Key::read(output.clone())?;
-            let prepared = source.prepare(&loaded.uploader(), None, || false)?.unwrap();
-            let texture = loaded.finish(prepared);
+            let prepared = source
+                .prepare(&loaded.uploader(), None, || false)?
+                .ready()
+                .unwrap();
+            let texture = loaded.finish(*prepared);
             assert_eq!(texture.dimensions(), (width, height));
             assert_eq!(texture.is_hdr(), format.hdr(), "{name}");
             loaded.select(texture);

@@ -95,6 +95,8 @@ fn adjacent_texture_switch() -> Result<(), String> {
     let uploader = renderer.uploader();
     let upload = |key: &Key, limit| {
         key.prepare(&uploader, limit, || false)?
+            .ready()
+            .map(|prepared| *prepared)
             .ok_or("Fixture exceeds the prefetch budget".to_owned())
     };
     renderer.select(renderer.finish(upload(&current, None)?));

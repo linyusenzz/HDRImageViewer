@@ -1,7 +1,8 @@
 //! The active texture belongs to Renderer. Cached neighbours together may
 //! occupy up to 256 MiB of nominal pixel data, including mips and gain maps.
 use crate::{
-    decode, files,
+    decode::{self, Load},
+    files,
     renderer::{Prepared, Texture, Uploader},
     settings::{Loading, MAX_RADIUS},
 };
@@ -31,25 +32,34 @@ impl Key {
         device: &Uploader,
         limit: Option<(u64, bool)>,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Option<Prepared>, String> {
+    ) -> Result<Load<Box<Prepared>>, String> {
         if cancelled() {
             return Err(tr!(LoadingCancelled).into());
         }
         if matches!(limit, Some((_, true))) && !files::can_read_background(&self.path) {
-            return Ok(None);
+            return Ok(Load::Offline);
         }
         let mut origin = decode::Origin::default();
-        let image = decode::load_for_view(&self.path, &device.scratch, &mut origin)?;
+        let budget = limit.map(|(available, _)| available);
+        let loaded = decode::load_for_view(&self.path, &device.scratch, &mut origin, budget)?;
         if cancelled() || Self::read(self.path.clone())? != *self {
             return Err(tr!(ChangedOrCancelled).into());
         }
-        if limit.is_some_and(|(available, _)| image.texture_bytes() > available) {
-            return Ok(None);
+        let image = match loaded {
+            Load::Ready(image) => image,
+            Load::OverBudget(bytes) => return Ok(Load::OverBudget(bytes)),
+            Load::Offline => return Ok(Load::Offline),
+        };
+        if let Some(available) = budget {
+            let bytes = image.texture_bytes();
+            if bytes > available {
+                return Ok(Load::OverBudget(bytes));
+            }
         }
         let mut prepared = device.submit(image)?;
         prepared.set_origin(origin);
         prepared.enable_fit_cache(|| self.on_fixed_disk());
-        Ok(Some(prepared))
+        Ok(Load::Ready(Box::new(prepared)))
     }
 
     // Called only by the loader. Do not rely on a network share, removable
@@ -79,7 +89,7 @@ impl Key {
             return Err(tr!(FileChanged).into());
         }
         self.prepare(device, None, cancelled)?
-            .map(Box::new)
+            .ready()
             .ok_or_else(|| tr!(FileChanged).into())
     }
 }
@@ -119,7 +129,7 @@ impl Cache {
             - self
                 .textures
                 .iter()
-                .map(|(_, texture)| texture.bytes)
+                .map(|(_, texture)| texture.cache_bytes())
                 .sum::<u64>()
     }
 
@@ -154,7 +164,9 @@ impl Cache {
         // A later take still needs the exact current file stamp.
         self.textures.retain(|(k, texture)| {
             keys.contains(k)
-                || (keep_last && self.previous.as_ref() == Some(k) && texture.bytes <= BUDGET / 2)
+                || (keep_last
+                    && self.previous.as_ref() == Some(k)
+                    && texture.cache_bytes() <= BUDGET / 2)
         });
         self.textures
             .sort_by_key(|(k, _)| keys.iter().position(|v| v == k).unwrap_or(keys.len()));
@@ -176,7 +188,7 @@ impl Cache {
                 .textures
                 .iter()
                 .filter(|(k, _)| farther.contains(k))
-                .map(|(_, t)| t.bytes)
+                .map(|(_, t)| t.cache_bytes())
                 .sum::<u64>()
     }
 
@@ -198,17 +210,22 @@ impl Cache {
         Some(self.textures.remove(index).1)
     }
 
-    pub fn insert(&mut self, key: Key, texture: Texture) {
+    pub fn remember_size(&mut self, key: &Key, bytes: u64) {
         self.sizes.retain(|(k, _)| k.path != key.path);
         if self.sizes.len() > 2 * MAX_RADIUS {
             self.sizes.remove(0);
         }
-        self.sizes.push((key.clone(), texture.bytes));
-        if texture.bytes > BUDGET {
+        self.sizes.push((key.clone(), bytes));
+    }
+
+    pub fn insert(&mut self, key: Key, texture: Texture) {
+        self.remember_size(&key, texture.bytes);
+        let bytes = texture.cache_bytes();
+        if bytes > BUDGET {
             return;
         }
         self.textures.retain(|(k, _)| k.path != key.path);
-        while self.textures.len() >= 2 * MAX_RADIUS || texture.bytes > self.remaining() {
+        while self.textures.len() >= 2 * MAX_RADIUS || bytes > self.remaining() {
             self.textures.remove(0);
         }
         self.textures.push((key, texture));
@@ -372,12 +389,16 @@ mod tests {
         let key = Key::read(path.clone()).unwrap();
         let renderer = Renderer::new(1, 1).unwrap();
         let uploader = renderer.uploader();
+        assert!(matches!(
+            key.prepare(&uploader, Some((15, true)), || false).unwrap(),
+            Load::OverBudget(16)
+        ));
         assert!(
-            key.prepare(&uploader, Some((15, true)), || false)
+            key.prepare(&uploader, None, || false)
                 .unwrap()
-                .is_none()
+                .ready()
+                .is_some()
         );
-        assert!(key.prepare(&uploader, None, || false).unwrap().is_some());
         assert!(key.prepare(&uploader, None, || true).is_err());
         let mut stale = key;
         stale.length += 1;

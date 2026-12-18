@@ -14,6 +14,7 @@ use pages::Page;
 mod zoom;
 use crate::{
     cache::{self, Cache, Key},
+    decode::Load,
     display::{self, Display},
     files,
     renderer::{Prepared, Renderer, Texture},
@@ -83,7 +84,7 @@ pub enum Message {
     ReleaseScratch,
     Restored(u64, Key, Result<Box<Prepared>, String>),
     ResumePreload(Key),
-    Ready(Key, Result<Option<Box<Prepared>>, String>),
+    Ready(Key, Result<Load<Box<Prepared>>, String>),
     Drag(Contact),
 }
 
@@ -265,9 +266,7 @@ impl Viewer {
         }
         let target = key.clone();
         let task = ctx.spawn_background(move |cancel| {
-            let result = target
-                .prepare(&device, limit, || cancel.is_cancelled())
-                .map(|item| item.map(Box::new));
+            let result = target.prepare(&device, limit, || cancel.is_cancelled());
             Message::Ready(target, result)
         });
         self.worker = Some((key, task));
@@ -373,11 +372,25 @@ impl Viewer {
             .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
         let last = renderer.select(texture);
         let path = key.path.clone();
-        if let (Some(old), Some(previous)) = (self.current.replace(key), last)
+        let compact = self.can_cache_current();
+        let old = self.current.replace(key);
+        self.magnification = Zoom::Fit;
+        self.contacts = Default::default();
+        _ = self.canvas.request_focus();
+        self.draw()?;
+        if let (Some(old), Some(mut previous)) = (old, last)
             && self.controls.prefs.loading.preload
             && old.path != path
             && old.path.parent() == path.parent()
         {
+            // Present the destination first. Keep the previous fit and
+            // actual-size views without displacing the next full upload.
+            if compact
+                && let Some(renderer) = &self.renderer
+                && renderer.cache_fit(&mut previous)
+            {
+                renderer.trim_allocations();
+            }
             // The previous view can leave at 100% after its trim timer fired.
             // A cache hit on the next page schedules no new upload.
             if previous.can_cache_fit() && self.idle.is_none() {
@@ -387,10 +400,6 @@ impl Viewer {
             }
             self.cache.leave(old, previous);
         }
-        self.magnification = Zoom::Fit;
-        self.contacts = Default::default();
-        _ = self.canvas.request_focus();
-        self.draw()?;
         self.schedule_neighbours(ctx, path);
         self.live.probe(ctx, self.current.as_ref().unwrap().clone());
         if let Some(last) = self.skipped.last() {
@@ -821,12 +830,12 @@ impl Viewer {
                         if cache_current {
                             r.cache_active_fit();
                         }
-                        r.trim_idle();
+                        r.trim_allocations();
                     }
                 }
             }
             Message::Ready(key, result) => {
-                if matches!(&result,Ok(Some(item)) if item.needs_cleanup()) {
+                if matches!(&result,Ok(Load::Ready(item)) if item.needs_cleanup()) {
                     self.idle = Some(
                         ctx.set_timeout(std::time::Duration::from_secs(2), Message::ReleaseScratch),
                     );
@@ -846,7 +855,7 @@ impl Viewer {
                         self.start(ctx, key.path, self.retry);
                         return Ok(());
                     }
-                    let Some(prepared) = result? else {
+                    let Load::Ready(prepared) = result? else {
                         // The active request overtook a prefetch with a smaller budget.
                         self.loading = true;
                         self.requested = Some(key.clone());
@@ -856,12 +865,22 @@ impl Viewer {
                     let texture = self.renderer.as_ref().unwrap().finish(*prepared);
                     self.show(ctx, key, texture)?;
                 } else {
-                    if matches!(result, Ok(None)) {
+                    if let Ok(Load::OverBudget(bytes)) = result {
+                        self.cache.remember_size(&key, bytes);
                         // Stop at the first neighbour that exceeds the texture budget.
                         self.queue.clear();
                     }
-                    if let Ok(Some(prepared)) = result {
-                        let texture = self.renderer.as_ref().unwrap().finish(*prepared);
+                    if let Ok(Load::Ready(prepared)) = result {
+                        let renderer = self.renderer.as_ref().unwrap();
+                        let mut texture = renderer.finish(*prepared);
+                        // If a large prefetch would evict a recent view, fit
+                        // it once on the GPU before admitting it to the cache.
+                        if texture.bytes > self.cache.remaining()
+                            && self.can_cache_current()
+                            && renderer.cache_fit(&mut texture)
+                        {
+                            renderer.trim_allocations();
+                        }
                         if self.strip_visible()
                             && let Some(preview) = &texture.thumbnail
                         {

@@ -108,14 +108,18 @@ impl Image {
             Pixels::Encoded16(..) | Pixels::Exr(_) | Pixels::Half(..) => (8, false),
             Pixels::Heif(p) => (if p.bits == 8 { 4 } else { 8 }, false),
         };
-        let side = self.width.max(self.height);
-        if side > TEXTURE_SIDE {
-            return strips(side)
-                .map(|part| texture_size(part.extent, self.width.min(self.height), bpp, mips))
-                .sum();
-        }
-        texture_size(self.width, self.height, bpp, mips)
+        plane_size(self.width, self.height, bpp, mips)
     }
+}
+
+fn plane_size(width: u32, height: u32, bpp: u64, mips: bool) -> u64 {
+    let side = width.max(height);
+    if side > TEXTURE_SIDE {
+        return strips(side)
+            .map(|part| texture_size(part.extent, width.min(height), bpp, mips))
+            .sum();
+    }
+    texture_size(width, height, bpp, mips)
 }
 
 // Bound the decoded source independently of the D3D11 per-texture limit.
@@ -167,40 +171,66 @@ pub fn load(path: &Path) -> Result<Image, String> {
     load_with_scratch(path, &Scratch::default())
 }
 
-/// Decode on a background MTA thread. No COM objects cross into the UI.
-pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String> {
-    load_for_view(path, scratch, &mut Origin::default())
+// A speculative read can be skipped without treating a valid file as corrupt.
+// Preserve its full texture cost through decode and upload for later planning.
+pub enum Load<T> {
+    Ready(T),
+    OverBudget(u64),
+    Offline,
 }
 
-pub fn load_for_view(path: &Path, scratch: &Scratch, origin: &mut Origin) -> Result<Image, String> {
+impl<T> Load<T> {
+    pub fn ready(self) -> Option<T> {
+        match self {
+            Self::Ready(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// Decode on a background MTA thread. No COM objects cross into the UI.
+pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String> {
+    load_for_view(path, scratch, &mut Origin::default(), None)?
+        .ready()
+        .ok_or_else(|| tr!(LoadingCancelled).into())
+}
+
+pub fn load_for_view(
+    path: &Path,
+    scratch: &Scratch,
+    origin: &mut Origin,
+    limit: Option<u64>,
+) -> Result<Load<Image>, String> {
     *origin = Origin::default();
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
     {
-        return crate::jxl::decode_for_view(path, scratch, origin);
+        return crate::jxl::decode_for_view(path, scratch, origin).map(Load::Ready);
     }
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exr"))
     {
-        return crate::exr::decode(path);
+        return crate::exr::decode(path).map(Load::Ready);
     }
     if path.extension().is_some_and(|ext| {
         ["heic", "heif", "avif"]
             .iter()
             .any(|kind| ext.eq_ignore_ascii_case(kind))
     }) {
-        return crate::heif::decode_for_view(path, origin);
+        return crate::heif::decode_for_view(path, origin).map(Load::Ready);
     }
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("hdr") || ext.eq_ignore_ascii_case("rgbe"))
     {
         let file = File::open(path).map_err(|e| e.to_string())?;
-        return radiance::decode(BufReader::new(file)).map_err(|e| e.to_string());
+        return radiance::decode(BufReader::new(file))
+            .map(Load::Ready)
+            .map_err(|e| e.to_string());
     }
-    wic(path, scratch, None, origin).map_err(|e| e.to_string())
+    wic(path, scratch, None, origin, limit).map_err(|e| e.to_string())
 }
 
 pub fn preview(path: &Path) -> Result<Image, String> {
@@ -218,7 +248,10 @@ pub fn preview(path: &Path) -> Result<Image, String> {
     }) {
         return load_with_scratch(path, &scratch);
     }
-    wic(path, &scratch, Some(240), &mut Origin::default()).map_err(|e| e.to_string())
+    wic(path, &scratch, Some(240), &mut Origin::default(), None)
+        .map_err(|e| e.to_string())?
+        .ready()
+        .ok_or_else(|| tr!(LoadingCancelled).into())
 }
 
 fn wic(
@@ -226,7 +259,8 @@ fn wic(
     scratch: &Scratch,
     max_side: Option<u32>,
     origin: &mut Origin,
-) -> WinResult<Image> {
+    limit: Option<u64>,
+) -> WinResult<Load<Image>> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -301,7 +335,7 @@ fn wic(
                     cicp: None,
                     jpeg: markers,
                 };
-                return Ok(crate::gain::Pair::combine(base, map, meta));
+                return Ok(Load::Ready(crate::gain::Pair::combine(base, map, meta)));
             }
         }
         let fmt = frame.GetPixelFormat()?;
@@ -366,7 +400,21 @@ fn wic(
             cicp: tags,
             jpeg: markers,
         };
-        copy_frame(&factory, &frame, output, orientation, scratch, max_side)
+        if let Some(available) = limit {
+            // Output is fixed now. Check before conversion or CopyPixels.
+            // EXIF can swap the axes, which leaves the mip and strip cost unchanged.
+            let (mut width, mut height) = (0, 0);
+            frame.GetSize(&mut width, &mut height)?;
+            let bpp = output.bytes_per_pixel();
+            pixel_count(width, height, bpp)
+                .map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?;
+            let mips = matches!(output, Output::Managed(_) | Output::Raw | Output::Linear);
+            let bytes = plane_size(width, height, bpp as u64, mips);
+            if bytes > available {
+                return Ok(Load::OverBudget(bytes));
+            }
+        }
+        copy_frame(&factory, &frame, output, orientation, scratch, max_side).map(Load::Ready)
     }
 }
 
@@ -376,6 +424,16 @@ enum Output {
     Linear,
     Encoded8(Color),
     Encoded16(Color),
+}
+
+impl Output {
+    fn bytes_per_pixel(&self) -> usize {
+        match self {
+            Self::Linear => 16,
+            Self::Encoded16(_) => 8,
+            _ => 4,
+        }
+    }
 }
 
 fn embedded_profile(
@@ -432,11 +490,7 @@ fn copy_frame(
     unsafe {
         let (mut width, mut height) = (0, 0);
         frame.GetSize(&mut width, &mut height)?;
-        let bpp = match output {
-            Output::Linear => 16,
-            Output::Encoded16(_) => 8,
-            _ => 4,
-        };
+        let bpp = output.bytes_per_pixel();
         pixel_count(width, height, bpp)
             .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, e))?;
         let mut source = match output {
@@ -581,6 +635,54 @@ mod tests {
         scratch.recycle(next);
         scratch.release();
         assert_eq!(scratch.0.lock().unwrap().capacity(), 0);
+    }
+
+    #[test]
+    fn wic_checks_strip_bytes_before_requesting_a_decode_buffer() {
+        let (width, height) = (TEXTURE_SIDE + 1, 3);
+        let path = std::env::temp_dir().join(format!("hdr-budget-{}.png", std::process::id()));
+        {
+            let mut writer = png::Encoder::new(File::create(&path).unwrap(), width, height);
+            writer.set_color(png::ColorType::Rgb);
+            writer.set_depth(png::BitDepth::Sixteen);
+            writer
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![0; (width * height * 6) as usize])
+                .unwrap();
+        }
+        let scratch = Scratch::default();
+        let data = vec![123u16; (width * height * 4) as usize];
+        let original = data.as_ptr();
+        scratch.recycle(data);
+        let decode =
+            |limit| load_for_view(&path, &scratch, &mut Origin::default(), Some(limit)).unwrap();
+        let unpadded = u64::from(width) * u64::from(height) * 8;
+        let Load::OverBudget(required) = decode(unpadded) else {
+            panic!("strip overlap was not charged");
+        };
+        assert!(required > unpadded);
+        assert_eq!(required, plane_size(height, width, 8, false));
+        assert!(matches!(decode(required - 1), Load::OverBudget(n) if n == required));
+        assert_eq!(scratch.0.lock().unwrap().as_ptr(), original);
+        let image = decode(required).ready().unwrap();
+        assert_eq!(image.texture_bytes(), required);
+        let Pixels::Encoded16(pixels, _) = image.pixels else {
+            panic!("expected native RGB16")
+        };
+        assert_eq!(pixels.as_ptr(), original);
+        assert_eq!(&pixels[..4], &[0, 0, 0, u16::MAX]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wic_sdr_prefetch_budget_includes_the_mip_chain() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../Assets/TitleBarIcon.png");
+        let image = load(&path).unwrap();
+        let level = u64::from(image.width) * u64::from(image.height) * 4;
+        let origin = &mut Origin::default();
+        let result = load_for_view(&path, &Scratch::default(), origin, Some(level)).unwrap();
+        assert!(matches!(result, Load::OverBudget(bytes) if bytes == image.texture_bytes()));
     }
 
     #[test]

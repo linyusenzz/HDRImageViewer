@@ -172,6 +172,9 @@ public static class ViewerProbe
     }
 
     public static double Step(Process process, bool next, bool edges)
+        => Step(process, next, edges, next);
+
+    public static double Step(Process process, bool next, bool edges, bool green)
     {
         var info = new ThreadInfo { Size = Marshal.SizeOf<ThreadInfo>() };
         var thread = GetWindowThreadProcessId(process.MainWindowHandle, out int owner);
@@ -190,7 +193,7 @@ public static class ViewerProbe
         if (!PostMessageW(info.Focus, 0x100, key, data) ||
             !PostMessageW(info.Focus, 0x101, key, data | 0xc0000000u))
             throw new Exception("Failed to post viewer input");
-        return Wait(process, next, start);
+        return Wait(process, green, start);
     }
 
     static void Write32(Stream target, uint value)

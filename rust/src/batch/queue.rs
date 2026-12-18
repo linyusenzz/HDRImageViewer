@@ -276,8 +276,9 @@ impl Encoder {
             let r = self.0.as_mut().unwrap();
             let prepared = key
                 .prepare(&r.uploader(), None, canceled)?
+                .ready()
                 .ok_or(tr!(BatchStateFailed))?;
-            let texture = r.finish(prepared);
+            let texture = r.finish(*prepared);
             if format.hdr() && !texture.is_hdr() {
                 return Err(tr!(NoHdr).into());
             }

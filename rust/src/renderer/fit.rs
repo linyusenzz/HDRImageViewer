@@ -1,4 +1,4 @@
-//! Idle storage for large stills. Render the normal fit pass at the exact
+//! Compact storage for large stills. Render the normal fit pass at the exact
 //! viewport resolution, then release the source views. The cached FP16 surface
 //! is only a presentation resource, never an input for analysis or export.
 use super::*;
@@ -34,6 +34,15 @@ impl Texture {
 
     pub fn can_cache_fit(&self) -> bool {
         matches!(self.fit, State::Reloadable)
+    }
+
+    // Count the two retained FP16 surfaces once each. Keep Texture::bytes
+    // as the cost of a fresh upload, including the source strip overlap.
+    pub fn cache_bytes(&self) -> u64 {
+        match &self.fit {
+            State::Cached(frame) => u64::from(frame.size.0) * u64::from(frame.size.1) * 16,
+            _ => self.bytes,
+        }
     }
 }
 
@@ -100,27 +109,26 @@ impl Renderer {
         }
     }
 
-    pub fn cache_fit(&self, texture: &mut Texture) {
-        // Preserve the original byte charge in Cache so idle compaction cannot
-        // cause extra speculative decodes or overcommit a restored neighbourhood.
+    pub fn cache_fit(&self, texture: &mut Texture) -> bool {
         // Two scRGB frames must together cost at most half the original.
         let bytes = u64::from(self.size.0) * u64::from(self.size.1) * 8;
         if !texture.can_cache_fit() || bytes > texture.bytes / 4 {
-            return;
+            return false;
         }
         let (w, h) = self.extents(texture, 1.);
         if w * (self.size.0 as f32) < 1. || h * (self.size.1 as f32) < 1. {
-            return;
+            return false;
         }
         let layout = self.layout(texture, 1.);
         // On allocation failure retain the complete original texture.
         let Ok((view, frame)) = self.make_fit_frame(texture, layout) else {
-            return;
+            return false;
         };
         texture.strips = None;
         texture.samples = None;
         texture.view = view;
         texture.fit = State::Cached(Box::new(frame));
+        true
     }
 
     fn make_fit_frame(
@@ -304,7 +312,7 @@ mod tests {
         assert!(r.sdr_bitmap().is_err());
         assert!(r.output_region(rect, ExportFormat::Exr).is_err());
         assert!(r.capture(1., None).is_err());
-        r.trim_idle();
+        r.trim_allocations();
         assert_eq!(expected, readback(&r).unwrap());
         r.controls.prefs.wheel_zoom = true;
         assert!(!r.fit_needs_source());
@@ -376,6 +384,55 @@ mod tests {
         assert!(r.has_fit_frame());
         r.clear();
         assert!(!r.has_fit_frame());
+    }
+
+    #[test]
+    fn compact_neighbour_keeps_its_full_upload_cost_and_invalidates_on_change() {
+        use crate::cache::{BUDGET, Cache, Key};
+        let renderer = Renderer::new(77, 39).unwrap();
+        let source = Image {
+            width: 80,
+            height: 40,
+            pixels: Pixels::Rgba8(vec![128; 80 * 40 * 4]),
+        };
+        let upload = renderer.uploader().prepare(&source).unwrap();
+        let large = BUDGET - 1024 * 1024;
+        // Use a nominal large source to enable compaction on a small fixture.
+        let mut texture = renderer.finish(upload);
+        texture.bytes = large;
+        let key = Key::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../Assets/TitleBarIcon.png"),
+        )
+        .unwrap();
+        let mut next = key.clone();
+        next.path = "b.png".into();
+        let mut cache = Cache::default();
+        cache.remember_size(&next, large);
+        cache.leave(key.clone(), texture);
+        assert!(!cache.fits(&next, &[]));
+        assert_eq!(cache.available_for(std::slice::from_ref(&key)), BUDGET);
+        let mut updated = next.clone();
+        updated.length += 1;
+        assert!(cache.fits(&updated, &[]));
+
+        let mut upload = renderer.uploader().prepare(&source).unwrap();
+        upload.texture.bytes = large;
+        upload.enable_fit_cache(|| true);
+        let mut previous = renderer.finish(upload);
+        assert!(renderer.cache_fit(&mut previous));
+        assert!(!renderer.cache_fit(&mut previous));
+        let resident = 77 * 39 * 16;
+        assert_eq!(previous.cache_bytes(), resident);
+        cache.leave(key.clone(), previous);
+        assert_eq!(cache.remaining(), BUDGET - resident);
+        assert!(cache.fits(&next, &[]));
+        let mut texture = renderer.finish(renderer.uploader().prepare(&source).unwrap());
+        texture.bytes = large;
+        cache.insert(next.clone(), texture);
+        assert_eq!(cache.remaining(), BUDGET - large - resident);
+        assert!(cache.take(&key).is_some());
+        assert!(!cache.fits(&key, &[]));
+        assert!(cache.fits(&key, &[next]));
     }
 
     #[test]
