@@ -143,6 +143,7 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50 -Shortcuts
 .\rust\test-crop-zoom.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
+.\rust\test-more-click.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-settings.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-save-dialog.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-inspector.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -154,6 +155,8 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 [分析面板计时](compare-analysis.ps1)按轮换顺序启动两版，可用 `-Previous` 指定第三个可执行文件。脚本从调用「分析」起计时，直到 UI 自动化首次读到完整像素数，在 1.25 秒后记录进程专用内存。结果保存到 `rust/target/analysis-*/analysis.csv`。详见[分块回读和桌面实测](PARITY.md#分析面板的回读量)。
 
 [入场动画对照](test-inspector-sections.ps1)需要启用系统动画并保持测试窗口无遮挡。传入 `-Integration` 时检查三个标签页、胶片栏、裁剪工具和分屏滑块。不传时仅检查标签页。输出的 `sections.json` 包含逐次偏移与匹配值。
+
+[菜单首击对照](test-more-click.ps1)在 420 × 570 DIP 窗口中用右键打开图片菜单，Esc 收起，再用鼠标点击一次「更多选项」。默认交替顺序测试两轮。`-PreviewOnly -Keyboard` 只运行 Rust 版，用 Shift+F10 打开图片菜单。`-EndOnly` 在松开鼠标一秒后才检查菜单，`-LegacyPreview` 适配仍用 ViewerMoreButton 的旧包。脚本记录窗口命中区域、展开状态和设置项可见性。测试时请让出鼠标、键盘和前台窗口。
 
 首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。最后一种操作在本机仍能复现说明自动收起，脚本会报告失败。 输出表中的 `FirstVisibleMs`、`FirstMissingAfterOpenMs` 记录从调用开始到第一次检测到打开、首次检测到随后关闭的时间，单位为毫秒。
 
@@ -199,6 +202,8 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 [复制图片对照](bench/ClipboardReference.cs.txt)直接调用正式版的 WIC 编码方法，将返回的 PNG 和 Rust 复制数据包中的位图逐字节比较。使用普通 SDR 图片，例如 `.\rust\compare.ps1 -ClipboardImages @('.\a.jpg','.\b.png')`。样本副本和参考输出写入 `rust/target/clipboard-*`，不会写入系统剪贴板。
 
 ### 本机对照结果
+
+预览包 db414999 通过 212 项 Release 测试。[原生命令栏对照](PARITY.md#原生命令栏与窄窗口菜单)记录了 24 种请求宽度、12 种语言和首击未打开的复现步骤。[解码与纹理提交实测](PARITY.md#原生命令栏更新后的后台实测)按两种运行顺序比较 PNG、AVIF、HEIC、JPEG XL 和 OpenEXR。[桌面实测](PARITY.md#原生命令栏更新后的桌面实测)记录了这个包的两组首帧、翻图延迟、内存和显存。
 
 [预览包 ccf13a10 的桌面实测](PARITY.md#裁剪缩放更新后的桌面实测)记录 211 项 Release 测试、[裁剪缩放和全屏对照](PARITY.md#裁剪时的缩放全屏和导出)，以及四图组和全景图的可见延迟、内存和显存。
 
