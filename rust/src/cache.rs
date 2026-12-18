@@ -6,7 +6,22 @@ use crate::{
     renderer::{Prepared, Texture, Uploader},
     settings::{Loading, MAX_RADIUS},
 };
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_OPEN_NO_RECALL, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+    },
+};
 
 pub const BUDGET: u64 = 256 * 1024 * 1024;
 
@@ -15,6 +30,43 @@ pub struct Key {
     pub path: PathBuf,
     pub length: u64,
     modified: SystemTime,
+    revision: Option<(FILE_ID_INFO, i64)>,
+}
+
+// A replacement or an in-place edit can preserve both length and last write
+// time. Check identity and change time without reading the image a second time.
+// Keep the old metadata-only fallback for placeholders and unsupported volumes.
+fn revision(path: &Path, attributes: u32) -> Option<(FILE_ID_INFO, i64)> {
+    if !files::local(attributes) || attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return None;
+    }
+    let file = std::fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
+        .open(path)
+        .ok()?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut id = FILE_ID_INFO::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: file owns this handle for both calls. Each output and size
+    // correspond to the requested information class.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of_val(&id) as u32,
+        )
+        .ok()?;
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of_val(&basic) as u32,
+        )
+        .ok()?;
+    }
+    Some((id, basic.ChangeTime))
 }
 
 impl Key {
@@ -48,6 +100,7 @@ impl Key {
     pub fn read(path: PathBuf) -> Result<Self, String> {
         let metadata = path.metadata().map_err(|e| e.to_string())?;
         Ok(Self {
+            revision: revision(&path, metadata.file_attributes()),
             path,
             length: metadata.len(),
             modified: metadata.modified().map_err(|e| e.to_string())?,
@@ -404,6 +457,7 @@ mod tests {
             path: format!("{i}.jpg").into(),
             length: 10,
             modified: SystemTime::UNIX_EPOCH,
+            revision: None,
         };
         let mut cache = Cache::default();
         for i in 1..=3 {

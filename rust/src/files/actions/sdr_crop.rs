@@ -196,6 +196,71 @@ mod tests {
     }
 
     #[test]
+    fn stale_crop_cannot_overwrite_destination_when_bmp_size_and_mtime_match() -> WinResult<()> {
+        let _apt = Apartment::enter()?;
+        let dir = fixture("stale");
+        let path = dir.join("preview.bmp");
+        let replacement = dir.join("new.bmp");
+        let output = dir.join("result.png");
+        let write_bmp = |path: &Path, color: [u8; 4]| -> WinResult<()> {
+            let stream = encode_pixels(
+                BitmapEncoder::BmpEncoderId()?,
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Ignore,
+                (2, 2),
+                (96., 96.),
+                &color.repeat(4),
+            )?;
+            write_stream(&mut fs::File::create(path)?, &stream)
+        };
+        write_bmp(&path, [0, 0, 255, 255])?;
+        let mtime = path.metadata()?.modified()?;
+        fs::write(&output, b"previous")?;
+        for in_place in [false, true] {
+            let current = Key::read(path.clone()).unwrap();
+            if in_place {
+                // Move beyond the filesystem clock tick for a same-ID rewrite.
+                std::thread::sleep(Duration::from_millis(32));
+            }
+            let dest = if in_place { &path } else { &replacement };
+            write_bmp(
+                dest,
+                if in_place {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 0, 0, 255]
+                },
+            )?;
+            fs::File::options()
+                .write(true)
+                .open(dest)?
+                .set_modified(mtime)?;
+            if !in_place {
+                fs::rename(&replacement, &path)?;
+            }
+            assert_eq!(path.metadata()?.len(), current.length);
+            assert_eq!(path.metadata()?.modified()?, mtime);
+            let result = save(
+                &current,
+                Destination {
+                    path: output.clone(),
+                    format: Some(ExportFormat::Png),
+                },
+                SaveData::SdrCrop {
+                    format: ExportFormat::Png,
+                    rect: [0, 0, 1, 1],
+                    source: (2, 2),
+                },
+            );
+            assert_eq!(result.unwrap_err(), tr!(FileChanged));
+            assert_eq!(fs::read(&output)?, b"previous");
+            assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn crop_bounds_address_oriented_jpeg_pixels() -> WinResult<()> {
         let _apt = Apartment::enter()?;
         let dir = fixture("exif");

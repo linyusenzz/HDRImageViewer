@@ -108,7 +108,7 @@ pub fn selection(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-fn local(attributes: u32) -> bool {
+pub(crate) fn local(attributes: u32) -> bool {
     let excluded = FILE_ATTRIBUTE_OFFLINE
         | FILE_ATTRIBUTE_RECALL_ON_OPEN
         | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
