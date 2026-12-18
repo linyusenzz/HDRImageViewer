@@ -58,7 +58,6 @@ ExitCrop|CropExit|{}|退出裁剪
 ExitCropShortcut|CropExit|{} (Esc)|退出裁剪 (Esc)
 InspectorShortcut|ToolbarToggleInspector|{} (I)|
 ReloadShortcut|ToolbarReload|{} (F5)|刷新 (F5)
-StripShortcut|ViewerFilmstripToggle|{}|胶片栏 (B)
 ModeShortcut|InspectorSectionDisplayMode_Header|{} (G)|切换显示模式 (G)
 FullscreenShortcut|ToolbarFullScreen|{} (F11)|
 PrevShortcut|NavPrevious|{} (←)|

@@ -2,6 +2,7 @@
 # Interactive zh-CN Windows desktop, using the system Save As picker.
 param(
     [Parameter(Mandatory)][string]$Integration,
+    [switch]$CancellationOnly,
     [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe')
 )
 $ErrorActionPreference = 'Stop'
@@ -50,12 +51,90 @@ function Assert-ExrFrame([string]$Path) {
 
 . (Join-Path $PSScriptRoot 'bench/ViewerSave.ps1')
 
+$singleTypes = @('PNG 16-bit HDR','TIFF float HDR','JPEG XR HDR','OpenEXR','JPEG XL HDR','AVIF HDR','HEIF/HEIC HDR')
+
+function Find-ExportElement($Window,[string]$Value,[switch]$ByName) {
+    $property = if ($ByName) { [Windows.Automation.AutomationElement]::NameProperty }
+                else { [Windows.Automation.AutomationElement]::AutomationIdProperty }
+    $condition = [Windows.Automation.PropertyCondition]::new($property,$Value)
+    $node = $Window.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+    if ($node -and $node.Current.ProcessId -ne $process.Id) { throw "Wrong process for $Value" }
+    $node
+}
+
+function Test-ExportCancellation {
+    Add-Type -AssemblyName UIAutomationClient
+    if (!('ViewerProbe' -as [type])) {
+        Add-Type -TypeDefinition (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'bench/ScreenProbe.cs.txt'))
+    }
+    $album = (New-Item -ItemType Directory -Path (Join-Path $root '取消测试')).FullName
+    $folder = (New-Item -ItemType Directory -Path (Join-Path $album '输出')).FullName
+    $large = Join-Path $album '条纹.png'
+    $dest = Join-Path $folder '取消.jxl'
+    $panorama = [ViewerProbe]::Panorama
+    try {
+        [ViewerProbe]::Panorama = $false
+        [ViewerProbe]::Generate($large,$false,$true) # 4000 x 3000 RGB48 PQ
+    } finally { [ViewerProbe]::Panorama = $panorama }
+    $before = (Get-FileHash -LiteralPath $large).Hash
+    Start-TestViewer $large
+    Assert-ViewerText 'ViewerFileName Text "条纹.png"'
+    $process.Refresh()
+    $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+    Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
+    Assert-ViewerText 'ExportTransferSelector'
+    $out = $folder
+    Save-TestImage PrimaryButton '取消.jxl' '条纹-single-layer-hdr.png' -Types $singleTypes -TypeIndex 4 -NoWait
+
+    # Use UI Automation directly to avoid launching winapp in the interval
+    # between opening the temporary file and pressing Cancel.
+    $deadline = [datetime]::UtcNow.AddSeconds(10)
+    do {
+        if ($process.HasExited -or [IO.File]::Exists($dest)) { throw 'Export ended before cancellation' }
+        $cancel = Find-ExportElement $window 'CancelExportButton'
+        $writing = $cancel -and $cancel.Current.IsEnabled -and !$cancel.Current.IsOffscreen -and
+            [IO.Directory]::GetFiles($folder,".hdr-export-$($process.Id)-*.tmp").Length -eq 1
+        if ($writing) { break }
+        Start-Sleep -Milliseconds 10
+    } while ([datetime]::UtcNow -lt $deadline)
+    if (!$writing) { throw 'No active export with a visible, enabled cancel button' }
+    $title = Find-ExportElement $window 'ExportProgressTitleText'
+    if ($cancel.Current.Name -cne '取消导出' -or $title.Current.Name -cne '正在导出' -or
+        !(Find-ExportElement $window 'ExportProgressBar')) {
+        throw 'Missing export progress title, progress bar or cancel action'
+    }
+    $cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $deadline = [datetime]::UtcNow.AddSeconds(30)
+    do {
+        if ($process.HasExited -or [IO.File]::Exists($dest)) { throw 'Export committed or viewer exited after cancellation' }
+        $notice = Find-ExportElement $window '已取消导出，目标文件未更改。' -ByName
+        if ($notice) { break }
+        Start-Sleep -Milliseconds 40
+    } while ([datetime]::UtcNow -lt $deadline)
+    if (!$notice) { throw 'Missing cancellation confirmation' }
+    Assert-ViewerText 'CancelExportButton' -Absent
+    Assert-ViewerText 'ExportProgressTitleText' -Absent
+    if (Get-ChildItem -LiteralPath $folder -Force) { throw 'Cancelled export left files behind' }
+    Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
+    Assert-ViewerText 'ExportTransferSelector'
+    Invoke-ViewerInput invoke CloseButton
+    Assert-ViewerText 'ExportTransferSelector' -Absent
+    Close-TestViewer
+    if (Get-ChildItem -LiteralPath $folder -Force) { throw 'Cancelled export committed after dialog recovery' }
+    if ((Get-FileHash -LiteralPath $large).Hash -ne $before) { throw 'Cancellation changed the source' }
+    Write-Output 'Verified JPEG XL progress, cancellation, dialog recovery, cleanup and unchanged source'
+}
+
 $old = $env:HDR_VIEWER_SETTINGS_DIR
 $process = $null
 $root = Join-Path ([IO.Path]::GetTempPath()) ('hdr-export-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $root
 try {
     $env:HDR_VIEWER_SETTINGS_DIR = $root
+    if ($CancellationOnly) {
+        Test-ExportCancellation
+        return
+    }
     $out = (New-Item -ItemType Directory -Path (Join-Path $root '输出')).FullName
     $source = Join-Path $root '样片.原图.jpg'
     Copy-Item -LiteralPath (Join-Path $Integration 'codecs\ultrahdr-Rgb.jpg') -Destination $source
@@ -151,9 +230,7 @@ try {
     Invoke-ViewerInput send-keys --via send-input --target '图片查看区' 'CTRL+S'
     Assert-ViewerText 'ExportTransferSelector'
     Assert-ViewerText 'ExportHlgPeakBox' -Absent
-    Save-TestImage PrimaryButton '浮点.exr' '样片.原图-single-layer-hdr.png' -Types @(
-        'PNG 16-bit HDR','TIFF float HDR','JPEG XR HDR','OpenEXR','JPEG XL HDR','AVIF HDR','HEIF/HEIC HDR'
-    ) -TypeIndex 3
+    Save-TestImage PrimaryButton '浮点.exr' '样片.原图-single-layer-hdr.png' -Types $singleTypes -TypeIndex 3
     Assert-ExrFrame "$out\浮点.exr"
     Assert-ViewerText 'CropSize Text "461 × 230 px"'
     Invoke-ViewerInput invoke CancelCropButton
@@ -183,6 +260,8 @@ try {
         throw 'SDR Ctrl+S changed file contents'
     }
     Write-Output 'Verified direct byte-identical SDR Save As'
+    Close-TestViewer
+    Test-ExportCancellation
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $old
     Close-TestViewer

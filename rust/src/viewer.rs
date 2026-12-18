@@ -81,7 +81,7 @@ pub enum Action {
     Tab(usize),
     Fullscreen,
     Escape,
-    Filmstrip,
+    Filmstrip(Option<bool>),
     Mode(Option<usize>),
     Headroom(Option<usize>),
     Target(Option<f32>),
@@ -376,11 +376,12 @@ impl Viewer {
         self.load_strip(ctx);
     }
 
+    fn can_toggle_strip(&self) -> bool {
+        self.current.is_some() && self.crop.is_none() && self.strip.album.paths.len() > 1
+    }
+
     fn strip_visible(&self) -> bool {
-        self.crop.is_none()
-            && !self.chrome.fullscreen()
-            && self.controls.prefs.filmstrip
-            && self.strip.album.paths.len() > 1
+        self.can_toggle_strip() && !self.chrome.fullscreen() && self.controls.prefs.filmstrip
     }
 
     fn load_strip(&mut self, ctx: &ComponentContext<Self>) {
@@ -539,6 +540,22 @@ impl Viewer {
     }
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        // The export overlay owns interaction until the temporary file is closed.
+        // Keep window, display and background completion events flowing.
+        if self.file_actions.exporting()
+            && !matches!(message, Message::Action(Action::Refresh))
+            && matches!(
+                message,
+                Message::Action(_)
+                    | Message::Selected(_)
+                    | Message::Crop(_)
+                    | Message::Drag(_)
+                    | Message::ZoomSliderStep(_)
+                    | Message::PeakSliderStep(_)
+            )
+        {
+            return Ok(());
+        }
         match message {
             // Read the current value on dispatch so key repeats accumulate.
             Message::ZoomSliderStep(delta) => {
@@ -1032,8 +1049,12 @@ impl Viewer {
                 let previous = self.controls;
                 let mode = self.mode();
                 match action {
-                    Action::Filmstrip => {
-                        self.controls.prefs.filmstrip = !previous.prefs.filmstrip;
+                    Action::Filmstrip(checked) => {
+                        let show = checked.unwrap_or(!previous.prefs.filmstrip);
+                        if show == previous.prefs.filmstrip {
+                            return Ok(());
+                        }
+                        self.controls.prefs.filmstrip = show;
                         if self.strip_visible() {
                             let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
                             self.strip.select(self.strip.album.clone(), preview, true);
@@ -1158,7 +1179,9 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
         (VirtualKey(0x20), InputModifiers::NONE) if !info.status.was_down => {
             Some(Action::PlayMotion)
         }
-        (VirtualKey::B, InputModifiers::NONE) if !info.status.was_down => Some(Action::Filmstrip),
+        (VirtualKey::B, InputModifiers::NONE) if !info.status.was_down => {
+            Some(Action::Filmstrip(None))
+        }
         (VirtualKey::I, InputModifiers::NONE) if !info.status.was_down => Some(Action::Inspector),
         (VirtualKey::G, InputModifiers::NONE) if !info.status.was_down => Some(Action::GainMode),
         (VirtualKey::O, InputModifiers::CONTROL) if !info.status.was_down => Some(Action::Open),
@@ -1468,6 +1491,7 @@ impl Component for Viewer {
                 content.push(self.toolbar(ctx));
             }
         }
+        content.extend(self.export_overlay(ctx));
         let key_sender = ctx.sender();
         let modal = self.file_actions.modal_guard.clone();
         let pending = self.pending_key.clone();

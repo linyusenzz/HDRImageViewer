@@ -35,6 +35,21 @@ try {
         Start-TestViewer $picture.FullName
         Start-Sleep -Milliseconds 1650
         $process.Refresh()
+        try {
+            Invoke-ViewerInput hover ImageStatusText --dwell-time 880
+            $info = winapp ui inspect -a $process.Id --depth 15 | Out-String -Width 900
+            $info | Set-Content -LiteralPath (Join-Path $root.FullName "$build-status.txt")
+            $info = $info -replace '\s+', ' '
+            if ($LASTEXITCODE -or $info -notmatch 'FilmstripToggleButton Button "显示或隐藏缩略图 \(B\)" \[on\] \([^)]+\) \[disabled\]') {
+                throw "Wrong single-image filmstrip toggle state in $build"
+            }
+            if (!$info.Contains('ToolTip "日出 照片 20261218.png↵SingleLayerHdr↵')) {
+                throw "Missing image name or classification in $build status tooltip"
+            }
+            Write-Output "Verified $build filmstrip toggle and image status tooltip"
+        } finally {
+            Invoke-ViewerInput hover OpenImageButton --dwell-time 50
+        }
         $dpi = [ProbeSize]::GetDpiForWindow($process.MainWindowHandle)
         foreach ($width in $widths) {
             $height = if ($width -eq 360) { 255 } else { 570 }

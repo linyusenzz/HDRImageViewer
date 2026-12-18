@@ -25,7 +25,7 @@ function Select-TestFileType([long]$Picker,[string[]]$Types,[int]$TypeIndex) {
 }
 
 # Scope the file name and Save action to the test viewer's own picker.
-function Save-TestImage([string]$Button,[string]$Name,[string]$SuggestedName,[string[]]$Types,[int]$TypeIndex = 0) {
+function Save-TestImage([string]$Button,[string]$Name,[string]$SuggestedName,[string[]]$Types,[int]$TypeIndex = 0,[switch]$NoWait) {
     $picker = $null
     $dest = Join-Path $out $Name
     if (Test-Path -LiteralPath $dest) { throw "File already exists $dest" }
@@ -75,6 +75,7 @@ function Save-TestImage([string]$Button,[string]$Name,[string]$SuggestedName,[st
             ForEach-Object { ConvertFrom-Json -InputObject $_.Groups[1].Value }
         if ($dest -notin $values) { throw "Could not verify the Save As path $dest" }
         Invoke-ViewerInput invoke '保存(S)' --type Button -w $picker
+        if ($NoWait) { return }
         $deadline = [datetime]::UtcNow.AddSeconds(8)
         do {
             Start-Sleep -Milliseconds 150

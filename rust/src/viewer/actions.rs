@@ -1,3 +1,4 @@
+mod export;
 use super::*;
 use crate::{
     files::actions as file,
@@ -32,8 +33,11 @@ pub enum Update {
         Option<[u32; 4]>,
         Result<Option<file::Destination>, String>,
     ),
-    Copied(Result<file::CopyData, String>),
+    Copied(file::ClipboardWrite, Result<file::CopyData, String>),
+    RetryCopy(file::ClipboardWrite, file::CopyData, Option<PathBuf>),
     Deleted(Key, Result<(), String>),
+    Prepare(Key, Option<[u32; 4]>, file::Destination),
+    CancelExport,
     Saved(Option<Key>, Result<(), String>),
     ClearNotice,
     FinishClose,
@@ -45,7 +49,9 @@ pub(super) struct FileActions {
     pub(super) modal_guard: std::rc::Rc<std::cell::Cell<bool>>,
     closing: Option<ComponentTimer>,
     busy: bool,
+    progress: Option<export::Progress>,
     stream: Option<InMemoryRandomAccessStream>,
+    copy_retry: Option<ComponentTimer>,
     pub notice: Option<String>,
     crop: ExportOptions,
     save: ExportOptions,
@@ -55,6 +61,51 @@ pub(super) struct FileActions {
 }
 
 impl FileActions {
+    fn begin_copy(&mut self) -> file::ClipboardWrite {
+        // Dropping a Reactor timer cancels even an already queued delivery.
+        self.copy_retry = None;
+        file::ClipboardWrite::begin()
+    }
+
+    fn publish(
+        &mut self,
+        ctx: &ComponentContext<Viewer>,
+        mut write: file::ClipboardWrite,
+        copy: file::CopyData,
+        path: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.copy_retry = None;
+        let result = write.publish(&copy.package);
+        if write.content_set() {
+            // Even when Flush fails, the installed package can still refer
+            // to its in-memory image until a subsequent copy replaces it.
+            self.stream = copy.stream.clone();
+        }
+        match result {
+            Ok(file::Publication::Superseded) => {}
+            Ok(file::Publication::Retry(delay)) => {
+                self.copy_retry = Some(
+                    ctx.set_timeout(delay, Message::File(Update::RetryCopy(write, copy, path))),
+                );
+            }
+            Ok(file::Publication::Done) => self.notify(
+                ctx,
+                if path.is_some() {
+                    tr!(PathCopied)
+                } else {
+                    tr!(ImageCopied)
+                },
+            ),
+            Err(error) => {
+                return Err(match path {
+                    Some(path) => tr!(StatusCopyPathFailedFormat, path.display(), error),
+                    None => format!("{} · {error}", tr!(ClipboardError)),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn weight(&self) -> Option<f32> {
         self.manual_weight.then_some(self.weight_percent)
     }
@@ -64,6 +115,10 @@ impl FileActions {
             Some(ctx.set_timeout(Duration::from_secs(2), Message::File(Update::ClearNotice)));
     }
     pub(super) fn close_with_window(&mut self, ctx: &ComponentContext<Viewer>) {
+        if let Some(progress) = self.progress.as_mut() {
+            progress.cancel(true);
+            return;
+        }
         if self.closing.is_some() {
             return;
         }
@@ -78,8 +133,11 @@ impl FileActions {
         self.busy
     }
 
+    pub(super) fn exporting(&self) -> bool {
+        self.progress.is_some()
+    }
     pub fn modal(&self) -> bool {
-        self.dialog.is_some()
+        self.dialog.is_some() || self.exporting()
     }
 }
 
@@ -468,7 +526,7 @@ impl Viewer {
     }
     pub(super) fn file_dialog(&self, ctx: &ViewContext<Self>) -> ContentDialog {
         let dialog = ContentDialog::new()
-            .is_open(self.file_actions.modal() && self.file_actions.closing.is_none())
+            .is_open(self.file_actions.dialog.is_some() && self.file_actions.closing.is_none())
             .default_button(ContentDialogButton::Close)
             .close_button_text(tr!(CropCancel))
             .on_closed(ctx.callback(|result| Message::File(Update::Closed(result))));
@@ -530,13 +588,16 @@ impl Viewer {
             }
             Command::Info => return self.handle(Message::Action(Action::Inspector), ctx),
             Command::Path => {
-                file::copy_path(&key.path)
+                let write = self.file_actions.begin_copy();
+                let copy = file::path_package(&key.path)
                     .map_err(|e| tr!(StatusCopyPathFailedFormat, key.path.display(), e))?;
-                self.file_actions.notify(ctx, tr!(PathCopied));
+                self.file_actions
+                    .publish(ctx, write, copy, Some(key.path))?;
             }
             Command::Reveal => file::reveal(&key.path)
                 .map_err(|e| format!("{} · {e}", tr!(ContextMenuShowInExplorer)))?,
             Command::Copy => {
+                let write = self.file_actions.begin_copy();
                 // For common SDR files the original stream also preserves alpha.
                 let direct = !self.hdr
                     && key.path.extension().is_some_and(|s| {
@@ -558,6 +619,7 @@ impl Viewer {
                 self.file_actions.busy = true;
                 ctx.spawn_background(move |_| {
                     Message::File(Update::Copied(
+                        write,
                         file::image_package(&key.path, bitmap)
                             .map_err(|e| tr!(StatusCopyImageFailedFormat, key.path.display(), e)),
                     ))
@@ -668,66 +730,21 @@ impl Viewer {
                 let Some(dest) = result? else {
                     return Ok(());
                 };
-                if self.current.as_ref() != Some(&key)
-                    || self.loading
-                    || (rect.is_some() && self.crop.as_ref().map(|crop| crop.rect) != rect)
-                {
-                    return Err(tr!(FileChanged).into());
-                }
-                let image = if dest.format == Some(ExportFormat::Preserve) {
-                    if let Some(area) = rect {
-                        let crop = self
-                            .renderer
-                            .as_ref()
-                            .unwrap()
-                            .jpeg_crop(area)
-                            .map_err(|e| e.to_string())?;
-                        file::SaveData::Crop(crop)
-                    } else {
-                        file::SaveData::OriginalGainJpeg
-                    }
-                } else if let Some(format) = dest.format {
-                    let r = self.renderer.as_ref().unwrap();
-                    let strength = if rect.is_none() {
-                        r.save_reconstruction(
-                            format,
-                            self.controls,
-                            self.jpeg_gain(),
-                            self.file_actions.weight(),
-                        )
-                    } else {
-                        None
-                    };
-                    file::SaveData::Rendered(
-                        r.output_with_gain(rect, format, strength)
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    file::SaveData::Original
-                };
-                self.file_actions.busy = true;
-                ctx.spawn_background(move |_| {
-                    Message::File(Update::Saved(
-                        rect.map(|_| key.clone()),
-                        file::save(&key, dest, image),
-                    ))
-                });
+                self.start_export(ctx, key, rect, dest);
             }
-            Update::Saved(cropped, result) => {
-                self.file_actions.busy = false;
-                result.map_err(|e| format!("{} · {e}", tr!(ExportError)))?;
-                if cropped.is_some() && self.current == cropped && self.crop.is_some() {
-                    self.toggle_crop(ctx)?;
+            Update::Prepare(key, rect, dest) => self.prepare_export(ctx, key, rect, dest)?,
+            Update::CancelExport => {
+                if let Some(progress) = self.file_actions.progress.as_mut() {
+                    progress.cancel(false);
                 }
-                self.file_actions.notify(ctx, tr!(Saved));
             }
-            Update::Copied(result) => {
+            Update::Saved(cropped, result) => self.finish_export(ctx, cropped, result)?,
+            Update::Copied(write, result) => {
                 self.file_actions.busy = false;
-                let copy = result?;
-                file::publish(&copy.package)
-                    .map_err(|e| format!("{} · {e}", tr!(ClipboardError)))?;
-                self.file_actions.stream = copy.stream;
-                self.file_actions.notify(ctx, tr!(ImageCopied));
+                self.file_actions.publish(ctx, write, result?, None)?;
+            }
+            Update::RetryCopy(write, copy, path) => {
+                self.file_actions.publish(ctx, write, copy, path)?;
             }
             Update::Deleted(key, result) => {
                 self.file_actions.busy = false;

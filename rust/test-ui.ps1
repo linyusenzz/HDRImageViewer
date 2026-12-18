@@ -134,8 +134,10 @@ try {
     Assert-ViewerText 'GamutOverlayImage' -Absent
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x42'
     Assert-ViewerText 'ImageFilmstrip' -Absent
+    Assert-ViewerText 'FilmstripToggleButton Button "显示或隐藏缩略图 (B)" [off]'
     Invoke-ViewerInput invoke FilmstripToggleButton
     Assert-ViewerText 'ImageFilmstrip'
+    Assert-ViewerText 'FilmstripToggleButton Button "显示或隐藏缩略图 (B)" [on]'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x23'
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x24'

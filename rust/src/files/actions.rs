@@ -12,12 +12,17 @@ use std::{
     fs,
     io::{self, Write},
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 use windows::{
     ApplicationModel::DataTransfer::{Clipboard, DataPackage, DataPackageOperation},
     Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat},
     Storage::{IStorageItem, StorageDeleteOption, StorageFile, Streams::*},
-    Win32::{Foundation::E_INVALIDARG, System::WinRT::*, UI::Shell::*},
+    Win32::{
+        Foundation::E_INVALIDARG,
+        System::{DataExchange::GetClipboardSequenceNumber, WinRT::*},
+        UI::Shell::*,
+    },
     core::{Interface, Result as WinResult},
 };
 
@@ -44,16 +49,94 @@ pub fn reveal(path: &Path) -> WinResult<()> {
     }
 }
 
-pub fn publish(package: &DataPackage) -> WinResult<()> {
-    Clipboard::SetContent(package)?;
-    Clipboard::Flush()
+#[derive(Debug, PartialEq, Eq)]
+pub enum Publication {
+    Done,
+    Superseded,
+    Retry(Duration),
 }
 
-pub fn copy_path(path: &Path) -> WinResult<()> {
+fn clipboard_sequence() -> u32 {
+    // SAFETY: this reads the window station's sequence counter without opening
+    // the clipboard or retrieving its data.
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+pub struct ClipboardWrite {
+    sequence: u32,
+    retries: usize,
+    content_set: bool,
+}
+
+impl ClipboardWrite {
+    // Snapshot before background image encoding so a later copy in another
+    // application takes precedence even over our first deferred publication.
+    pub fn begin() -> Self {
+        Self {
+            sequence: clipboard_sequence(),
+            retries: 0,
+            content_set: false,
+        }
+    }
+
+    pub fn content_set(&self) -> bool {
+        self.content_set
+    }
+
+    pub fn publish(&mut self, package: &DataPackage) -> WinResult<Publication> {
+        self.attempt(
+            clipboard_sequence,
+            || Clipboard::SetContent(package),
+            Clipboard::Flush,
+        )
+    }
+
+    fn attempt(
+        &mut self,
+        sequence: impl Fn() -> u32,
+        set: impl FnOnce() -> WinResult<()>,
+        flush: impl FnOnce() -> WinResult<()>,
+    ) -> WinResult<Publication> {
+        if sequence() != self.sequence {
+            return Ok(Publication::Superseded);
+        }
+        // If Flush alone fails, retry just Flush. Replacing the clipboard a
+        // second time would create duplicate history entries.
+        let result = if self.content_set {
+            flush()
+        } else {
+            set().and_then(|()| {
+                self.content_set = true;
+                self.sequence = sequence();
+                flush()
+            })
+        };
+        match result {
+            Ok(()) => Ok(Publication::Done),
+            Err(error) => {
+                // Match HomePage.FileActions.cs. A zero sequence gives no
+                // reliable way to detect intervening writes during a retry.
+                let Some(&ms) = [50, 100].get(self.retries).filter(|_| self.sequence != 0) else {
+                    return Err(error);
+                };
+                self.retries += 1;
+                Ok(Publication::Retry(Duration::from_millis(ms)))
+            }
+        }
+    }
+}
+
+pub fn path_package(path: &Path) -> WinResult<CopyData> {
+    let mut quoted = OsString::from("\"");
+    quoted.push(path);
+    quoted.push("\"");
     let package = DataPackage::new()?;
     package.SetRequestedOperation(DataPackageOperation::Copy)?;
-    package.SetText(&HSTRING::from(path))?;
-    publish(&package)
+    package.SetText(&HSTRING::from(quoted.as_os_str()))?;
+    Ok(CopyData {
+        package,
+        stream: None,
+    })
 }
 
 fn encode(image: Bitmap) -> WinResult<InMemoryRandomAccessStream> {
@@ -421,24 +504,33 @@ impl From<Option<Bitmap>> for SaveData {
     }
 }
 
+#[cfg(test)]
 pub fn save(key: &Key, dest: Destination, image: impl Into<SaveData>) -> Result<(), String> {
-    save_inner(key, dest, image.into(), Commit::Replace)
+    save_cancellable(key, dest, image.into(), &|| false)
+}
+
+pub fn save_cancellable(
+    key: &Key,
+    dest: Destination,
+    image: SaveData,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    save_inner(key, dest, image, Commit::Replace(cancelled))
 }
 
 // The ordinary save picker confirms replacement. Batch files may never
 // replace a name, including one created while the encoder was working.
 enum Commit<'a> {
-    Replace,
+    Replace(&'a dyn Fn() -> bool),
     New(&'a dyn Fn() -> bool),
 }
 impl Commit<'_> {
     fn check(&self) -> io::Result<()> {
-        if let Self::New(cancelled) = self
-            && cancelled()
-        {
-            return Err(io::Error::other(tr!(BatchStateCanceled)));
+        match self {
+            Self::Replace(cancelled) if cancelled() => Err(io::Error::other(tr!(CancelWrite))),
+            Self::New(cancelled) if cancelled() => Err(io::Error::other(tr!(BatchStateCanceled))),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -452,6 +544,7 @@ impl Write for CheckedOutput<'_> {
         self.file.write(data)
     }
     fn flush(&mut self) -> io::Result<()> {
+        self.mode.check()?;
         self.file.flush()
     }
 }
@@ -520,11 +613,13 @@ fn save_inner(
         mode,
     };
     let result = (|| {
+        // Some native encoders produce a complete buffer before their first
+        // write. Check again here after opening the temporary file.
+        output.mode.check().map_err(|e| e.to_string())?;
         match image {
             SaveData::Crop(crop) => preserve::write(&mut output, &key.path, crop)?,
             SaveData::Rendered(data) => {
                 if data.format == ExportFormat::Exr {
-                    output.mode.check().map_err(|e| e.to_string())?;
                     crate::exr::encode(&temp, data.width, data.height, &data.pixels)?;
                 } else {
                     write_image(&mut output, data)?;
@@ -542,9 +637,11 @@ fn save_inner(
         output.file.sync_all().map_err(|e| e.to_string())?;
         drop(output.file);
         unchanged(key)?;
+        // The rename is the commit point. A successful rename wins over a
+        // late cancellation, even if the viewer has yet to receive the result.
         output.mode.check().map_err(|e| e.to_string())?;
         match output.mode {
-            Commit::Replace => fs::rename(&temp, &path).map_err(|e| e.to_string()),
+            Commit::Replace(_) => fs::rename(&temp, &path).map_err(|e| e.to_string()),
             // Same directory, without MOVEFILE_REPLACE_EXISTING.
             Commit::New(_) => unsafe {
                 windows::Win32::Storage::FileSystem::MoveFileW(
@@ -733,6 +830,85 @@ mod tests {
     }
 
     #[test]
+    fn single_save_cancellation_leaves_no_partial_file_or_replacement() -> Result<(), String> {
+        use std::{cell::Cell, os::windows::fs::OpenOptionsExt};
+
+        let dir = std::env::temp_dir().join(format!("hdr-cancel-save-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("原图.jpg");
+        let original = vec![0xab; 512 * 1024];
+        fs::write(&source, &original).unwrap();
+        let key = Key::read(source.clone())?;
+        let target = dir.join("副本.jpg");
+        let copy = || Destination {
+            path: target.clone(),
+            format: None,
+        };
+
+        assert!(save_cancellable(&key, copy(), SaveData::Original, &|| true).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Cancel a copy after the first bytes are written, and a rendered
+        // export only after its temporary file is closed, just before rename.
+        for after_close in [false, true] {
+            let (dest, image) = if after_close {
+                let format = ExportFormat::FloatTiff;
+                (
+                    Destination {
+                        path: dir.join("副本.tif"),
+                        format: Some(format),
+                    },
+                    SaveData::Rendered(Bitmap {
+                        width: 32,
+                        height: 8,
+                        format,
+                        pixels: vec![0; 32 * 8 * 16],
+                    }),
+                )
+            } else {
+                (copy(), SaveData::Original)
+            };
+            let path = dest.path.clone();
+            fs::write(&path, b"previous").unwrap();
+            let stopped = Cell::new(false);
+            let result = save_cancellable(&key, dest, image, &|| {
+                let mut options = fs::OpenOptions::new();
+                options.read(true);
+                if after_close {
+                    // An exclusive read can only succeed once the writer has
+                    // closed its handle. No timing assumptions or sleeps.
+                    options.share_mode(0);
+                }
+                let ready = fs::read_dir(&dir).unwrap().any(|entry| {
+                    let path = entry.unwrap().path();
+                    path.extension().is_some_and(|ext| ext == "tmp")
+                        && options
+                            .open(path)
+                            .is_ok_and(|file| file.metadata().unwrap().len() > 0)
+                });
+                stopped.set(ready);
+                ready
+            });
+            assert!(
+                result.is_err() && stopped.get(),
+                "{after_close}: {result:?}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"previous");
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+            fs::remove_file(path).unwrap();
+        }
+
+        fs::write(&target, b"previous").unwrap();
+        save_cancellable(&key, copy(), SaveData::Original, &|| false)?;
+        assert_eq!(fs::read(&target).unwrap(), original);
+        fs::remove_file(target).unwrap();
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn streams_sdr_png_larger_than_the_copy_buffer() -> Result<(), String> {
         let dir = std::env::temp_dir().join(format!("hdr-large-png-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -772,6 +948,100 @@ mod tests {
         fs::remove_file(source).unwrap();
         fs::remove_dir(dir).unwrap();
         Ok(())
+    }
+
+    #[test]
+    fn unpublished_clipboard_path_always_has_double_quotes() -> WinResult<()> {
+        let _apt = Apartment::enter()?;
+        for path in [
+            r"C:\照片\旅行 01.原片.jpg",
+            r"\\nas\图库\2.png",
+            r"C:\x.png",
+        ] {
+            let copy = path_package(Path::new(path))?;
+            let view = copy.package.GetView()?;
+            assert_eq!(view.RequestedOperation()?, DataPackageOperation::Copy);
+            assert_eq!(
+                view.GetTextAsync()?.join()?,
+                HSTRING::from(format!("\"{path}\""))
+            );
+            assert!(copy.stream.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_retries_are_bounded_and_skip_newer_writes() {
+        // Inject all clipboard operations, including the sequence counter.
+        let mut write = ClipboardWrite {
+            sequence: 41,
+            retries: 0,
+            content_set: false,
+        };
+        let busy = || Err(windows::Win32::Foundation::CLIPBRD_E_CANT_OPEN.into());
+        for delay in [50, 100] {
+            assert_eq!(
+                write.attempt(|| 41, busy, || unreachable!()).unwrap(),
+                Publication::Retry(Duration::from_millis(delay))
+            );
+        }
+        assert!(write.attempt(|| 41, busy, || unreachable!()).is_err());
+        assert_eq!(
+            write
+                .attempt(|| 42, || unreachable!(), || unreachable!())
+                .unwrap(),
+            Publication::Superseded
+        );
+        let mut unknown = ClipboardWrite {
+            sequence: 0,
+            retries: 0,
+            content_set: false,
+        };
+        assert!(unknown.attempt(|| 0, busy, || unreachable!()).is_err());
+    }
+
+    #[test]
+    fn clipboard_flush_retry_keeps_the_installed_package() {
+        for replaced in [false, true] {
+            let sequence = std::cell::Cell::new(7);
+            let mut write = ClipboardWrite {
+                sequence: 7,
+                retries: 0,
+                content_set: false,
+            };
+            let result = write.attempt(
+                || sequence.get(),
+                || {
+                    sequence.set(8);
+                    Ok(())
+                },
+                || Err(windows::Win32::Foundation::CLIPBRD_E_CANT_OPEN.into()),
+            );
+            assert_eq!(
+                result.unwrap(),
+                Publication::Retry(Duration::from_millis(50))
+            );
+            assert!(write.content_set());
+            if replaced {
+                sequence.set(9);
+            }
+            let result = write.attempt(
+                || sequence.get(),
+                || unreachable!(),
+                || {
+                    assert!(!replaced);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                result.unwrap(),
+                if replaced {
+                    Publication::Superseded
+                } else {
+                    Publication::Done
+                }
+            );
+        }
     }
 
     #[test]

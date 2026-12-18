@@ -380,6 +380,24 @@ impl Viewer {
             )
     }
 
+    fn status_tooltip(&self) -> Option<String> {
+        let name = self.current.as_ref()?.path.file_name()?.to_string_lossy();
+        // Match ImageWorkspaceViewModel.HdrKind (the descriptor enum name).
+        let kind = if self.has_gain {
+            "GainMap"
+        } else if self.hdr {
+            "SingleLayerHdr"
+        } else {
+            "StandardDynamicRange"
+        };
+        let status = self
+            .renderer
+            .as_ref()
+            .map(|r| r.render_status(self.zoom()))
+            .unwrap_or_else(|| tr!(WorkspaceWaiting).into());
+        Some(format!("{name}\n{kind}\n{status}"))
+    }
+
     pub(super) fn toolbar(&self, ctx: &ViewContext<Self>) -> View {
         let action = |a| ctx.callback(move |()| Message::Action(a));
         let n = self.strip.album.paths.len();
@@ -391,15 +409,22 @@ impl Viewer {
         let arrows = self.chrome.width >= 480.;
         let browsing = self.crop.is_none();
         let mut tools = vec![
-            icon("\u{e7aa}", tr!(StripShortcut), "FilmstripToggleButton")
-                .is_enabled(self.current.is_some() && browsing)
-                .style(if browsing && self.controls.prefs.filmstrip {
-                    ButtonStyle::Accent
-                } else {
-                    ButtonStyle::Subtle
-                })
-                .on_click(action(Action::Filmstrip))
-                .tooltip(tr!(StripShortcut)),
+            ToggleButton::new()
+                .automation_id("FilmstripToggleButton")
+                .automation_name(tr!(ViewerFilmstripToggle))
+                .width(32.)
+                .min_width(32.)
+                .height(32.)
+                .content(
+                    FontIcon::new()
+                        .margin(Thickness::xy(-8., 0.))
+                        .glyph("\u{e7aa}")
+                        .font_size(16.),
+                )
+                .is_enabled(self.can_toggle_strip())
+                .is_checked(self.controls.prefs.filmstrip)
+                .on_is_checked_changed(ctx.callback(|v| Message::Action(Action::Filmstrip(v))))
+                .tooltip(tr!(ViewerFilmstripToggle)),
         ];
         if arrows {
             tools.push(
@@ -434,16 +459,18 @@ impl Viewer {
         let middle = TextBlock::new()
             .grid_column(1)
             .automation_id("ImageStatusText")
-            .text(if self.chrome.width >= 640. {
-                self.status.as_str()
-            } else {
-                ""
-            })
             .margin(Thickness::xy(12., 0.))
             .font_size(12.)
             .opacity(0.8)
             .vertical_alignment(VerticalAlignment::Center)
             .text_trimming(TextTrimming::CharacterEllipsis);
+        let middle = if self.chrome.width >= 640.
+            && let Some(tip) = self.status_tooltip()
+        {
+            middle.text(&self.status).tooltip(tip)
+        } else {
+            middle.into()
+        };
         Border::new()
             .on_pointer_entered(ctx.callback(|_: PointerEventInfo| Message::ChromeHover(true)))
             .on_pointer_exited(ctx.callback(|_: PointerEventInfo| Message::ChromeHover(false)))
@@ -476,6 +503,45 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filmstrip_button_requires_neighbours_even_when_the_preference_is_on() {
+        let mut viewer = Viewer::default();
+        viewer.controls.prefs.filmstrip = true;
+        let key = Key::read(std::env::current_exe().unwrap()).unwrap();
+        viewer.strip.album.paths = [key.path.clone()].into();
+        viewer.current = Some(key.clone());
+        assert!(!viewer.can_toggle_strip());
+        assert!(!viewer.strip_visible());
+        viewer.strip.album.paths = [key.path, "next.png".into()].into();
+        assert!(viewer.can_toggle_strip());
+        assert!(viewer.strip_visible());
+        viewer.controls.prefs.filmstrip = false;
+        assert!(viewer.can_toggle_strip());
+        assert!(!viewer.strip_visible());
+    }
+
+    #[test]
+    fn status_tip_tracks_the_current_file_and_clears_after_deletion() {
+        let mut viewer = Viewer::default();
+        let mut key = Key::read(std::env::current_exe().unwrap()).unwrap();
+        for (name, hdr, gain, kind) in [
+            ("照片 {1}.png", false, false, "StandardDynamicRange"),
+            ("frame.jxl", true, false, "SingleLayerHdr"),
+            ("gain.jpg", true, true, "GainMap"),
+        ] {
+            key.path.set_file_name(name);
+            viewer.current = Some(key.clone());
+            viewer.hdr = hdr;
+            viewer.has_gain = gain;
+            assert_eq!(
+                viewer.status_tooltip().unwrap(),
+                format!("{name}\n{kind}\n{}", tr!(WorkspaceWaiting))
+            );
+        }
+        viewer.current = None;
+        assert!(viewer.status_tooltip().is_none());
+    }
 
     #[test]
     fn inspector_request_survives_resize_and_settings_but_not_restart() {
