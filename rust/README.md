@@ -2,7 +2,7 @@
 
 这一分支保留仓库根目录的 C# 1.0.50，独立运行的 Rust 查看器在 `rust/` 下。它使用 Windows Reactor 0.101.0、WinUI 3、D3D11 和 FP16 scRGB 交换链。[正式版功能对照](PARITY.md)列出当前已验证的能力、限制和待迁移项。
 
-[最新桌面实测](PARITY.md#裁剪手柄修正后的桌面复测)对比 1.0.50.0 与预览包 e5180222 的首帧、翻图、内存和显存。另见[裁剪菜单与手柄](PARITY.md#裁剪中的菜单和短边手柄)、[窄窗口详情开关](PARITY.md#窄窗口详情开关与分析说明)、[HEIF 解码与胶片栏](PARITY.md#heif-图像释放与-hdr-缩略图)。
+[最新桌面实测](PARITY.md#缩放与颜色修正后的桌面复测)对比 1.0.50.0 与预览包 0c1f8662 的首帧、翻图、内存和显存。另见[文件信息](PARITY.md#文件信息和窄窗口详情栏)、[主窗口拖放](PARITY.md#主窗口拖放与翻图)、[屏幕 HDR](PARITY.md#屏幕-hdr-信息与系统白点)、[高反差缩小](PARITY.md#高反差缩小与直接采样)、[增益图 JPEG 分段 ICC](PARITY.md#增益图-jpeg-的分段-icc)。
 
 ## 在 Windows x64 上运行
 
@@ -90,7 +90,7 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 
 1. 后台线程用 libheif 解码主图，由 `Plane` 独占解码结果，同时保留真实行跨度、位深和 NCLX 色彩信息。查看器的单边上限为 131,072 像素，单层解码像素上限为 1 GiB。各格式还受解码器限制。
 2. D3D11 从原生缓冲直接初始化不可变纹理。上传仍需 CPU 到 GPU 的传输。应用无需额外分配一份 CPU 全图和一份 CPU 预览图。纹理创建完成后即可释放原生图像。
-3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩放单层静态图片时，优先在线性光下预乘透明度后滤波。放大时只转换可见块和滤波边界。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。支持的分块 HDR 图片在适应窗口时通过计算着色器按面积缩小。临时预览纹理预算为 64 MiB。大图超过预算又需要大幅缩小时，尝试按面积累加到较小的目标纹理，保留孤立高光。无法分配纹理或设备不支持时仍可回退到原有采样路径。详见[离屏对照](PARITY.md#离屏逐像素对照)。
+3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩放单层静态图片时，优先在线性光下预乘透明度后滤波。放大时只转换可见块和滤波边界。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。支持的分块 HDR 图片在适应窗口时优先通过计算着色器按面积缩小。计算着色器或所需的无序访问视图不可用时，尝试使用 FP32 像素着色器按相同权重累加。直接滤波在平均之后应用 HLG 系统伽马和显示曲线。临时预览纹理预算为 64 MiB。大图超过预算又需要大幅缩小时，尝试按面积累加到较小的目标纹理，保留孤立高光。无法分配纹理或设备不支持时仍可回退到原有采样路径。详见[离屏对照](PARITY.md#离屏逐像素对照)。
 4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息并保留 16 位样本。整数 PNG 预览与正式版一致，PQ 和 HLG 使用各自的传递函数，其余已识别的 cICP 标记使用 SDR 曲线。批量输出浮点格式时，标为线性光的 PNG 可保留负值和超白。浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
 5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
 6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。[备用色域字段省略时](PARITY.md#jpeg-xl-增益图的备用色域)保留增益图并沿用正式版的 Display P3 默认值。同时支持[独立压缩的备用 ICC](PARITY.md#独立压缩的备用-icc)，按文件声明的色域重建。Radiance RGBE / XYZE 由 Rust 解码。
@@ -170,6 +170,10 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。用 `-Viewer` 指向预览包的 `HdrImageViewer.exe`。本机预览包的两次预取调用均通过，直接运行 Cargo 输出的 `hdr-image-viewer.exe` 仍观察过说明自动收起。输出表中的 `FirstVisibleMs`、`FirstMissingAfterOpenMs` 记录从调用开始到第一次检测到打开、首次检测到随后关闭的时间，单位为毫秒。
 
 [裁剪菜单测试](test-crop-menu.ps1)和[详情开关测试](test-inspector-toggle.ps1)均使用 `-Official` 指向 1.0.50.0 主程序、`-Integration` 指向集成测试样片目录、`-Viewer` 指向解压后的 `HdrImageViewer.exe`。请在无遮挡的简体中文桌面上分别运行，脚本会激活窗口并操作鼠标。裁剪测试操作独立图片副本，检查打开其他页面、批量导出和重载后的手柄坐标。开关测试在宽、窄窗口间切换，核对标题栏和「更多选项」内的原生开关与实际详情栏状态。
+
+[文件信息快捷键](test-info-command.ps1)和[主窗口拖放](test-drop.ps1)也使用上述三个路径参数和独立设置目录。快捷键测试默认对照 420 和 1320 DIP，加 `-Fullscreen` 测全屏和退出后的状态。拖放测试会在当前查看器上方创建临时按钮，移动鼠标并按下、释放左键。请在测试过程中保持桌面空闲。默认按正式版、Rust 顺序各运行一次，`-RustFirst` 反转顺序，`-ImagesOnly` 改用纯图片列表。脚本保留 CSV 实测数据，不写入剪贴板。
+
+单独验证窗口高级颜色订阅可运行 `cargo +1.100.1 test --manifest-path rust/Cargo.toml --release --locked --features reference-tests display::advanced::window_color_subscription -- --ignored --nocapture --test-threads=1`。该项短暂打开 WinUI 窗口，连续两次读取高级颜色信息并检查处理程序解除订阅后的释放情况。整个过程只读取系统显示配置。
 
 可加 `-FirstProbeDelayMs 1200` 在打开操作返回后等待 1.2 秒才开始查询自动化树。随后仍观察约 1.15 秒。等待期间出现又消失的弹窗不会被记录，`Observed=False` 只能说明查询时未找到。默认延迟为 0 毫秒。
 

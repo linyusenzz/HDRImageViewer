@@ -1,0 +1,3 @@
+"Build","Step","Input","CurrentFile","Position","Status","Matched"
+"Rust","initial","z.png | album.jpg | a.png","m.png","2 / 3","PNG · 20 × 10 · 0.1 KB","True"
+"Rust","dropped","z.png | album.jpg | a.png","z.png","1 / 3","PNG PQ · 640 × 320 · 1.1 MB","False"
