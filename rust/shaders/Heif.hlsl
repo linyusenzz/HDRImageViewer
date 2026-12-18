@@ -1,7 +1,8 @@
 // Reuse the viewer's transfer functions, gamut transforms and filtering.
 #include "Storage.hlsl"
 
-// Keep scene-linear half-float highlights and negative gamut components.
+// Export.hlsl reads native codes at 1:1 and decodes the transfer itself
+// except for narrow RGB. Keep this separate from preview filtering.
 float4 DecodeStorage(float4 rgba)
 {
     float4 decoded = 0.0;
@@ -38,9 +39,9 @@ float4 AreaSample(float2 uv, float2 dimensions, float2 footprint)
             float2 a = max(start, lower);
             float2 b = min(end, lower + stepSize);
             int2 texel = int2((a + b) * 0.5f);
-            float4 sample = DecodeStorage(PrimaryTexture.Load(int3(texel, 0)));
+            float4 sample = LinearStorage(SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0))));
             float2 size = max(b - a, 0.0f);
-            accum += float4(DecodeBaseImageSample(sample.rgb), 1.0f) * (sample.a * size.x * size.y);
+            accum += float4(sample.rgb, 1.0f) * (sample.a * size.x * size.y);
         }
     }
     float2 area = end - start;
@@ -58,16 +59,19 @@ float4 HeifPSMain(VertexOutput input) : SV_TARGET
     PrimaryTexture.GetDimensions(width, height);
     float2 dimensions = float2(width, height);
     float2 footprint = (abs(dx) + abs(dy)) * dimensions;
+    float4 rgba;
     [branch]
     if (max(footprint.x, footprint.y) > 1.001f)
     {
-        float4 averaged = AreaSample(fit.xy, dimensions, footprint);
-        return ApplyViewerTools(averaged.rgb, averaged.a, input.TexCoord, input.Position.xy);
+        rgba = AreaSample(fit.xy, dimensions, footprint);
     }
-    float4 rgba = SampleTextureFiltered(PrimaryTexture, fit.xy, dx, dy, true);
+    else
+    {
+        float4 sample = SampleTextureFiltered(PrimaryTexture, fit.xy, dx, dy, true);
+        rgba = LinearStorage(SanitizeFinite4(sample));
+    }
 
-    // libheif stores 10/12-bit samples in the low bits of 16-bit words.
-    // UNORM divides by 65535. Normalize to the actual code range on the GPU.
-    rgba = DecodeStorage(rgba);
+    // As in the mip and wide passes, apply HLG system gamma and the display
+    // curve once to the filtered light, after removing the coverage weight.
     return ApplyViewerTools(DecodeBaseImageSample(rgba.rgb), rgba.a, input.TexCoord, input.Position.xy);
 }

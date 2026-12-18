@@ -278,6 +278,69 @@ mod tests {
     }
 
     #[test]
+    fn direct_filter_applies_hlg_gamma_after_averaging_strips() {
+        // At 10% the fit pass integrates with WideCS. The left half of the
+        // same view at manual 10% has a 10x10 direct footprint. Keep canvas
+        // coordinates identical for the transparent checkerboard and dither.
+        let mut r = Renderer::new(2000, 1).unwrap();
+        r.controls.prefs.mode = Mode::Alternate;
+        r.controls.display.white = 1.;
+        r.controls.display.peak = 12.5;
+        for (full_range, black, white, alpha) in
+            [(1, 0, u16::MAX, u16::MAX), (0, 16 * 256, 235 * 256, 32768)]
+        {
+            r.resize(2000, 1).unwrap();
+            r.load(&Image {
+                width: 20_000,
+                height: 10,
+                pixels: Pixels::Encoded16(
+                    [black, black, black, alpha, white, white, white, u16::MAX].repeat(100_000),
+                    Color::png([9, 18, 0, full_range]),
+                ),
+            })
+            .unwrap();
+            let fit = readback(&r).unwrap();
+            r.resize(1000, 1).unwrap();
+            r.set_pan((0.5, 0.));
+            let direct = readback_at(&r, 2.).unwrap();
+            for (x, (a, b)) in direct.iter().zip(&fit).enumerate() {
+                let (actual, expected) = (samples::half(a[0]), samples::half(b[0]));
+                assert!(
+                    (actual - expected).abs() < 0.012,
+                    "range {full_range} x={x}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_filter_tone_maps_the_filtered_light_for_sdr() {
+        // Odd width precludes half-resolution conversion and the full mip
+        // chain exceeds the budget. Alternating 1280-nit and black rows
+        // should yield the same scene light at both 4:1 and 32:1.
+        let mut r = Renderer::new(96, 65).unwrap();
+        r.controls.prefs.mode = Mode::Sdr;
+        r.controls.display.white = 2.;
+        r.controls.display.peak = 8.;
+        let mut pair = [0x4c00, 0x4c00, 0x4c00, 0x3c00].repeat(3073);
+        pair.extend([0, 0, 0, 0x3c00].repeat(3073));
+        r.load(&Image {
+            width: 3073,
+            height: 2080,
+            pixels: Pixels::Half(pair.repeat(1040), 0.),
+        })
+        .unwrap();
+        let expected = samples::half(readback(&r).unwrap()[0][0]);
+        r.resize(768, 520).unwrap();
+        let frame = readback(&r).unwrap();
+        assert!(r.linear.cached.borrow().is_none());
+        for p in frame {
+            let actual = samples::half(p[0]);
+            assert!((actual - expected).abs() < 0.005, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
     fn pq_reduction_filters_light_before_mapping_and_invalidates_on_select() {
         let mut r = Renderer::new(16, 16).unwrap();
         r.controls.prefs.mode = Mode::Alternate;

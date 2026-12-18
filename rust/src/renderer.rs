@@ -144,7 +144,7 @@ impl Texture {
         };
         let multiplier = self.encoding.multiplier();
         let narrow = self.encoding.narrow_scale();
-        // Narrow codes are linearized with their sign in DecodeStorage.
+        // Narrow codes are linearized with their sign in LinearStorage.
         let linear = if narrow == 0. && matches!(self.encoding, Encoding::Unorm { .. }) {
             0.0
         } else {
@@ -1171,6 +1171,11 @@ impl Renderer {
                 }
                 if let Some(pass) = &scene.export {
                     pass.configure(&mut constants, texture);
+                } else if !texture.has_gain() {
+                    // Even the direct HeifPSMain path now decodes the transfer
+                    // before display mapping. Gain planes and exports have
+                    // independent rules for interpreting the source codes.
+                    constants.orientation[1] = 1.;
                 }
                 constants.viewer_tools[..3].copy_from_slice(&[
                     start,
