@@ -116,7 +116,6 @@ impl Viewer {
                 2 => "GamutToolsPanel",
                 _ => "InspectorScroll",
             })
-            .grid_row(1)
             .margin(Thickness::new(0., 16., 0., 0.))
             .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
             .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
@@ -126,6 +125,10 @@ impl Viewer {
                     .spacing(if self.tab == 0 { 12. } else { 16. })
                     .children(items),
             );
+        let body = self
+            .panels
+            .tab
+            .apply(Border::new().grid_row(1).content(scroll), 12.);
         let level = self.panels.inspector_level();
         Border::new()
             .opacity(level)
@@ -149,7 +152,7 @@ impl Viewer {
             .content(
                 Grid::new()
                     .rows([GridLength::Auto, GridLength::STAR])
-                    .children((header, scroll)),
+                    .children((header, body)),
             )
             .into()
     }

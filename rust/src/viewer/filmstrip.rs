@@ -251,7 +251,7 @@ impl Strip {
         }));
     }
 
-    pub fn view(&self, ctx: &ViewContext<Viewer>) -> View {
+    pub fn view(&self, ctx: &ViewContext<Viewer>, entrance: super::panels::Entrance) -> View {
         let count = self.album.paths.len();
         let total = self.left(count);
         let m = self.metrics;
@@ -318,11 +318,10 @@ impl Strip {
             "after",
             Border::new().width((total - self.left(last)).max(0.)),
         ));
-        ScrollView::new()
+        let strip = ScrollView::new()
             .element_ref(&self.scroll)
             .automation_id("ImageFilmstrip")
             .automation_name(tr!(Strip))
-            .grid_row(1)
             .height(64.)
             .margin(Thickness::xy(16., 8.))
             .max_width(total.max(1.))
@@ -334,7 +333,9 @@ impl Strip {
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
                     .keyed_children(items),
-            )
+            );
+        entrance
+            .apply(Border::new().grid_row(1).content(strip), 12.)
             .into()
     }
 }

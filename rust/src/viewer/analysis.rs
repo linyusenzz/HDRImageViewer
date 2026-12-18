@@ -999,43 +999,47 @@ impl Viewer {
             .tooltip(tr!(AnalysisSplitScreenToolTip)),
         );
         if let Some(v) = t.split {
-            items.push(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        caption(format!(
-                            "SDR {:.0}% · HDR {:.0}%",
-                            v * 100.,
-                            100. - v * 100.
-                        ))
-                        .automation_id("ComparisonPositionText")
-                        .vertical_alignment(VerticalAlignment::Center),
-                        Button::new()
-                            .style(ButtonStyle::Subtle)
-                            .grid_column(1)
-                            .content(tr!(AnalysisCenterComparison_Content))
-                            .automation_id("CenterComparisonButton")
-                            .on_click(ctx.callback(|()| Message::Tools(Update::Position(0.5)))),
+            let position = Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((
+                    caption(format!(
+                        "SDR {:.0}% · HDR {:.0}%",
+                        v * 100.,
+                        100. - v * 100.
                     ))
-                    .into(),
+                    .automation_id("ComparisonPositionText")
+                    .vertical_alignment(VerticalAlignment::Center),
+                    Button::new()
+                        .style(ButtonStyle::Subtle)
+                        .grid_column(1)
+                        .content(tr!(AnalysisCenterComparison_Content))
+                        .automation_id("CenterComparisonButton")
+                        .on_click(ctx.callback(|()| Message::Tools(Update::Position(0.5)))),
+                ));
+            let slider = self.shortcut_scope(
+                FocusKind::Adjust,
+                Slider::new()
+                    .automation_id("ComparisonSlider")
+                    .automation_name(tr!(AnalysisComparisonSlider))
+                    .minimum(0.)
+                    .maximum(100.)
+                    .value((v * 100.) as f64)
+                    .step_frequency(1.)
+                    .on_value_changed(
+                        ctx.callback(|v: f64| Message::Tools(Update::Position(v as f32 / 100.))),
+                    ),
             );
+            let controls = StackPanel::new().spacing(4.).children((position, slider));
             items.push(
-                self.shortcut_scope(
-                    FocusKind::Adjust,
-                    Slider::new()
-                        .automation_id("ComparisonSlider")
-                        .automation_name(tr!(AnalysisComparisonSlider))
-                        .minimum(0.)
-                        .maximum(100.)
-                        .value((v * 100.) as f64)
-                        .step_frequency(1.)
-                        .on_value_changed(
-                            ctx.callback(|v: f64| {
-                                Message::Tools(Update::Position(v as f32 / 100.))
-                            }),
-                        ),
-                )
-                .into(),
+                self.panels
+                    .comparison
+                    .apply(
+                        Border::new()
+                            .automation_id("ComparisonControls")
+                            .content(controls),
+                        8.,
+                    )
+                    .into(),
             );
         }
         let sample = match &t.probe {

@@ -366,6 +366,7 @@ impl Crop {
                         actions,
                     )),
             );
+        let panel = viewer.panels.crop.apply(panel, 16.);
         if wide {
             panel
                 .grid_column(1)

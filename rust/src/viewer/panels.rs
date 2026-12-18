@@ -4,6 +4,7 @@ use super::*;
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(8);
+const ENTRANCE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy)]
 struct Slide {
@@ -36,9 +37,53 @@ impl Slide {
     }
 }
 
+// VisibilityMotion.cs only animates newly shown content. Remove the outgoing
+// controls at once so they cannot cover the next page or intercept its input.
+#[derive(Default, Clone, Copy)]
+pub(super) struct Entrance(Option<Instant>);
+
+impl Entrance {
+    fn sync(&mut self, visible: bool, entering: bool, now: Instant) {
+        if visible && entering {
+            self.0 = Some(now);
+        } else if !visible
+            || self
+                .0
+                .is_some_and(|start| now.duration_since(start) >= ENTRANCE)
+        {
+            self.0 = None;
+        }
+    }
+
+    fn active(self) -> bool {
+        self.0.is_some()
+    }
+
+    fn level(self, now: Instant) -> f64 {
+        let Some(start) = self.0 else {
+            return 1.;
+        };
+        // The cubic Bézier with control points (0,0) and (0,1) has x = u³.
+        let elapsed = now.duration_since(start).min(ENTRANCE);
+        let u = (elapsed.as_secs_f64() / ENTRANCE.as_secs_f64()).cbrt();
+        u * u * (3. - 2. * u)
+    }
+
+    pub(super) fn apply(self, element: Border, distance: f64) -> Border {
+        let level = self.level(Instant::now());
+        element
+            .opacity(level)
+            .translation(0., distance * (1. - level))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panels {
     inspector: Option<Slide>,
+    pub(super) tab: Entrance,
+    pub(super) filmstrip: Entrance,
+    pub(super) crop: Entrance,
+    pub(super) comparison: Entrance,
     toolbar: Option<Slide>,
     tick: Option<ComponentTimer>,
 }
@@ -48,6 +93,10 @@ pub(super) struct Layout {
     viewing: bool,
     wide: bool,
     inspector: bool,
+    tab: Option<usize>,
+    filmstrip: bool,
+    crop: bool,
+    comparison: bool,
     toolbar: bool,
     fullscreen: bool,
 }
@@ -83,7 +132,12 @@ impl Panels {
     }
 
     fn moving(&self) -> bool {
-        self.inspector.is_some() || self.toolbar.is_some()
+        self.inspector.is_some()
+            || self.toolbar.is_some()
+            || self.tab.active()
+            || self.filmstrip.active()
+            || self.crop.active()
+            || self.comparison.active()
     }
 
     fn sync(&mut self, old: Layout, new: Layout, animate: bool, now: Instant) {
@@ -91,7 +145,27 @@ impl Panels {
             *self = Self::default();
             return;
         }
+        self.filmstrip.sync(new.filmstrip, !old.filmstrip, now);
+        self.crop.sync(new.crop, !old.crop, now);
+        if old.crop || new.crop {
+            // Crop mode replaces the inspector and reserves its own layout.
+            // Its entrance must never keep the outgoing inspector mounted.
+            self.inspector = None;
+            self.toolbar = None;
+            self.tab = Entrance::default();
+            self.comparison = Entrance::default();
+            return;
+        }
         advance(&mut self.inspector, old.inspector, new.inspector, 180., now);
+        // Only animate a new selection inside an already visible inspector.
+        // Opening the parent and loading a different image have their own lifetimes.
+        let steady = self.inspector.is_none() && old.tab.is_some() && new.tab.is_some();
+        self.tab.sync(steady, old.tab != new.tab, now);
+        self.comparison.sync(
+            steady && old.tab == Some(1) && new.tab == Some(1) && new.comparison,
+            !old.comparison,
+            now,
+        );
         if new.fullscreen {
             advance(&mut self.toolbar, old.toolbar, new.toolbar, 160., now);
         } else {
@@ -114,10 +188,15 @@ impl Viewer {
     }
 
     pub(super) fn panel_layout(&self) -> Layout {
+        let inspector = self.inspector_visible();
         Layout {
-            viewing: self.page == Page::Image && self.crop.is_none() && !self.opening_at_launch,
+            viewing: self.page == Page::Image && !self.opening_at_launch,
             wide: self.chrome.wide(),
-            inspector: self.inspector_visible(),
+            inspector,
+            tab: (inspector && !self.loading).then_some(self.tab),
+            filmstrip: self.strip_visible(),
+            crop: self.crop.is_some(),
+            comparison: self.tools.split.is_some(),
             toolbar: self.toolbar_visible(),
             fullscreen: self.chrome.fullscreen(),
         }
@@ -148,13 +227,152 @@ mod tests {
         viewing: true,
         wide: true,
         inspector: true,
+        tab: Some(0),
+        filmstrip: false,
+        crop: false,
+        comparison: false,
         toolbar: true,
         fullscreen: false,
     };
     const HIDDEN: Layout = Layout {
         inspector: false,
+        tab: None,
         ..WIDE
     };
+
+    #[test]
+    fn crop_replaces_the_strip_without_replaying_the_inspector() {
+        let filmstrip = Layout {
+            filmstrip: true,
+            ..WIDE
+        };
+        let crop = Layout {
+            crop: true,
+            ..HIDDEN
+        };
+        let mut panels = Panels::default();
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        panels.sync(WIDE, filmstrip, true, start);
+        assert_eq!(panels.filmstrip.level(start), 0.);
+        panels.sync(filmstrip, crop, true, ms(80));
+        assert!(!panels.filmstrip.active() && !panels.inspector_moving());
+        panels.sync(crop, crop, true, ms(100));
+        assert!((panels.crop.level(ms(105)) - 0.5).abs() < 1e-12);
+        panels.sync(crop, filmstrip, true, ms(130));
+        assert!(!panels.crop.active() && !panels.inspector_moving());
+        assert_eq!(panels.filmstrip.level(ms(130)), 0.);
+        panels.sync(filmstrip, filmstrip, true, ms(330));
+        assert!(!panels.moving());
+        panels.sync(filmstrip, crop, false, ms(400));
+        assert!(!panels.moving());
+    }
+
+    #[test]
+    fn split_controls_only_enter_when_enabled_on_the_analysis_page() {
+        let analysis = Layout {
+            tab: Some(1),
+            ..WIDE
+        };
+        let split = Layout {
+            comparison: true,
+            ..analysis
+        };
+        let mut panels = Panels::default();
+        let t = Instant::now();
+        panels.sync(analysis, split, true, t);
+        assert_eq!(panels.comparison.level(t), 0.);
+        assert!(!panels.tab.active());
+        panels.sync(split, split, true, t + Duration::from_millis(25));
+        assert_eq!(panels.comparison.0, Some(t));
+        panels.sync(split, analysis, true, t + Duration::from_millis(70));
+        assert!(!panels.moving());
+        panels.sync(WIDE, split, true, t + Duration::from_millis(90));
+        assert!(panels.tab.active() && !panels.comparison.active());
+        panels.sync(split, split, false, t + Duration::from_millis(95));
+        assert!(!panels.moving());
+    }
+
+    #[test]
+    fn only_the_newest_tab_enters_and_refreshes_do_not_restart_it() {
+        let mut panels = Panels::default();
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut old = WIDE;
+        for (at, tab) in [(0, 1), (60, 2), (110, 0)] {
+            let new = Layout {
+                tab: Some(tab),
+                ..WIDE
+            };
+            panels.sync(old, new, true, ms(at));
+            assert!(panels.moving() && !panels.inspector_moving());
+            assert_eq!(panels.tab.level(ms(at)), 0.);
+            panels.sync(new, new, true, ms(at + 25));
+            // At t = 1/8 the Bézier parameter is 1/2 and so is the opacity.
+            assert!((panels.tab.level(ms(at + 25)) - 0.5).abs() < 1e-12);
+            old = new;
+        }
+        panels.sync(WIDE, WIDE, true, ms(309));
+        assert_eq!(panels.tab.0, Some(ms(110)));
+        panels.sync(WIDE, WIDE, true, ms(310));
+        assert_eq!(panels.tab.level(ms(310)), 1.);
+        assert!(!panels.moving());
+    }
+
+    #[test]
+    fn opening_or_reversing_the_inspector_never_stacks_two_entrances() {
+        let mut panels = Panels::default();
+        let analysis = Layout {
+            tab: Some(1),
+            ..WIDE
+        };
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        panels.sync(HIDDEN, analysis, true, start);
+        assert!(panels.inspector_moving() && !panels.tab.active());
+        panels.sync(analysis, WIDE, true, ms(50));
+        assert!(panels.inspector_moving() && !panels.tab.active());
+        panels.sync(WIDE, WIDE, true, ms(180));
+        panels.sync(WIDE, analysis, true, ms(190));
+        assert!(panels.tab.active());
+        panels.sync(analysis, HIDDEN, true, ms(200));
+        assert!(panels.inspector_moving() && !panels.tab.active());
+        panels.sync(HIDDEN, WIDE, true, ms(240));
+        assert!(panels.inspector_moving() && !panels.tab.active());
+    }
+
+    #[test]
+    fn initial_layout_image_changes_and_reduced_motion_do_not_replay_the_tab() {
+        let mut v = Viewer::default();
+        v.chrome.width = 1000.;
+        v.chrome.set_inspector(&mut v.controls.prefs, true);
+        v.opening_at_launch = true;
+        let opening = v.panel_layout();
+        v.opening_at_launch = false;
+        v.tab = 1;
+        let analysis = v.panel_layout();
+        let t = Instant::now();
+        v.panels.sync(opening, analysis, true, t);
+        assert!(!v.panels.moving());
+        v.panels.sync(WIDE, analysis, true, t);
+        v.loading = true;
+        let loading = v.panel_layout();
+        v.panels.sync(analysis, loading, true, t);
+        assert!(!v.panels.moving());
+        v.loading = false;
+        v.panels.sync(loading, v.panel_layout(), true, t);
+        assert!(!v.panels.moving());
+        v.chrome.width = 900.;
+        let overlay = v.panel_layout();
+        v.panels.sync(WIDE, overlay, true, t);
+        assert!(!v.panels.moving());
+        v.panels.sync(WIDE, analysis, false, t);
+        assert!(!v.panels.moving());
+        v.panels.sync(WIDE, analysis, true, t);
+        v.panels.sync(analysis, analysis, false, t);
+        assert!(!v.panels.moving());
+        assert_eq!(v.panels.tab.level(t), 1.);
+    }
 
     #[test]
     fn column_stays_until_the_last_exit_frame_and_reopens_from_its_current_pose() {

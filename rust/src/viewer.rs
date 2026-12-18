@@ -1565,7 +1565,10 @@ impl Component for Viewer {
                     content.push(keyed("divider", self.divider(ctx, position)));
                 }
                 if self.strip_visible() {
-                    content.push(keyed("filmstrip", self.strip.view(ctx)));
+                    content.push(keyed(
+                        "filmstrip",
+                        self.strip.view(ctx, self.panels.filmstrip),
+                    ));
                 }
             }
             if self.inspector_mounted() {
