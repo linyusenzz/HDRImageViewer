@@ -108,6 +108,12 @@ impl Controls {
             .clamp(100., 4000.)
     }
 
+    pub fn manual_stops(self) -> f32 {
+        (self.target() / (self.display.white.max(1.) * 80.))
+            .max(1.)
+            .log2()
+    }
+
     pub fn reference(self, apple: bool) -> f32 {
         if apple {
             self.display.white * 80.
@@ -226,6 +232,15 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_headroom_is_relative_to_display_white() {
+        let mut controls = Controls::default();
+        controls.display.white = 4.;
+        controls.peak_nits = Some(1280.);
+        assert_eq!(controls.manual_stops(), 2.);
+        controls.peak_nits = Some(200.);
+        assert_eq!(controls.manual_stops(), 0.);
+    }
     #[test]
     fn fallback_does_not_replace_preferred_mode() {
         let mode = Mode::Gain;

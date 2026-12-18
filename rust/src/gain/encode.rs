@@ -206,7 +206,9 @@ pub fn pack_jpeg(
         (api.uhdr_enc_set_gainmap_image)(enc, &mut second, &mut params).check()?;
     }
     let bytes = owner.finish()?;
-    let (actual, _, _) = super::jpeg_layout(std::io::Cursor::new(bytes)).ok_or(tr!(LostGain))?;
+    let (actual, _, _) =
+        super::jpeg_layout(std::io::Cursor::new(bytes), &mut super::Jpeg::default())
+            .ok_or(tr!(LostGain))?;
     let same = |a: f32, b: f32| (a - b).abs() < 0.0005;
     if actual.apple
         || actual.use_base != meta.use_base

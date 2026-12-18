@@ -38,7 +38,8 @@ impl Key {
         if matches!(limit, Some((_, true))) && !files::can_read_background(&self.path) {
             return Ok(None);
         }
-        let image = decode::load_with_scratch(&self.path, &device.scratch)?;
+        let mut origin = decode::Origin::default();
+        let image = decode::load_for_view(&self.path, &device.scratch, &mut origin)?;
         if cancelled() || Self::read(self.path.clone())? != *self {
             return Err(tr!(ChangedOrCancelled).into());
         }
@@ -46,6 +47,7 @@ impl Key {
             return Ok(None);
         }
         let mut prepared = device.submit(image)?;
+        prepared.set_origin(origin);
         prepared.enable_fit_cache(|| self.on_fixed_disk());
         Ok(Some(prepared))
     }

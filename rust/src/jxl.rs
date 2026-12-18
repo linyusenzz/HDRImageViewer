@@ -175,7 +175,11 @@ fn output_color(api: &Api, dec: &Owned, info: &Info) -> Color {
     }
 }
 
-fn decode_stream(bytes: &[u8], map: bool, scratch: &Scratch) -> Result<(Image, Color), String> {
+fn decode_stream(
+    bytes: &[u8],
+    map: bool,
+    scratch: &Scratch,
+) -> Result<(Image, Color, crate::decode::Origin), String> {
     let api = Api::get()?;
     let mut info = Info::default();
     let mut color = Color::default();
@@ -277,10 +281,25 @@ fn decode_stream(bytes: &[u8], map: bool, scratch: &Scratch) -> Result<(Image, C
             pixels: pixels.ok_or(tr!(JxlPixels))?,
         },
         color,
+        crate::decode::Origin::Jxl {
+            bits: info.bits,
+            alpha: info.alpha_bits,
+            intensity: info.intensity,
+            container: info.container != 0,
+        },
     ))
 }
 
+#[cfg(test)]
 pub fn decode(path: &Path, scratch: &Scratch) -> Result<Image, String> {
+    decode_for_view(path, scratch, &mut crate::decode::Origin::default())
+}
+
+pub fn decode_for_view(
+    path: &Path,
+    scratch: &Scratch,
+    origin: &mut crate::decode::Origin,
+) -> Result<Image, String> {
     const LIMIT: u64 = 512 << 20;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len();
@@ -291,11 +310,12 @@ pub fn decode(path: &Path, scratch: &Scratch) -> Result<Image, String> {
     file.take(LIMIT)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let (base, color) = decode_stream(&bytes, false, scratch)?;
+    let (base, color, source) = decode_stream(&bytes, false, scratch)?;
+    *origin = source;
     if color.transfer <= 1.0
         && let Some(payload) = gain::payload(&bytes)
         && let Some((mut meta, codes)) = gain::parse(&payload)
-        && let Ok((map, _)) = decode_stream(codes, true, scratch)
+        && let Ok((map, _, _)) = decode_stream(codes, true, scratch)
     {
         meta.base_gamut = color.gamut;
         meta.rec709 = color.transfer == 1.0;

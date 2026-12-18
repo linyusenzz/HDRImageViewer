@@ -124,15 +124,105 @@ impl Viewer {
             })
             .margin(Thickness::new(8., 8., 12., 8.))
             .padding(16.)
-            .background(self.panel_color())
+            .background(if self.light() {
+                Color::argb(253, 249, 251, 253)
+            } else {
+                self.panel_color()
+            })
             .corner_radius(8.)
-            .border_brush(self.ink(32))
+            .border_brush(self.ink(if self.light() { 55 } else { 32 }))
             .border_thickness(1.)
             .content(
                 Grid::new()
                     .rows([GridLength::Auto, GridLength::STAR])
                     .children((header, scroll)),
             )
+            .into()
+    }
+
+    fn diagnostics(&self, ctx: &ViewContext<Self>) -> View {
+        let mut fields = Vec::new();
+        if self.diagnostics_open {
+            let none = tr!(WorkspaceNone);
+            let still = self
+                .current
+                .as_ref()
+                .and_then(|_| self.renderer.as_ref()?.still());
+            let clip = self.live.clip.as_ref();
+            let video = clip.and_then(|v| v.video.as_ref());
+            let value =
+                |s: Option<String>| s.filter(|v| !v.is_empty()).unwrap_or_else(|| none.into());
+            let support = if still.is_some() {
+                format!("{} → {}", self.decoder, self.mode().label())
+            } else {
+                tr!(WorkspacePleaseSelectImage).into()
+            };
+            let signal = still
+                .map(|t| format!("{} / {}", t.signal().0, t.curve()))
+                .unwrap_or_else(|| tr!(WorkspaceGainMapNotProbed).into());
+            let path = self
+                .current
+                .as_ref()
+                .map(|key| key.path.to_string_lossy().into_owned());
+            for (label, text) in [
+                (tr!(InspectorLabelPath_Text), value(path)),
+                (tr!(InspectorLabelSupport_Text), support),
+                (tr!(InspectorLabelSignal_Text), signal),
+                (
+                    tr!(InspectorLabelLocation_Text),
+                    value(still.map(Texture::location)),
+                ),
+                (
+                    tr!(InspectorLabelMetadata_Text),
+                    value(still.map(Texture::gain_parameters)),
+                ),
+                (
+                    tr!(InspectorLabelContainer_Text),
+                    value(still.map(Texture::container)),
+                ),
+                (
+                    tr!(InspectorLabelLive_Text),
+                    value(clip.map(|c| c.source_label())),
+                ),
+                (
+                    tr!(InspectorLabelVideoHdr_Text),
+                    value(video.map(|v| v.signal())),
+                ),
+                (
+                    tr!(InspectorLabelVideo_Text),
+                    value(video.map(|v| v.format())),
+                ),
+            ] {
+                fields.push(field(label, &text));
+            }
+            let status = self
+                .renderer
+                .as_ref()
+                .filter(|_| still.is_some())
+                .map(|r| r.render_status(self.zoom()))
+                .unwrap_or_else(|| tr!(WorkspaceWaiting).into());
+            fields.push(
+                TextBox::new()
+                    .automation_id("RenderStatusTextBox")
+                    .automation_name(tr!(InspectorRenderStatus))
+                    .is_read_only(true)
+                    .accepts_return(true)
+                    .min_height(120.)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .background(Color::argb(0, 0, 0, 0))
+                    .text(status)
+                    .into(),
+            );
+        }
+        Expander::new()
+            .header(tr!(InspectorSectionDiagnostic_Header))
+            .automation_id("DiagnosticsExpander")
+            .automation_name(tr!(InspectorSectionDiagnostic_Header))
+            .is_expanded(self.diagnostics_open)
+            .on_is_expanded_changed(ctx.callback(Message::DiagnosticsExpanded))
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .horizontal_content_alignment(HorizontalAlignment::Stretch)
+            .content(StackPanel::new().spacing(8.).children(fields))
             .into()
     }
 
@@ -165,11 +255,16 @@ impl Viewer {
         } else {
             tr!(WorkspaceWaiting)
         };
-        let (gamut, curve) = if loaded {
-            self.signal
-        } else {
-            (tr!(WorkspaceUnknown), tr!(WorkspaceUnknown))
-        };
+        let still = self
+            .current
+            .as_ref()
+            .and_then(|_| self.renderer.as_ref()?.still());
+        let color = still
+            .map(Texture::color_description)
+            .unwrap_or_else(|| tr!(WorkspaceUnknown).into());
+        let curve = still
+            .map(Texture::curve)
+            .unwrap_or_else(|| tr!(WorkspaceUnknown).into());
         let summary = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .min_height(47.)
@@ -184,7 +279,7 @@ impl Viewer {
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1)
                     .foreground(if self.light() {
-                        Color::argb(255, 0, 91, 146)
+                        Color::argb(255, 0, 62, 146)
                     } else {
                         Color::argb(255, 145, 231, 255)
                     }),
@@ -196,11 +291,16 @@ impl Viewer {
                     .automation_id(id)
                     .automation_name(label)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .horizontal_content_alignment(if loaded {
-                        HorizontalAlignment::Stretch
-                    } else {
-                        HorizontalAlignment::Center
-                    })
+                    .horizontal_content_alignment(
+                        if matches!(
+                            id,
+                            "FileExpander" | "HdrInfoExpander" | "DisplayModeExpander"
+                        ) {
+                            HorizontalAlignment::Center
+                        } else {
+                            HorizontalAlignment::Stretch
+                        },
+                    )
                     .is_expanded(expanded)
                     .content(
                         StackPanel::new()
@@ -221,7 +321,8 @@ impl Viewer {
                         .margin(Thickness::new(0., 0., 0., 4.))
                         .font_size(20.)
                         .font_weight(FontWeight::SEMI_BOLD)
-                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .text_wrapping(TextWrapping::WrapWholeWords)
+                        .is_text_selection_enabled(true)
                         .tooltip(path.map(|p| p.to_string_lossy()).unwrap_or_default()),
                     field(tr!(InspectorLabelFormat_Text), format),
                     field(tr!(InspectorLabelDecoder_Text), decoder),
@@ -249,15 +350,11 @@ impl Viewer {
                 "HdrInfoExpander",
                 true,
                 {
-                    let mut fields = vec![
+                    vec![
                         field(tr!(InspectorLabelType_Text), kind),
-                        field(tr!(InspectorLabelCurve_Text), curve),
-                        field(tr!(InspectorLabelColor_Text), gamut),
-                    ];
-                    if loaded {
-                        fields.push(caption(&self.info).is_text_selection_enabled(true).into());
-                    }
-                    fields
+                        field(tr!(InspectorLabelCurve_Text), &curve),
+                        field(tr!(InspectorLabelColor_Text), &color),
+                    ]
                 },
             ),
         ];
@@ -283,131 +380,174 @@ impl Viewer {
             }
             details.push(group(tr!(Photo), "CompanionVideoExpander", true, info));
         }
-        let mut items = Vec::new();
-        if self.hdr || !loaded {
+        let mut items = vec![View::from(
+            ComboBox::new()
+                .automation_id("HdrPreviewModeSelector")
+                .automation_name(format!(
+                    "{} · {}",
+                    tr!(InspectorHdrDisplayMode),
+                    mode.label()
+                ))
+                .is_enabled(self.hdr || !loaded)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .items_source(
+                    [
+                        tr!(HdrPreviewModeSdr),
+                        tr!(HdrPreviewModeAdaptive),
+                        tr!(HdrPreviewModeAlternate),
+                        tr!(HdrPreviewModeGainMap),
+                    ]
+                    .into_iter()
+                    .take(if self.has_gain {
+                        4
+                    } else if self.hdr || !loaded {
+                        3
+                    } else {
+                        1
+                    }),
+                )
+                .selected_index(mode as usize)
+                .on_selection_changed(ctx.callback(|i| Message::Action(Action::Mode(i)))),
+        )];
+        if loaded && mode.uses_white() {
+            let reference = c.reference(self.apple);
+            let nits = c.white_nits.unwrap_or(reference);
+            let value = if c.white_nits.is_some() {
+                format!("{nits:.0} nits")
+            } else {
+                let prefix = if self.has_gain {
+                    tr!(SdrWhiteAuto)
+                } else {
+                    tr!(SdrWhiteAbsolute)
+                };
+                format!("{prefix} {nits:.0} nits")
+            };
             items.push(
-                ComboBox::new()
-                    .automation_id("DisplayModeSelector")
-                    .automation_name(format!(
-                        "{} · {}",
-                        tr!(InspectorSectionDisplayMode_Header),
-                        mode.label()
+                StackPanel::new()
+                    .spacing(8.)
+                    .children((
+                        TextBlock::new()
+                            .text(tr!(InspectorCustomWhiteNits))
+                            .automation_id("SdrWhiteHeaderLabel")
+                            .text_wrapping(TextWrapping::Wrap),
+                        Grid::new()
+                            .columns([GridLength::Auto, GridLength::STAR])
+                            .children((
+                                ToggleSwitch::new()
+                                    .automation_id("SdrWhiteOverrideToggle")
+                                    .automation_name(tr!(InspectorCustomWhiteNits))
+                                    .min_width(0.)
+                                    .is_on(c.white_nits.is_some())
+                                    .on_toggled(ctx.callback(move |on: bool| {
+                                        Message::Action(Action::White(
+                                            on.then_some(reference.clamp(80., 600.)),
+                                        ))
+                                    }))
+                                    .tooltip(tr!(InspectorCustomWhiteNitsToolTip)),
+                                TextBlock::new()
+                                    .grid_column(1)
+                                    .automation_id("SdrWhiteValueText")
+                                    .margin(Thickness::new(8., 0., 0., 0.))
+                                    .text_alignment(TextAlignment::Right)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .opacity(0.7)
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .text(value),
+                            )),
                     ))
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .items_source(
-                        Mode::ALL
-                            .into_iter()
-                            .take(if self.has_gain { 4 } else { 3 })
-                            .map(|choice| {
-                                if !loaded && choice == Mode::Adaptive {
-                                    tr!(HdrPreviewModeAdaptive)
-                                } else {
-                                    choice.label()
-                                }
-                            }),
-                    )
-                    .selected_index(mode as usize)
-                    .on_selection_changed(ctx.callback(|i| Message::Action(Action::Mode(i))))
                     .into(),
             );
-            if mode == Mode::Adaptive {
-                let selector = ComboBox::new();
-                let selector = if loaded {
-                    selector.header(tr!(PeakSource))
-                } else {
-                    selector
-                };
+            if c.white_nits.is_some() {
                 items.push(
-                    selector
-                        .automation_id("HdrHeadroomModeSelector")
-                        .automation_name(if loaded {
-                            tr!(PeakSource)
-                        } else {
-                            tr!(InspectorHeadroomSource)
-                        })
-                        .horizontal_alignment(HorizontalAlignment::Stretch)
-                        .items_source([
-                            tr!(HdrHeadroomSystemAuto),
-                            tr!(HdrHeadroomManualOverride),
-                            tr!(HdrHeadroomAblSimulation),
-                        ])
-                        .selected_index(c.headroom as usize)
-                        .on_selection_changed(
-                            ctx.callback(|i| Message::Action(Action::Headroom(i))),
+                    Slider::new()
+                        .automation_id("SdrWhiteSlider")
+                        .minimum(80.)
+                        .maximum(600.)
+                        .step_frequency(1.)
+                        .value(nits as f64)
+                        .automation_name(tr!(WhiteNits))
+                        .on_value_changed(
+                            ctx.callback(|v: f64| Message::Action(Action::White(Some(v as f32)))),
                         )
                         .into(),
                 );
-                if c.headroom == Headroom::Manual {
-                    items.push(
-                        StackPanel::new()
-                            .spacing(4.)
-                            .children((
-                                row(
-                                    tr!(InspectorTargetHeadroom),
-                                    format!("{:.0} {}", c.target(), tr!(Nits)),
-                                ),
-                                Slider::new()
-                                    .minimum(100.)
-                                    .maximum(4000.)
-                                    .step_frequency(10.)
-                                    .value(c.target() as f64)
-                                    .automation_name(tr!(TargetNits))
-                                    .on_value_changed(ctx.callback(|v: f64| {
-                                        Message::Action(Action::Target(Some(v as f32)))
-                                    })),
-                                Button::new()
-                                    .content(tr!(InspectorResetToPeak))
-                                    .automation_name(tr!(InspectorResetToPeak))
-                                    .on_click(
-                                        ctx.callback(|()| Message::Action(Action::Target(None))),
-                                    ),
-                            ))
-                            .into(),
-                    );
-                }
-                if c.headroom == Headroom::Abl {
-                    items.push(caption(tr!(AblHelp)).into());
-                }
             }
-            if loaded && mode.uses_white() {
-                let reference = c.reference(self.apple);
-                let nits = c.white_nits.unwrap_or(reference);
+        }
+        if mode == Mode::Adaptive {
+            items.push(
+                ComboBox::new()
+                    .automation_id("HdrHeadroomModeSelector")
+                    .automation_name(if loaded {
+                        tr!(PeakSource)
+                    } else {
+                        tr!(InspectorHeadroomSource)
+                    })
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .items_source([
+                        tr!(HdrHeadroomSystemAuto),
+                        tr!(HdrHeadroomManualOverride),
+                        tr!(HdrHeadroomAblSimulation),
+                    ])
+                    .selected_index(c.headroom as usize)
+                    .on_selection_changed(ctx.callback(|i| Message::Action(Action::Headroom(i))))
+                    .into(),
+            );
+            if c.headroom == Headroom::Manual {
+                let stops = format!("{:.2}", c.manual_stops());
                 items.push(
                     StackPanel::new()
-                        .spacing(4.)
+                        .spacing(6.)
                         .children((
-                            row(tr!(White), format!("{nits:.0} {}", tr!(Nits))),
-                            ToggleSwitch::new()
-                                .automation_name(tr!(InspectorCustomWhiteNits))
-                                .is_on(c.white_nits.is_some())
-                                .off_content(tr!(SdrWhiteAuto))
-                                .on_content(tr!(Override))
-                                .on_toggled(ctx.callback(move |on: bool| {
-                                    Message::Action(Action::White(
-                                        on.then_some(reference.clamp(80., 600.)),
-                                    ))
-                                })),
+                            Grid::new()
+                                .columns([GridLength::STAR, GridLength::Auto])
+                                .children((
+                                    Slider::new()
+                                        .automation_id("HdrGainSlider")
+                                        .min_width(90.)
+                                        .minimum(100.)
+                                        .maximum(4000.)
+                                        .step_frequency(10.)
+                                        .value(c.target() as f64)
+                                        .automation_name(tr!(TargetNits))
+                                        .on_value_changed(ctx.callback(|v: f64| {
+                                            Message::Action(Action::Target(Some(v as f32)))
+                                        })),
+                                    Button::new()
+                                        .grid_column(1)
+                                        .margin(Thickness::new(8., 0., 0., 0.))
+                                        .automation_id("ResetHdrGainToDisplayPeakButton")
+                                        .content(tr!(InspectorReset_Content))
+                                        .automation_name(tr!(InspectorResetToPeak))
+                                        .on_click(
+                                            ctx.callback(|()| {
+                                                Message::Action(Action::Target(None))
+                                            }),
+                                        ),
+                                )),
+                            TextBlock::new()
+                                .automation_id("HdrGainValueText")
+                                .text(tr!(
+                                    HdrGainStopsFormat,
+                                    format!("{:.0}", c.target()),
+                                    stops.trim_end_matches('0').trim_end_matches('.')
+                                ))
+                                .text_alignment(TextAlignment::Right)
+                                .opacity(0.7),
                         ))
                         .into(),
                 );
-                if c.white_nits.is_some() {
-                    items.push(
-                        Slider::new()
-                            .minimum(80.)
-                            .maximum(600.)
-                            .step_frequency(1.)
-                            .value(nits as f64)
-                            .automation_name(tr!(WhiteNits))
-                            .on_value_changed(
-                                ctx.callback(|v: f64| {
-                                    Message::Action(Action::White(Some(v as f32)))
-                                }),
-                            )
-                            .into(),
-                    );
-                }
+            }
+            if c.headroom == Headroom::Abl {
+                items.push(caption(tr!(AblHelp)).into());
             }
         }
+        details.push(group(
+            tr!(InspectorSectionDisplayMode_Header),
+            "DisplayModeExpander",
+            true,
+            std::mem::take(&mut items),
+        ));
+        details.push(self.diagnostics(ctx));
         if self.hdr {
             let label = if self.has_gain {
                 tr!(ToggleGain)
@@ -421,14 +561,6 @@ impl Viewer {
                     .on_click(ctx.callback(|()| Message::Action(Action::GainMode)))
                     .into(),
             );
-        }
-        if !items.is_empty() {
-            details.push(group(
-                tr!(InspectorSectionDisplayMode_Header),
-                "DisplayModeExpander",
-                true,
-                std::mem::take(&mut items),
-            ));
         }
         items.push(
             ToggleSwitch::new()

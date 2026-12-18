@@ -1,0 +1,151 @@
+#Requires -Version 7.3
+# Exercise actual decoder metadata, the manual HDR controls and neighbour cache.
+param(
+    [Parameter(Mandatory)][string]$Integration,
+    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
+    [string]$Official
+)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
+. (Join-Path $PSScriptRoot 'bench/ViewerSize.ps1')
+$root = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\inspector-' + [guid]::NewGuid().ToString('N')))
+$folder = New-Item -ItemType Directory -Path (Join-Path $root 'images')
+$files = @('synthetic-hdr-pq-640x320.png','codecs/ultrahdr-Monochrome.jpg','codecs/gainmap-Rgb.heic',
+    'codecs/codec-Hlg.avif','codecs/codec-Pq.jxl','codecs/codec-Pq.exr','codecs/alternate-base.jpg')
+$paths = foreach ($file in $files) {
+    $dest = Join-Path $folder ("$($files.IndexOf($file))-" + [IO.Path]::GetFileName($file))
+    Copy-Item -LiteralPath (Join-Path $Integration $file) -Destination $dest
+    $dest
+}
+# Little-endian IFD0, orientation 6. The marker shifts the location of the second JPEG.
+$jpeg = [IO.File]::ReadAllBytes($paths[1])
+$exif = [byte[]](255,225,0,34,69,120,105,102,0,0,73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0)
+$jpeg = [byte[]]($jpeg[0..1] + $exif + $jpeg[2..($jpeg.Length-1)])
+[IO.File]::WriteAllBytes($paths[1],$jpeg)
+$hashes = (Get-FileHash -LiteralPath $paths).Hash
+$old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_SETTINGS_DIR
+$process = $null
+$baseline = @{}
+function Compare-FitAnalysis {
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    foreach ($width in 1024,1026,1028,1030,1032,1034,1036,1038,1040,1042,1044,1046) {
+        if (![ProbeSize]::Resize($process.MainWindowHandle,$width,912)) { throw 'Failed to resize viewer' }
+        Start-Sleep -Milliseconds 900
+        $deadline = [datetime]::UtcNow.AddSeconds(5)
+        do {
+            $text = (winapp ui inspect -a $process.Id --depth 16 | Out-String -Width 500) -replace '\s+',''
+            if ($text -match 'AverageLuminanceTextText"([\d.]+)nits".*PeakLuminanceTextText"([\d.]+)nits".*AnalysisSummaryText"已分析([0-9,]+)个预览像素') {
+                $stats = [pscustomobject]@{ Mean = [double]$Matches[1]; Peak = [double]$Matches[2]; Pixels = [int]($Matches[3] -replace ',','') }
+                break
+            }
+            if ([datetime]::UtcNow -ge $deadline) { throw "Missing $build analysis at $width DIP" }
+            Start-Sleep -Milliseconds 250
+        } while ($true)
+        if ($build -eq 'official') {
+            $baseline[$width] = $stats
+        } else {
+            $reference = $baseline[$width]
+            if ($stats.Pixels -ne $reference.Pixels) {
+                throw "Visible pixels at $width DIP - expected $($reference.Pixels), got $($stats.Pixels)"
+            }
+            $mean = [math]::Round($stats.Mean-$reference.Mean,1)
+            $peak = [math]::Round($stats.Peak-$reference.Peak,1)
+            Write-Output "Verified $width DIP - $($stats.Pixels) pixels, mean $($stats.Mean) nits (delta $mean), peak $($stats.Peak) nits (delta $peak)"
+        }
+    }
+    Invoke-ViewerInput invoke InspectorDetailsTab
+}
+
+function Confirm-Details([string[]]$Expected, [string[]]$Absent) {
+    $deadline = [datetime]::UtcNow.AddSeconds(8)
+    do {
+        Start-Sleep -Milliseconds 250
+        if ($process.HasExited) { throw "Viewer exited with $($process.ExitCode)" }
+        $tree = winapp ui inspect -a $process.Id --depth 17 | Out-String -Width 500
+        $text = $tree -replace '\s+', ''
+        $missing = @($Expected | Where-Object { !$text.Contains(($_ -replace '\s+','')) })
+        $stale = @($Absent | Where-Object { $_ -and $text.Contains(($_ -replace '\s+','')) })
+        if (!$LASTEXITCODE -and !$missing -and !$stale) {
+            $script:lastDetails = $text
+            Write-Output "Verified $build - $($Expected -join ', ')"
+            return
+        }
+    } while ([datetime]::UtcNow -lt $deadline)
+    throw "Missing '$missing' or stale '$stale'. $tree"
+}
+try {
+    $env:HDRIV_SETTINGS_PATH = Join-Path $root 'official.json'
+    $env:HDRIV_METADATA_CACHE_DIR = Join-Path $root 'metadata'
+    $env:HDR_VIEWER_SETTINGS_DIR = Join-Path $root 'prefs'
+    if ($Official) {
+        $release = Get-Item -LiteralPath $Official
+        if ($release.VersionInfo.FileVersion -ne '1.0.50.0' -or (Get-Process -Name HdrImageViewer -ErrorAction SilentlyContinue)) {
+            throw 'Expected 1.0.50.0 with no other official viewer running.'
+        }
+    }
+    foreach ($build in 'official','rust') {
+        if ($build -eq 'official' -and !$Official) { continue }
+        $exe = if ($build -eq 'official') { $release.FullName } else { (Get-Item -LiteralPath $Viewer).FullName }
+        Start-TestViewer $paths[0]
+        Confirm-Details @('0-synthetic-hdr-pq-640x320.png','PQ (PNG cICP)','BT.2020','SdrWhiteOverrideToggle','绝对 203 nits','DiagnosticsExpander')
+        $process.Refresh()
+        if ($Official) { Compare-FitAnalysis }
+        if (![ProbeSize]::Resize($process.MainWindowHandle,1030,912)) { throw 'Failed to resize viewer' }
+        Start-Sleep -Milliseconds 500
+        Invoke-ViewerInput invoke DiagnosticsExpander
+        Confirm-Details @('路径','支持','信号','位置','元数据','容器','动态','视频HDR','RenderStatusTextBox','渲染状态')
+        if ($lastDetails -notmatch 'HdrPreviewModeSelector.*SdrWhiteOverrideToggle.*HdrHeadroomModeSelector.*DiagnosticsExpander') {
+            throw 'Wrong control order in inspector'
+        }
+        Invoke-ViewerInput invoke SdrWhiteOverrideToggle
+        Confirm-Details @('SdrWhiteSlider','203 nits')
+        Invoke-ViewerInput invoke HdrHeadroomModeSelector
+        Start-Sleep -Milliseconds 300
+        Invoke-ViewerInput invoke '手动覆盖' --type ListItem
+        Confirm-Details @('HdrGainSlider','HdrGainValueText','档)','ResetHdrGainToDisplayPeakButton')
+        Invoke-ViewerInput invoke ResetHdrGainToDisplayPeakButton
+        Invoke-ViewerInput invoke SdrWhiteOverrideToggle
+        Confirm-Details @('绝对 203 nits','HdrGainSlider') @('SdrWhiteSlider')
+        Invoke-ViewerInput invoke InspectorAnalysisTab
+        Confirm-Details @('AverageLuminanceText','PeakLuminanceText','SDR 白点','+2','+4','AnalysisSummary','ResetViewerToolsButton','AnalysisAboutValuesButton')
+        Invoke-ViewerInput invoke LuminanceHeatmapToggle
+        Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [on]')
+        Invoke-ViewerInput invoke ResetViewerToolsButton
+        Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [off]') @('ComparisonDivider')
+        Invoke-ViewerInput invoke InspectorGamutTab
+        Confirm-Details @('CIE 1931 xy','Text "D65"','Text "0.8"','SrgbBoundaryToggle','P3BoundaryToggle','Bt2020BoundaryToggle','GamutSummaryText','GamutAboutButton')
+        Invoke-ViewerInput invoke InspectorDetailsTab
+        Confirm-Details @('DiagnosticsExpander','RenderStatusTextBox')
+        if ($build -eq 'official') { Close-TestViewer }
+    }
+    Confirm-Details @('PNG cICP 9/16/0/1','D3D11 · FP16 scRGB')
+    Invoke-ViewerInput invoke NextImageButton
+    Confirm-Details @('EXIF orientation 6','ISO 21496-1','Adobe XMP','JPEG @','log₂ max','320 × 640','自动 203 nits') @('PNG cICP')
+    if ($lastDetails -notmatch 'JPEG@(\d+)·(\d+)B') { throw 'Missing JPEG byte range' }
+    $start = [int]$Matches[1]
+    $end = $start + [int]$Matches[2] - 1
+    if ($jpeg[$start] -ne 255 -or $jpeg[$start+1] -ne 216 -or $jpeg[$end-1] -ne 255 -or $jpeg[$end] -ne 217) {
+        throw 'Reported offset and length do not delimit the secondary image'
+    }
+    Write-Output "Verified embedded JPEG from byte $start to $end"
+    Invoke-ViewerInput invoke NextImageButton
+    Confirm-Details @('pitm 1','tmap 2','增益图 3','nclx 12/13/6/1','ISO 21496-1') @('JPEG @','EXIF orientation')
+    Invoke-ViewerInput invoke NextImageButton
+    Confirm-Details @('HLG (nclx)','10 bit','nclx 9/18/9/1') @('tmap 2','ISO 21496-1','log₂ max')
+    Invoke-ViewerInput invoke NextImageButton
+    Confirm-Details @('libjxl','IntensityTarget 10000','BT.2020') @('nclx','HLG (nclx)')
+    Invoke-ViewerInput invoke NextImageButton
+    Confirm-Details @('OpenEXR','参考白 80 nits') @('IntensityTarget')
+    Invoke-ViewerInput invoke NextImageButton
+    Confirm-Details @('WIC JPG → SDR','BT.709 / sRGB') @('tmap 2','HdrGainSlider','JPEG @','SdrWhiteOverrideToggle')
+    Invoke-ViewerInput invoke PreviousImageButton
+    Confirm-Details @('OpenEXR','参考白 80 nits','DiagnosticsExpander') @('WIC JPG')
+    Invoke-ViewerInput send-keys --target DiagnosticsExpander --via send-input 'SPACE'
+    Confirm-Details @('DiagnosticsExpander Button "诊断" [collapsed]') @('RenderStatusTextBox')
+    Close-TestViewer
+    if (Compare-Object $hashes (Get-FileHash -LiteralPath $paths).Hash) { throw 'Source image changed' }
+    Write-Output 'Verified all inspector source hashes'
+} finally {
+    $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_SETTINGS_DIR = $old
+    Close-TestViewer
+}

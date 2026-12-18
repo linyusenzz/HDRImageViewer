@@ -28,7 +28,12 @@ impl Color {
 
 // Skip ancillary chunks without allocating their declared sizes. The WIC
 // decoder independently validates the pixel stream.
-pub fn png(mut input: impl Read + Seek) -> Option<Color> {
+#[cfg(test)]
+pub fn png(input: impl Read + Seek) -> Option<Color> {
+    png_tags(input).map(|v| Color::cicp(v[0], v[1]))
+}
+
+pub fn png_tags(mut input: impl Read + Seek) -> Option<[u8; 4]> {
     let mut header = [0; 8];
     input.read_exact(&mut header).ok()?;
     if &header != b"\x89PNG\r\n\x1a\n" {
@@ -45,7 +50,7 @@ pub fn png(mut input: impl Read + Seek) -> Option<Color> {
                 if data[2] != 0 || data[3] != 1 {
                     return None;
                 }
-                return Some(Color::cicp(data[0], data[1]));
+                return Some(data);
             }
             _ => input.seek_relative(i64::from(len) + 4).ok()?,
         }

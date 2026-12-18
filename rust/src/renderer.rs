@@ -2,6 +2,7 @@
 //! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
 
 pub mod analysis;
+mod diagnostics;
 mod fit;
 pub mod output;
 mod samples;
@@ -87,6 +88,7 @@ impl Encoding {
 }
 
 struct Recovery {
+    size: (u32, u32),
     strips: Option<Box<strips::Strips>>,
     view: ID3D11ShaderResourceView,
     multiplier: f32,
@@ -94,6 +96,7 @@ struct Recovery {
 }
 
 pub struct Texture {
+    origin: crate::decode::Origin,
     view: ID3D11ShaderResourceView,
     // A fit frame stores display pixels. Never sample it as source data.
     fit: fit::State,
@@ -260,6 +263,10 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    pub fn set_origin(&mut self, origin: crate::decode::Origin) {
+        self.texture.origin = origin;
+    }
+
     pub fn needs_cleanup(&self) -> bool {
         self.spare.is_some() || self.texture.bytes >= 8 * 1024 * 1024
     }
@@ -289,6 +296,7 @@ pub struct Renderer {
     pub heatmap: bool,
     heat: std::cell::RefCell<Option<analysis::Heatmap>>,
     size: (u32, u32),
+    panel_pixels: (f64, f64),
     pan: (f32, f32),
     texture: Option<Texture>,
     video: Option<video::Frame>,
@@ -400,6 +408,7 @@ impl Renderer {
                 heat: Default::default(),
                 controls: Controls::default(),
                 size: (width, height),
+                panel_pixels: (width as f64, height as f64),
                 pan: (0.0, 0.0),
                 texture: None,
                 video: None,
@@ -411,7 +420,18 @@ impl Renderer {
         self.chain.clone().into()
     }
 
-    pub fn set_scale(&self, x: f32, y: f32) -> Result<(), String> {
+    pub fn set_panel(&mut self, logical: (f64, f64), x: f32, y: f32) -> Result<(), String> {
+        let pixels = (logical.0 * x as f64, logical.1 * y as f64);
+        self.resize(
+            pixels.0.round_ties_even().max(1.) as u32,
+            pixels.1.round_ties_even().max(1.) as u32,
+        )?;
+        self.set_scale(x, y)?;
+        self.panel_pixels = pixels;
+        Ok(())
+    }
+
+    fn set_scale(&self, x: f32, y: f32) -> Result<(), String> {
         let transform = DXGI_MATRIX_3X2_F {
             _11: 1.0 / x.max(0.0001),
             _22: 1.0 / y.max(0.0001),
@@ -430,6 +450,7 @@ impl Renderer {
                 .ResizeBuffers(2, width, height, SURFACE, DXGI_SWAP_CHAIN_FLAG(0))
                 .map_err(describe)?;
             self.size = (width, height);
+            self.panel_pixels = (width as f64, height as f64);
             self.heat.get_mut().take();
             self.chain
                 .SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
@@ -506,6 +527,7 @@ impl Uploader {
             }
             base.bytes += aux.bytes;
             base.gain = Some(Recovery {
+                size: (pair.map.width, pair.map.height),
                 view: aux.view,
                 strips: aux.strips,
                 multiplier: aux.encoding.multiplier(),
@@ -721,6 +743,7 @@ impl Uploader {
         let bytes =
             crate::decode::texture_size(width, height, encoding.bytes_per_pixel() as u64, !direct);
         Ok(Texture {
+            origin: Default::default(),
             view,
             fit: fit::State::Source,
             strips: None,
@@ -738,6 +761,11 @@ impl Uploader {
 impl Renderer {
     pub fn thumbnail(&self) -> Option<thumbnail::Preview> {
         self.texture.as_ref()?.thumbnail.clone()
+    }
+
+    pub fn fit_scale(&self) -> Option<f64> {
+        let t = self.still()?;
+        Some((self.panel_pixels.0 / t.width as f64).min(self.panel_pixels.1 / t.height as f64))
     }
 
     pub fn scales(&self) -> Option<(f32, f32)> {
@@ -841,6 +869,9 @@ impl Renderer {
     }
 
     fn layout(&self, texture: &Texture, zoom: f32) -> [f32; 4] {
+        if zoom == 1. {
+            return fit_rect(self.size, self.panel_pixels, texture.dimensions());
+        }
         let (w, h) = self.extents(texture, zoom);
         [w, h, offset(w, self.pan.0), offset(h, self.pan.1)]
     }
@@ -944,6 +975,22 @@ impl Renderer {
             self.context.OMSetRenderTargets(None, None);
         }
     }
+}
+
+// The official viewer sizes a fitted swap chain before rounding to physical
+// pixels. Our chain covers the entire viewport, so put the same integer
+// rectangle on pixel edges. Half-pixel offsets would sample two source rows
+// even at 100% and make analysis depend on the parity of the viewport.
+fn fit_rect(canvas: (u32, u32), panel: (f64, f64), image: (u32, u32)) -> [f32; 4] {
+    let scale = (panel.0 / image.0 as f64).min(panel.1 / image.1 as f64);
+    let axis = |limit: u32, n: u32| {
+        let size = (n as f64 * scale).round_ties_even().clamp(1., limit as f64) as u32;
+        let origin = (limit - size) / 2;
+        (size as f32 / limit as f32, origin as f32 / limit as f32)
+    };
+    let (w, x) = axis(canvas.0, image.0);
+    let (h, y) = axis(canvas.1, image.1);
+    [w, h, x, y]
 }
 
 fn offset(extent: f32, pan: f32) -> f32 {
@@ -1432,6 +1479,7 @@ mod tests {
         let mut base = upload([1023; 4]);
         let map = upload([1023, 0, 1023, 1023]);
         base.gain = Some(Recovery {
+            size: map.dimensions(),
             view: map.view,
             strips: map.strips,
             multiplier: map.encoding.multiplier(),
@@ -1648,6 +1696,20 @@ mod tests {
             assert!(rms < 0.015, "orientation {orientation}: {rms}");
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn fit_uses_unrounded_panel_dimensions_and_whole_pixel_edges() {
+        // XAML reports layout sizes in DIP, including the fractional value.
+        let width = (995f32 / 1.5) as f64 * 1.5;
+        let [w, h, x, y] = fit_rect((995, 800), (width, 800.), (640, 320));
+        assert_eq!((w, x), (1., 0.));
+        assert_eq!((h, y), (497. / 800., 151. / 800.));
+        let [w, h, x, y] = fit_rect((800, 995), (800., 995.), (320, 640));
+        assert_eq!((h, y), (1., 0.));
+        assert_eq!((w, x), (498. / 800., 151. / 800.));
+        let [w, h, x, y] = fit_rect((7, 8), (7., 8.), (20003, 1));
+        assert_eq!([w, h, x, y], [1., 0.125, 0., 0.375]);
     }
 
     #[test]

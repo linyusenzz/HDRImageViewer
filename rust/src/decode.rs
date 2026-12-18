@@ -12,6 +12,32 @@ use windows::{
 #[path = "radiance.rs"]
 mod radiance;
 
+/// Small, owned facts from the actual decoder. Keep them with the uploaded
+/// surface so a cache hit never reopens the file or reads a different version.
+#[derive(Default, Clone, Copy, Debug)]
+pub enum Origin {
+    #[default]
+    Native,
+    Wic {
+        orientation: Option<u16>,
+        icc: bool,
+        cicp: Option<[u8; 4]>,
+        jpeg: Option<crate::gain::Jpeg>,
+    },
+    Heif {
+        primary: u32,
+        nclx: Option<[i32; 4]>,
+        map: Option<u32>,
+        tmap: Option<u32>,
+    },
+    Jxl {
+        bits: u32,
+        alpha: u32,
+        intensity: f32,
+        container: bool,
+    },
+}
+
 pub struct Image {
     pub width: u32,
     pub height: u32,
@@ -143,11 +169,16 @@ pub fn load(path: &Path) -> Result<Image, String> {
 
 /// Decode on a background MTA thread. No COM objects cross into the UI.
 pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String> {
+    load_for_view(path, scratch, &mut Origin::default())
+}
+
+pub fn load_for_view(path: &Path, scratch: &Scratch, origin: &mut Origin) -> Result<Image, String> {
+    *origin = Origin::default();
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
     {
-        return crate::jxl::decode(path, scratch);
+        return crate::jxl::decode_for_view(path, scratch, origin);
     }
     if path
         .extension()
@@ -160,7 +191,7 @@ pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String
             .iter()
             .any(|kind| ext.eq_ignore_ascii_case(kind))
     }) {
-        return crate::heif::decode(path);
+        return crate::heif::decode_for_view(path, origin);
     }
     if path
         .extension()
@@ -169,7 +200,7 @@ pub fn load_with_scratch(path: &Path, scratch: &Scratch) -> Result<Image, String
         let file = File::open(path).map_err(|e| e.to_string())?;
         return radiance::decode(BufReader::new(file)).map_err(|e| e.to_string());
     }
-    wic(path, scratch, None).map_err(|e| e.to_string())
+    wic(path, scratch, None, origin).map_err(|e| e.to_string())
 }
 
 pub fn preview(path: &Path) -> Result<Image, String> {
@@ -187,10 +218,15 @@ pub fn preview(path: &Path) -> Result<Image, String> {
     }) {
         return load_with_scratch(path, &scratch);
     }
-    wic(path, &scratch, Some(240)).map_err(|e| e.to_string())
+    wic(path, &scratch, Some(240), &mut Origin::default()).map_err(|e| e.to_string())
 }
 
-fn wic(path: &Path, scratch: &Scratch, max_side: Option<u32>) -> WinResult<Image> {
+fn wic(
+    path: &Path,
+    scratch: &Scratch,
+    max_side: Option<u32>,
+    origin: &mut Origin,
+) -> WinResult<Image> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -212,11 +248,14 @@ fn wic(path: &Path, scratch: &Scratch, max_side: Option<u32>) -> WinResult<Image
             WICDecodeMetadataCacheOnDemand,
         )?;
         let frame = decoder.GetFrame(0)?;
-        let orientation = exif_orientation(&frame);
+        let tag = exif_orientation(&frame);
+        let orientation = transform(tag.unwrap_or(1));
+        let mut markers = None;
         let container = decoder.GetContainerFormat()?;
         if max_side.is_none()
             && container == GUID_ContainerFormatJpeg
-            && let Some((meta, bytes)) = crate::gain::jpeg(path)
+            && let Some((meta, bytes)) =
+                crate::gain::jpeg(path, markers.insert(crate::gain::Jpeg::default()))
         {
             // Gain codes are data, not sRGB, and share the primary orientation.
             // The WIC stream borrows bytes only until the second frame is copied.
@@ -256,6 +295,12 @@ fn wic(path: &Path, scratch: &Scratch, max_side: Option<u32>) -> WinResult<Image
                     scratch,
                     None,
                 )?;
+                *origin = Origin::Wic {
+                    orientation: tag,
+                    icc: markers.is_some_and(|j| j.icc),
+                    cicp: None,
+                    jpeg: markers,
+                };
                 return Ok(crate::gain::Pair::combine(base, map, meta));
             }
         }
@@ -285,21 +330,25 @@ fn wic(path: &Path, scratch: &Scratch, max_side: Option<u32>) -> WinResult<Image
             GUID_WICPixelFormat64bppPBGRA,
         ]
         .contains(&fmt);
+        let mut tags = None;
+        let mut embedded = false;
         let output = if linear {
             Output::Linear
         } else {
-            let cicp = if container == GUID_ContainerFormatPng {
+            tags = if container == GUID_ContainerFormatPng {
                 File::open(path)
                     .ok()
-                    .and_then(|file| color::png(BufReader::new(file)))
+                    .and_then(|file| color::png_tags(BufReader::new(file)))
             } else {
                 None
             };
+            let cicp = tags.map(|v| Color::cicp(v[0], v[1]));
             let icc = if cicp.is_none() {
                 embedded_profile(&factory, &frame)
             } else {
                 None
             };
+            embedded = icc.is_some();
             let profile = cicp.or_else(|| icc.as_ref().and_then(profile_tags));
             if high {
                 Output::Encoded16(profile.unwrap_or_default())
@@ -310,6 +359,12 @@ fn wic(path: &Path, scratch: &Scratch, max_side: Option<u32>) -> WinResult<Image
             } else {
                 Output::Managed(icc)
             }
+        };
+        *origin = Origin::Wic {
+            orientation: tag,
+            icc: embedded || markers.is_some_and(|j| j.icc),
+            cicp: tags,
+            jpeg: markers,
         };
         copy_frame(&factory, &frame, output, orientation, scratch, max_side)
     }
@@ -468,7 +523,7 @@ fn srgb(
     }
 }
 
-fn exif_orientation(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions {
+fn exif_orientation(frame: &IWICBitmapFrameDecode) -> Option<u16> {
     // SAFETY: each successful metadata query owns a PROPVARIANT, cleared here.
     unsafe {
         if let Ok(reader) = frame.GetMetadataQueryReader() {
@@ -479,28 +534,34 @@ fn exif_orientation(frame: &IWICBitmapFrameDecode) -> WICBitmapTransformOptions 
             ] {
                 let mut value = PROPVARIANT::default();
                 if reader.GetMetadataByName(key, &mut value).is_ok() {
-                    let orientation = PropVariantToUInt16WithDefault(&value, 1);
+                    let orientation = PropVariantToUInt16WithDefault(&value, 0);
                     let _ = PropVariantClear(&mut value);
-                    return match orientation {
-                        2 => WICBitmapTransformFlipHorizontal,
-                        3 => WICBitmapTransformRotate180,
-                        4 => WICBitmapTransformFlipVertical,
-                        // WIC applies reflections before rotation.
-                        5 => WICBitmapTransformOptions(
-                            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipVertical.0,
-                        ),
-                        6 => WICBitmapTransformRotate90,
-                        7 => WICBitmapTransformOptions(
-                            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
-                        ),
-                        8 => WICBitmapTransformRotate270,
-                        _ => WICBitmapTransformRotate0,
-                    };
+                    if (1..=8).contains(&orientation) {
+                        return Some(orientation);
+                    }
                 }
             }
         }
     }
-    WICBitmapTransformRotate0
+    None
+}
+
+fn transform(orientation: u16) -> WICBitmapTransformOptions {
+    match orientation {
+        2 => WICBitmapTransformFlipHorizontal,
+        3 => WICBitmapTransformRotate180,
+        4 => WICBitmapTransformFlipVertical,
+        // WIC applies reflections before rotation.
+        5 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipVertical.0,
+        ),
+        6 => WICBitmapTransformRotate90,
+        7 => WICBitmapTransformOptions(
+            WICBitmapTransformRotate90.0 | WICBitmapTransformFlipHorizontal.0,
+        ),
+        8 => WICBitmapTransformRotate270,
+        _ => WICBitmapTransformRotate0,
+    }
 }
 
 #[cfg(test)]

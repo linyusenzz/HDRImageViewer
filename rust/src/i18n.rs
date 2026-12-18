@@ -88,6 +88,24 @@ pub fn preference() -> Language {
     ACTIVE.get().map(|v| v.0).unwrap_or_default()
 }
 
+/// Group integer pixel counts according to the selected interface language.
+pub fn count(n: u32) -> String {
+    let tag = LANGUAGES[ACTIVE.get().map_or(0, |v| v.1)].0;
+    let separator = match tag {
+        "de-DE" | "es-ES" | "it-IT" | "pt-BR" => '.',
+        "fr-FR" => '\u{202f}',
+        "pl-PL" | "ru-RU" | "uk-UA" => '\u{a0}',
+        _ => ',',
+    };
+    let mut text = n.to_string();
+    let mut i = text.len();
+    while i > 3 {
+        i -= 3;
+        text.insert(i, separator);
+    }
+    text
+}
+
 // Carry the RESW argument count through to each call site at compile time.
 pub struct Row<const N: usize>([&'static str; LANGUAGES.len()]);
 

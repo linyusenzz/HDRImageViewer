@@ -23,7 +23,7 @@ pub(super) fn configure(c: &mut Constants, texture: &Texture, controls: Controls
         Mode::Sdr | Mode::Alternate if lo > hi => hi,
         Mode::Sdr => 0.,
         Mode::Alternate => hi.max(display.stops()),
-        _ if manual => (controls.target() / (white * 80.)).max(1.).log2(),
+        _ if manual => controls.manual_stops(),
         _ => display.stops(),
     };
     let [transfer, gamut, ..] = c.source_encoding;

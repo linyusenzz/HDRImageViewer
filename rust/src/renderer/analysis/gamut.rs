@@ -3,10 +3,6 @@
 use super::plot;
 use std::sync::{Arc, OnceLock};
 
-pub const SDR: [u8; 3] = [80, 210, 235];
-pub const HDR: [u8; 3] = [255, 165, 75];
-pub const OVERLAP: [u8; 3] = [190, 198, 205];
-
 const W: usize = 320;
 const H: usize = 360;
 const MAX: [f32; 2] = [0.8, 0.9];
@@ -116,12 +112,9 @@ impl Diagram {
                 } else {
                     -1
                 });
-                let grid = if i % 40 == 0 || j % 40 == 0 { 48 } else { 25 };
-                background.push(if inside {
-                    illustration(x, y, grid)
-                } else {
-                    [grid; 3]
-                });
+                // At least one channel is at maximum inside the locus.
+                // Zero is a sentinel for uncoloured cells outside it.
+                background.push(if inside { illustration(x, y) } else { [0; 3] });
             }
             rows.push(candidates);
         }
@@ -143,7 +136,7 @@ impl Diagram {
     }
 }
 
-fn illustration(x: f32, y: f32, grid: u8) -> [u8; 3] {
+fn illustration(x: f32, y: f32) -> [u8; 3] {
     let z = 1. - x - y;
     let rgb = [
         3.24097 * x - 1.5373832 * y - 0.49861076 * z,
@@ -158,7 +151,7 @@ fn illustration(x: f32, y: f32, grid: u8) -> [u8; 3] {
         } else {
             1.055 * c.powf(1. / 2.4) - 0.055
         };
-        grid + (encoded * 48.) as u8
+        (encoded * 255.).round() as u8
     })
 }
 
@@ -172,14 +165,35 @@ pub struct Counts {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layers {
+    pub light: bool,
     pub filter: usize,
     pub non_physical: bool,
     pub outlines: [bool; 3],
     pub sources: [bool; 2],
 }
+impl Layers {
+    // Keep the legend and density bitmap on the same palette.
+    pub fn colors(self) -> [[u8; 3]; 3] {
+        if self.light {
+            [[0, 105, 135], [175, 80, 0], [75, 85, 95]]
+        } else {
+            [[80, 210, 235], [255, 165, 75], [190, 198, 205]]
+        }
+    }
+
+    pub fn surface(self) -> [u8; 3] {
+        if self.light {
+            [244, 246, 248]
+        } else {
+            [33, 35, 38]
+        }
+    }
+}
+
 impl Default for Layers {
     fn default() -> Self {
         Self {
+            light: false,
             filter: 0,
             non_physical: true,
             outlines: [true; 3],
@@ -255,6 +269,15 @@ impl Distribution {
     }
 
     pub fn plot(&self, layers: Layers, alternate: Option<&Self>) -> Arc<[u8]> {
+        let [sdr, hdr, overlap] = layers.colors();
+        let bg = layers.surface();
+        let ink = if layers.light { [0; 3] } else { [255; 3] };
+        let mix = |a: [u8; 3], b: [u8; 3], opacity: f32| {
+            std::array::from_fn(|i| {
+                (a[i] as f32 * (1. - opacity) + b[i] as f32 * opacity).round() as u8
+            })
+        };
+        let wash = 48. / 255. * if alternate.is_some() { 0.18 } else { 0.40 };
         let mut pixels = self.diagram.background.clone();
         let density = |b: &[u32; 4]| b[layers.filter..].iter().sum::<u32>();
         let peak = (1.0
@@ -266,8 +289,17 @@ impl Distribution {
                 .max()
                 .unwrap_or_default() as f32)
             .ln()
-            .max(1.);
+            .max(f32::EPSILON);
         for (i, (pixel, b)) in pixels.iter_mut().zip(&self.bins).enumerate() {
+            let hue = *pixel;
+            *pixel = if hue == [0; 3] {
+                bg
+            } else {
+                mix(bg, hue, wash)
+            };
+            if (i % W).is_multiple_of(80) || (i / W).is_multiple_of(80) {
+                *pixel = mix(*pixel, ink, 0.045);
+            }
             let n = density(b);
             if let Some(other) = alternate {
                 let a = if layers.sources[0] { n } else { 0 };
@@ -278,40 +310,45 @@ impl Distribution {
                 };
                 let color = match (a, b) {
                     (0, 0) => continue,
-                    (_, 0) => SDR,
-                    (0, _) => HDR,
-                    _ => OVERLAP,
+                    (_, 0) => sdr,
+                    (0, _) => hdr,
+                    _ => overlap,
                 };
                 let alpha = (48. + 192. * ((1. + a.max(b) as f32).ln() / peak).powf(0.65)) / 255.;
-                for (out, c) in pixel.iter_mut().zip(color) {
-                    *out = (*out as f32 * (1. - alpha) + c as f32 * alpha) as u8;
-                }
+                *pixel = mix(*pixel, color, alpha);
             } else if n > 0 {
                 let t = (1. + n as f32).ln() / peak;
-                *pixel = [255, (151. + 104. * t) as u8, (60. + 195. * t) as u8];
+                let alpha = (48. + 192. * t.powf(0.65)) / 255.;
+                *pixel = mix(*pixel, mix(hue, [255; 3], 0.35), alpha);
             }
         }
-        let mut outline = |points: &[Point], color| {
+        let mut outline = |points: &[Point], color, dash: Option<(f32, f32)>| {
+            let mut distance = 0.;
             for [[x, y], [u, v]] in edges(points) {
                 let steps = (((x - u).abs().max((y - v).abs()) / STEP) * 2.)
                     .ceil()
                     .max(1.) as usize;
+                let length = (u - x).hypot(v - y) / STEP;
                 for k in 0..=steps {
                     let t = k as f32 / steps as f32;
+                    if dash.is_some_and(|(on, period)| (distance + t * length) % period >= on) {
+                        continue;
+                    }
                     if let Some(i) = bin([x + t * (u - x), y + t * (v - y)]) {
                         pixels[i] = color;
                     }
                 }
+                distance += length;
             }
         };
-        outline(&self.diagram.locus, [163, 170, 181]);
-        for ((show, points), color) in layers.outlines.into_iter().zip(&PRIMARIES).zip([
-            [218, 221, 227],
-            [55, 207, 240],
-            [90, 225, 130],
+        outline(&self.diagram.locus, mix(bg, ink, 0.52), None);
+        for ((show, points), dash) in layers.outlines.into_iter().zip(&PRIMARIES).zip([
+            None,
+            Some((5.5, 9.5)),
+            Some((1.6, 5.5)),
         ]) {
             if show {
-                outline(points, color);
+                outline(points, mix(bg, ink, 0.38), dash);
             }
         }
         if layers.non_physical {
@@ -337,16 +374,14 @@ impl Distribution {
                         ) && x < W
                             && y < H
                         {
-                            pixels[y * W + x] = [255, 83, 102];
+                            pixels[y * W + x] = if layers.light {
+                                [196, 43, 28]
+                            } else {
+                                [255, 125, 133]
+                            };
                         }
                     }
                 }
-            }
-        }
-        let white = bin([0.3127, 0.3290]).unwrap();
-        for d in -3isize..=3 {
-            for stride in [1, W as isize] {
-                pixels[white.checked_add_signed(d * stride).unwrap()] = [255; 3];
             }
         }
         plot(
@@ -392,6 +427,26 @@ mod tests {
         assert!(!physical([0.92, 0.1]));
         assert!(contains([0.3127, 0.329], &PRIMARIES[0]));
         assert!(!contains(PRIMARIES[2][1], &PRIMARIES[0]));
+    }
+
+    #[test]
+    fn theme_changes_reuse_the_same_distribution() {
+        let mut d = Distribution::new();
+        d.add([0.2, 0.6, 0.1], 120.);
+        let old = d.counts(0);
+        let dark = Layers::default();
+        let light = Layers {
+            light: true,
+            ..dark
+        };
+        for comparison in [None, Some(&d)] {
+            let a = d.plot(dark, comparison);
+            let b = d.plot(light, comparison);
+            assert_ne!(a, b);
+            assert_eq!(a, d.plot(dark, comparison));
+            assert_eq!(d.counts(0), old);
+        }
+        assert_ne!(dark.colors(), light.colors());
     }
 
     #[test]

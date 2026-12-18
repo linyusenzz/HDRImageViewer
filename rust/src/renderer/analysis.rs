@@ -264,6 +264,9 @@ pub struct Snapshot {
     pub mean: f64,
     pub count: u32,
     pub histogram: Arc<[u8]>,
+    pub luminance: Arc<[u8]>,
+    channels: Box<[[u32; 256]; 3]>,
+    luma: [u32; 64],
     pub gamut: Arc<[u8]>,
     pub distribution: gamut::Distribution,
     layers: gamut::Layers,
@@ -336,7 +339,10 @@ impl Frame {
             mean: mean / count.max(1) as f64,
             peak,
             count,
-            histogram: histogram_plot(histogram, channels),
+            histogram: histogram_plot(&channels, layers.light),
+            luminance: luminance_plot(&histogram, layers.light),
+            luma: histogram,
+            channels: Box::new(channels),
             gamut: distribution.draw(layers),
             layers,
             distribution,
@@ -346,7 +352,15 @@ impl Frame {
 }
 
 impl Snapshot {
+    pub fn white_nits(&self) -> f32 {
+        self.frame.white * 80.
+    }
+
     pub fn set_layers(&mut self, layers: gamut::Layers) {
+        if layers.light != self.layers.light {
+            self.histogram = histogram_plot(&self.channels, layers.light);
+            self.luminance = luminance_plot(&self.luma, layers.light);
+        }
         if layers != self.layers {
             self.gamut = self.distribution.draw(layers);
             self.layers = layers;
@@ -383,31 +397,80 @@ fn plot(w: usize, h: usize, pixels: impl IntoIterator<Item = [u8; 3]>) -> Arc<[u
     bmp.into()
 }
 
-fn histogram_plot(luma: [u32; 64], channels: [[u32; 256]; 3]) -> Arc<[u8]> {
+pub const CHANNELS: [[u8; 3]; 3] = [[241, 107, 112], [84, 186, 131], [99, 164, 237]];
+
+// Two bitmap pixels per bin. The release uses a shared square-root scale
+// and an 8% fill below each channel. Connect adjacent samples even at spikes.
+fn histogram_plot(channels: &[[u32; 256]; 3], light: bool) -> Arc<[u8]> {
+    const W: usize = 512;
+    const H: usize = 240;
+    let maximum = (*channels.iter().flatten().max().unwrap()).max(1) as f32;
+    let positions = channels
+        .map(|bins| bins.map(|v| (H - 2) as f32 - (v as f32 / maximum).sqrt() * (H - 15) as f32));
+    let mut pixels = vec![[0; 3]; W * H];
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let (x, y) = (i % W, i / W);
+        let shade = match (light, x >= W / 2) {
+            (true, false) => [244, 246, 248],
+            (true, true) => [235, 237, 239],
+            (false, false) => [33, 35, 38],
+            (false, true) => [43, 45, 48],
+        };
+        let grid = x > W / 2
+            && y >= 8
+            && y % 16 < 8
+            && (1..6).any(|stop| (x - W / 2).abs_diff(stop * W / 12) < 2);
+        *pixel = if grid {
+            if light { [220, 223, 225] } else { [56, 59, 62] }
+        } else {
+            shade
+        };
+    }
+    for (values, color) in positions.iter().zip(CHANNELS) {
+        for x in 1..W {
+            let a = values[(x - 1) / 2];
+            let b = values[(x / 2).min(255)];
+            let c = values[x.div_ceil(2).min(255)];
+            let (first, last) = if x % 2 == 0 {
+                ((a + b) * 0.5, b)
+            } else {
+                (a, (a + c) * 0.5)
+            };
+            let lo = first.min(last);
+            let hi = first.max(last);
+            for y in (lo as usize).saturating_sub(1)..H {
+                let distance = (lo - y as f32).max(y as f32 - hi);
+                let alpha = (1.55 - distance).clamp(if y as f32 > hi { 0.08 } else { 0. }, 1.);
+                for (dest, src) in pixels[y * W + x].iter_mut().zip(color) {
+                    *dest = (*dest as f32 * (1. - alpha) + src as f32 * alpha).round() as u8;
+                }
+            }
+        }
+    }
+    let edge = if light { [85, 88, 90] } else { [182, 184, 187] };
+    for row in pixels.as_chunks_mut::<W>().0 {
+        row[W / 2 - 1..=W / 2].fill(edge);
+    }
+    pixels[(H - 2) * W..].fill(edge);
+    plot(W, H, pixels)
+}
+
+fn luminance_plot(luma: &[u32; 64], light: bool) -> Arc<[u8]> {
     let norm = |v: u32| (1. + v as f32).ln();
     let peak = norm(*luma.iter().max().unwrap()).max(1.);
-    let max = norm(*channels.iter().flatten().max().unwrap()).max(1.);
     plot(
         512,
-        224,
-        (0..512 * 224).map(|i| {
-            let x = i % 512;
-            let y = i / 512;
-            let grid = if x % 64 == 0 || y % 56 == 0 { 64 } else { 34 };
-            if y < 112 {
-                if (112 - y) as f32 <= norm(luma[x / 8]) * 110. / peak && x % 8 != 7 {
-                    [99, 201, 247]
-                } else {
-                    [grid; 3]
-                }
-            } else {
-                let mut color = [grid; 3];
-                for j in 0..3 {
-                    if (224 - y) as f32 <= norm(channels[j][x / 2]) * 106. / max {
-                        color[j] = 233;
-                    }
-                }
-                color
+        112,
+        (0..512 * 112).map(|i| {
+            let (x, y) = (i % 512, i / 512);
+            match (
+                (112 - y) as f32 <= norm(luma[x / 8]) * 110. / peak && x % 8 != 7,
+                light,
+            ) {
+                (true, true) => [0, 105, 135],
+                (true, false) => [99, 201, 247],
+                (false, true) => [244, 246, 248],
+                (false, false) => [33, 35, 38],
             }
         }),
     )
@@ -533,8 +596,19 @@ mod tests {
             region: Region::visible((4, 1), [0.5, 1., 0.25, 0.]),
             white: 2.,
         };
-        let result = frame.measure(Default::default(), || false).unwrap();
+        let mut result = frame.measure(Default::default(), || false).unwrap();
         assert_eq!(result.count, 2);
+        assert_eq!(result.white_nits(), 160.);
+        for channel in result.channels.iter() {
+            assert_eq!((channel[0], channel[128]), (1, 1));
+        }
+        let before = result.histogram.clone();
+        result.set_layers(gamut::Layers {
+            light: true,
+            ..Default::default()
+        });
+        assert_ne!(before, result.histogram);
+        assert_eq!(&result.luminance[..2], b"BM");
         assert_eq!(result.distribution.counts(0).physical, 1);
         assert_eq!(result.mean, 80.);
         assert_eq!(result.peak, 160.);

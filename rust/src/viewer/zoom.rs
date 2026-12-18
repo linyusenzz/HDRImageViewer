@@ -88,7 +88,15 @@ impl Viewer {
 
     pub(super) fn zoom_controls(&self, ctx: &ViewContext<Self>) -> StackPanel {
         let scale = self.magnification.scale(self.scales());
-        let percentage = scale * 100.;
+        let percentage = if self.magnification == Zoom::Fit {
+            self.renderer
+                .as_ref()
+                .and_then(Renderer::fit_scale)
+                .unwrap_or(scale as f64)
+                * 100.
+        } else {
+            (scale * 100.) as f64
+        };
         let loaded = self.current.is_some();
         let interactive = loaded && self.crop.is_none();
         let label = if !loaded {
@@ -166,7 +174,7 @@ impl Viewer {
                     .minimum(1.)
                     .maximum(800.)
                     .step_frequency(1.)
-                    .value(percentage.clamp(1., 800.) as f64)
+                    .value(percentage.clamp(1., 800.))
                     .vertical_alignment(VerticalAlignment::Center)
                     .automation_id("ZoomSlider")
                     .automation_name(tr!(ZoomPercent))

@@ -117,6 +117,7 @@ pub struct Plane {
     height: u32,
     stride: u32,
     pub bits: u32,
+    nclx: Option<[i32; 4]>,
     pub pq: bool,
     pub hlg: bool,
     pub rec709: bool,
@@ -158,7 +159,12 @@ fn dimensions(w: i32, h: i32, pixel_size: usize, stride: usize) -> Result<(), St
     Ok(())
 }
 
+#[cfg(test)]
 pub fn decode(path: &Path) -> Result<Image, String> {
+    decode_for_view(path, &mut crate::decode::Origin::default())
+}
+
+pub fn decode_for_view(path: &Path, origin: &mut crate::decode::Origin) -> Result<Image, String> {
     let api = Api::get()?;
     // libheif's Windows file reader accepts UTF-8, including Chinese paths.
     let file = CString::new(path.to_str().ok_or(tr!(BadPath))?).map_err(|e| e.to_string())?;
@@ -174,11 +180,26 @@ pub fn decode(path: &Path) -> Result<Image, String> {
         (api.heif_context_get_primary_image_handle)(context.0, &mut raw).check()?;
         let handle = Owned::new(raw, api.heif_image_handle_release)?;
         let primary = decode_plane(api, &handle)?;
-        if let Pixels::Heif(base) = &primary.pixels
-            && !base.pq
+        let Pixels::Heif(base) = &primary.pixels else {
+            unreachable!()
+        };
+        let id = (api.heif_image_handle_get_item_id)(handle.0);
+        *origin = crate::decode::Origin::Heif {
+            primary: id,
+            nclx: base.nclx,
+            map: None,
+            tmap: None,
+        };
+        if !base.pq
             && !base.hlg
-            && let Some((map, mut meta)) = decode_map(api, &context, &handle, path)
+            && let Some((map, mut meta, map_id, tmap)) = decode_map(api, &context, &handle, path)
         {
+            *origin = crate::decode::Origin::Heif {
+                primary: id,
+                nclx: base.nclx,
+                map: Some(map_id),
+                tmap,
+            };
             meta.base_gamut = if base.bt2020 {
                 2.0
             } else if base.p3 || (meta.apple && !base.bt709) {
@@ -198,7 +219,7 @@ fn decode_map(
     context: &Owned,
     primary: &Owned,
     path: &Path,
-) -> Option<(Image, crate::gain::Metadata)> {
+) -> Option<(Image, crate::gain::Metadata, u32, Option<u32>)> {
     // SAFETY: these handles remain live for the lifetime of all auxiliary
     // lookups. Only the independently owned decoded plane escapes.
     unsafe {
@@ -213,7 +234,7 @@ fn decode_map(
                 {
                     meta.alternate_gamut = gamut;
                 }
-                return Some((map, meta));
+                return Some((map, meta, id, Some(item)));
             }
         }
         let mut ids = [0; 32];
@@ -244,7 +265,12 @@ fn decode_map(
                 let ratio = apple_headroom(api, primary)
                     .or_else(|| apple_headroom(api, &aux))
                     .unwrap_or(8.0);
-                return Some((decode_plane(api, &aux).ok()?, crate::apple::metadata(ratio)));
+                return Some((
+                    decode_plane(api, &aux).ok()?,
+                    crate::apple::metadata(ratio),
+                    id,
+                    None,
+                ));
             }
         }
     }
@@ -383,15 +409,22 @@ fn decode_plane(api: &Api, handle: &Owned) -> Result<Image, String> {
         if status.code != 0 {
             status = (api.heif_image_get_nclx_color_profile)(image.0, &mut profile);
         }
-        let (primaries, transfer) = if status.code == 0 && !profile.is_null() {
-            let tags = ((*profile).primaries, (*profile).transfer);
+        let nclx = if status.code == 0 && !profile.is_null() {
+            let tags = [
+                (*profile).primaries,
+                (*profile).transfer,
+                (*profile).matrix,
+                (*profile).full_range as i32,
+            ];
             (api.heif_nclx_color_profile_free)(profile);
-            tags
+            Some(tags)
         } else {
-            (2, 2) // unspecified
+            None
         };
+        let [primaries, transfer, ..] = nclx.unwrap_or([2, 2, 2, 0]);
         let plane = Plane {
             _image: image,
+            nclx,
             data,
             width: width as u32,
             height: height as u32,

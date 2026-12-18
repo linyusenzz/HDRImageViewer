@@ -62,6 +62,7 @@ pub enum Message {
     File(actions::Update),
     Size(WindowSize),
     WindowEvent(display::WindowEvent),
+    DiagnosticsExpanded(bool),
     ExifExpanded(bool),
     Exif(Key, String),
     Wheel(i32, bool, windows::Foundation::Point),
@@ -129,11 +130,10 @@ pub struct Viewer {
     has_gain: bool,
     hdr: bool,
     apple: bool,
-    info: String,
+    diagnostics_open: bool,
     status: String,
     format: String,
     decoder: String,
-    signal: (&'static str, &'static str),
     exif_open: bool,
     exif: Option<String>,
     exif_job: Option<ComponentTask>,
@@ -188,14 +188,13 @@ impl Viewer {
             return Ok(());
         }
         self.viewport = (width, height);
-        let w = (width * scale_x as f64).round().max(1.0) as u32;
-        let h = (height * scale_y as f64).round().max(1.0) as u32;
+        let w = (width * scale_x as f64).round_ties_even().max(1.0) as u32;
+        let h = (height * scale_y as f64).round_ties_even().max(1.0) as u32;
         if self.renderer.is_none() {
             self.renderer = Some(Renderer::new(w, h)?);
         }
         let renderer = self.renderer.as_mut().unwrap();
-        renderer.resize(w, h)?;
-        renderer.set_scale(scale_x, scale_y)?;
+        renderer.set_panel(self.viewport, scale_x, scale_y)?;
         if self.binding != Some(binding) {
             let sender = ctx.sender();
             if !self
@@ -343,8 +342,6 @@ impl Viewer {
             self.file_actions.format = Default::default();
         }
         self.apple = texture.apple();
-        self.info = texture.info();
-        self.signal = texture.signal();
         if let Some(job) = self.exif_job.take() {
             job.cancel();
         }
@@ -578,6 +575,7 @@ impl Viewer {
                     navigation::Wheel::Pending => {}
                 }
             }
+            Message::DiagnosticsExpanded(open) => self.diagnostics_open = open,
             Message::ExifExpanded(open) => self.exif_open = open,
             Message::Exif(key, text) => {
                 if self.current.as_ref() == Some(&key) {

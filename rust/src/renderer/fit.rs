@@ -53,10 +53,12 @@ impl Renderer {
     }
 
     pub fn fit_needs_source(&self) -> bool {
-        let Some(Texture {
-            fit: State::Cached(frame),
-            ..
-        }) = self.texture.as_ref()
+        let Some(
+            texture @ Texture {
+                fit: State::Cached(frame),
+                ..
+            },
+        ) = self.texture.as_ref()
         else {
             return false;
         };
@@ -67,7 +69,11 @@ impl Renderer {
             clip: current.prefs.clip,
             ..frame.controls.prefs
         };
-        self.size != frame.size || current != frame.controls || self.heatmap || self.split.is_some()
+        self.size != frame.size
+            || self.layout(texture, 1.) != frame.layout
+            || current != frame.controls
+            || self.heatmap
+            || self.split.is_some()
     }
 
     // Restoring the same file must keep any zoom and pan entered during decode.
@@ -106,7 +112,7 @@ impl Renderer {
         if w * (self.size.0 as f32) < 1. || h * (self.size.1 as f32) < 1. {
             return;
         }
-        let layout = [w, h, offset(w, 0.), offset(h, 0.)];
+        let layout = self.layout(texture, 1.);
         // On allocation failure retain the complete original texture.
         let Ok((view, frame)) = self.make_fit_frame(texture, layout) else {
             return;
@@ -203,10 +209,11 @@ impl Renderer {
         let context = &self.context;
         unsafe {
             let layout = self.layout(texture, zoom);
-            if self.size == frame.size && (zoom == 1. || layout == frame.actual_layout) {
+            if self.size == frame.size && (layout == frame.layout || layout == frame.actual_layout)
+            {
                 // Pixel-for-pixel scRGB copy. No second filter or tone curve.
                 let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-                let source = if zoom == 1. {
+                let source = if layout == frame.layout {
                     &frame.buffer
                 } else {
                     &frame.actual

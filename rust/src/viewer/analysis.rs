@@ -1,7 +1,9 @@
+mod diagram;
 use super::*;
+use crate::i18n::count;
 use crate::renderer::analysis::gamut::{self, Layers, PRIMARIES, THRESHOLDS};
 use crate::renderer::analysis::{BANDS, Pending, Snapshot};
-use inspector::{caption, row};
+use inspector::caption;
 use std::{
     cell::Cell,
     rc::Rc,
@@ -36,6 +38,7 @@ struct GamutPair {
 }
 
 pub enum Update {
+    ResetAssist,
     Overlay(bool),
     Density(u64, Box<gamut::Distribution>),
     Refresh,
@@ -50,6 +53,18 @@ pub enum Update {
 }
 
 impl Tools {
+    fn set_layers(&mut self, layers: Layers) {
+        if layers == self.layers {
+            return;
+        }
+        if let Some(pair) = &mut self.pair {
+            pair.bitmap = pair.sdr.plot(layers, Some(&pair.hdr));
+        }
+        if let Some(s) = &mut self.snapshot {
+            s.set_layers(layers);
+        }
+        self.layers = layers;
+    }
     pub(super) fn clear(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.timer = None;
@@ -90,14 +105,17 @@ fn classification(c: gamut::Counts) -> String {
     let pct = 100. * f64::from(c.non_physical) / f64::from((c.non_physical + c.physical).max(1));
     let mut summary = tr!(
         GamutClassifiedCounts,
-        c.physical,
-        c.non_physical,
+        count(c.physical),
+        count(c.non_physical),
         format_args!("{pct:.2}%"),
-        c.dark,
-        c.invalid
+        count(c.dark),
+        count(c.invalid)
     );
     if c.outside > 0 {
-        summary.push_str(&format!("\n{}", tr!(GamutNonPhysicalOffPlot, c.outside)));
+        summary.push_str(&format!(
+            "\n{}",
+            tr!(GamutNonPhysicalOffPlot, count(c.outside))
+        ));
     }
     summary
 }
@@ -105,7 +123,9 @@ impl Viewer {
     pub(super) fn sync_analysis(&mut self, ctx: &ComponentContext<Self>) {
         let active =
             self.analysis_visible() && !self.renderer.as_ref().is_some_and(Renderer::has_fit_frame);
+        let light = self.light();
         let t = &mut self.tools;
+        t.set_layers(Layers { light, ..t.layers });
         let comparing = active && self.tab == 2 && self.has_gain && t.compare_requested;
         if comparing != t.comparing {
             t.dirty = true;
@@ -133,6 +153,11 @@ impl Viewer {
         let zoom = self.zoom();
         let t = &mut self.tools;
         match update {
+            Update::ResetAssist => {
+                t.heatmap = false;
+                t.split = None;
+                self.draw()?;
+            }
             Update::Heat(v) if t.heatmap != v => {
                 t.heatmap = v;
                 self.draw()?;
@@ -146,15 +171,7 @@ impl Viewer {
                 self.draw()?;
             }
             Update::Overlay(enabled) => t.compare_requested = enabled && self.has_gain,
-            Update::Layers(layers) if layers.filter < THRESHOLDS.len() && layers != t.layers => {
-                if let Some(pair) = &mut t.pair {
-                    pair.bitmap = pair.sdr.plot(layers, Some(&pair.hdr));
-                }
-                t.layers = layers;
-                if let Some(s) = &mut t.snapshot {
-                    s.set_layers(layers);
-                }
-            }
+            Update::Layers(layers) if layers.filter < THRESHOLDS.len() => t.set_layers(layers),
             Update::Refresh => t.dirty = true,
             Update::Capture(v) if t.version == v => {
                 let Some(r) = self.renderer.as_ref() else {
@@ -340,6 +357,7 @@ impl Viewer {
         items.push(
             CheckBox::new()
                 .automation_id("GamutComparisonToggle")
+                .margin(Thickness::new(0., 6., 0., 4.))
                 .automation_name(tr!(GamutComparisonLabel_Text))
                 .is_enabled(self.has_gain)
                 .is_checked(self.tools.comparing)
@@ -353,10 +371,10 @@ impl Viewer {
                 }))
                 .into(),
         );
-        items.push(caption(tr!(GamutDarkFilter_Header)).into());
         items.push(
             ComboBox::new()
                 .automation_id("GamutDarkFilter")
+                .header(tr!(GamutDarkFilter_Header))
                 .automation_name(format!(
                     "{} · {}",
                     tr!(GamutDarkFilter_Header),
@@ -376,11 +394,23 @@ impl Viewer {
         items.push(
             CheckBox::new()
                 .automation_id("GamutNonPhysicalToggle")
+                .margin(Thickness::new(0., 4., 0., 4.))
                 .automation_name(tr!(GamutNonPhysicalLabel_Text))
                 .content(
-                    TextBlock::new()
-                        .text(tr!(GamutNonPhysicalLabel_Text))
-                        .text_wrapping(TextWrapping::Wrap),
+                    Grid::new()
+                        .columns([GridLength::Auto, GridLength::STAR])
+                        .column_spacing(8.)
+                        .children((
+                            TextBlock::new().text("×").foreground(if self.light() {
+                                Color::argb(255, 196, 43, 28)
+                            } else {
+                                Color::argb(255, 255, 125, 133)
+                            }),
+                            TextBlock::new()
+                                .grid_column(1)
+                                .text(tr!(GamutNonPhysicalLabel_Text))
+                                .text_wrapping(TextWrapping::Wrap),
+                        )),
                 )
                 .is_checked(layers.non_physical)
                 .on_is_checked_changed(ctx.callback(move |v: Option<bool>| {
@@ -395,15 +425,8 @@ impl Viewer {
 
     fn comparison_view(&self, ctx: &ViewContext<Self>, pair: &GamutPair, items: &mut Vec<View>) {
         let layers = self.tools.layers;
-        items.push(
-            Image::new()
-                .source_data(EncodedImage::new(pair.bitmap.clone()))
-                .stretch(Stretch::Uniform)
-                .height(288.)
-                .automation_name(tr!(GamutComparisonSubtitle))
-                .automation_id("GamutOverlayImage")
-                .into(),
-        );
+        items.push(self.xy_plot(pair.bitmap.clone(), true));
+        let [sdr, hdr, overlap] = layers.colors();
         let label = |[r, g, b]: [u8; 3], name: &'static str| {
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
@@ -440,16 +463,20 @@ impl Viewer {
                 .columns([GridLength::STAR; 3])
                 .column_spacing(6.)
                 .children((
-                    source(0, "GamutSdrLayerToggle", "SDR", gamut::SDR),
-                    source(1, "GamutAlternateLayerToggle", "HDR", gamut::HDR),
-                    label(gamut::OVERLAP, tr!(GamutComparisonOverlap_Text)).grid_column(2),
+                    source(0, "GamutSdrLayerToggle", "SDR", sdr),
+                    source(1, "GamutAlternateLayerToggle", "HDR", hdr),
+                    label(overlap, tr!(GamutComparisonOverlap_Text)).grid_column(2),
                 ))
                 .into(),
         );
         self.gamut_boundaries(ctx, items);
         let sdr = pair.sdr.counts(layers.filter);
         let hdr = pair.hdr.counts(layers.filter);
-        let summary = tr!(GamutComparisonCounts, sdr.physical, hdr.physical);
+        let summary = tr!(
+            GamutComparisonCounts,
+            count(sdr.physical),
+            count(hdr.physical)
+        );
         items.push(caption(summary).automation_id("GamutSummaryText").into());
         for (name, c) in [("SDR", sdr), ("HDR", hdr)] {
             items.push(caption(format!("{name} · {}", classification(c))).into());
@@ -492,12 +519,6 @@ impl Viewer {
     fn gamut_view(&self, ctx: &ViewContext<Self>, snapshot: &Snapshot, items: &mut Vec<View>) {
         let t = &self.tools;
         let layers = t.layers;
-        let mut display = vec![View::from(
-            Image::new()
-                .source_data(EncodedImage::new(snapshot.gamut.clone()))
-                .stretch(Stretch::Uniform)
-                .automation_name(tr!(GamutDiagramDescription)),
-        )];
         let mut note = tr!(ChromaticitySampleText_Text).to_string();
         if let Some((point @ [x, y], lum)) = t.point {
             let gates = PRIMARIES.map(|p| {
@@ -514,26 +535,7 @@ impl Viewer {
                 gates[1],
                 gates[2]
             );
-            if gamut::in_plot(point) {
-                // Position the sample over the diagram without re-encoding its bitmap.
-                for (w, h) in [(13., 2.), (2., 13.)] {
-                    display.push(
-                        Border::new()
-                            .width(w)
-                            .height(h)
-                            .horizontal_alignment(HorizontalAlignment::Left)
-                            .vertical_alignment(VerticalAlignment::Top)
-                            .margin(Thickness::new(
-                                (x as f64 * 320. - w / 2.).clamp(0., 256. - w),
-                                (288. - y as f64 * 320. - h / 2.).clamp(0., 288. - h),
-                                0.,
-                                0.,
-                            ))
-                            .background(Color::argb(255, 255, 243, 90))
-                            .into(),
-                    );
-                }
-            } else {
+            if !gamut::in_plot(point) {
                 note.push_str(&format!("\n{}", tr!(GamutOutOfRange)));
             }
             if lum < THRESHOLDS[layers.filter] {
@@ -544,22 +546,31 @@ impl Viewer {
         } else if !t.probe.is_empty() {
             note = tr!(GamutNoValidColor).to_string();
         }
-        items.push(
-            Grid::new()
-                .width(256.)
-                .height(288.)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .automation_id("GamutPlotSurface")
-                .children(display)
-                .into(),
-        );
+        items.push(self.xy_plot(snapshot.gamut.clone(), false));
         self.gamut_boundaries(ctx, items);
         let c = snapshot.distribution.counts(layers.filter);
         let summary = classification(c);
         items.push(caption(summary).automation_id("GamutSummaryText").into());
-        items.push(caption(note).automation_id("ChromaticitySampleText").into());
-        items.push(caption(tr!(GamutKey)).into());
-        items.push(caption(tr!(GamutClassificationHelp_Text)).into());
+        items.push(Border::new().height(1.).background(self.ink(25)).into());
+        items.push(
+            TextBlock::new()
+                .text(tr!(GamutRecentSampleTitle_Text))
+                .font_weight(FontWeight::SEMI_BOLD)
+                .into(),
+        );
+        items.push(
+            TextBlock::new()
+                .text(note)
+                .text_wrapping(TextWrapping::Wrap)
+                .is_text_selection_enabled(true)
+                .automation_id("ChromaticitySampleText")
+                .into(),
+        );
+        items.push(
+            caption(tr!(ChromaticityGamutText_Text))
+                .automation_id("ChromaticityGamutText")
+                .into(),
+        );
     }
 
     pub(super) fn analysis_panel(&self, ctx: &ViewContext<Self>) -> Vec<View> {
@@ -570,18 +581,47 @@ impl Viewer {
         } else {
             tr!(HistogramTitle_Text)
         };
+        let subtitle = if !gamut {
+            tr!(HistogramSubtitle_Text)
+        } else if t.comparing {
+            tr!(GamutComparisonSubtitle)
+        } else {
+            tr!(GamutDistributionSubtitle_Text)
+        };
         let mut items = vec![View::from(
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
                 .children((
-                    TextBlock::new()
-                        .text(title)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .vertical_alignment(VerticalAlignment::Center),
-                    chrome::icon("\u{e72c}", tr!(HistogramRefresh), "RefreshAnalysisButton")
-                        .grid_column(1)
-                        .on_click(ctx.callback(|()| Message::Tools(Update::Refresh)))
-                        .tooltip(tr!(GamutRefreshToolTip)),
+                    StackPanel::new()
+                        .spacing(2.)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            TextBlock::new()
+                                .text(title)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_wrapping(TextWrapping::Wrap),
+                            caption(subtitle),
+                        )),
+                    chrome::icon(
+                        "\u{e72c}",
+                        if gamut {
+                            tr!(GamutRefreshAnalysis)
+                        } else {
+                            tr!(HistogramRefresh)
+                        },
+                        if gamut {
+                            "RefreshGamutButton"
+                        } else {
+                            "RefreshAnalysisButton"
+                        },
+                    )
+                    .grid_column(1)
+                    .on_click(ctx.callback(|()| Message::Tools(Update::Refresh)))
+                    .tooltip(if gamut {
+                        tr!(GamutRefreshToolTip)
+                    } else {
+                        tr!(HistogramRefreshToolTip)
+                    }),
                 )),
         )];
         if self.current.is_none() {
@@ -593,23 +633,7 @@ impl Viewer {
                 );
                 return items;
             } else {
-                items.push(caption(tr!(HistogramSubtitle_Text)).into());
-                items.push(
-                    Border::new()
-                        .height(126.)
-                        .background(self.ink(12))
-                        .corner_radius(7.)
-                        .content(
-                            caption(tr!(HistogramEmptyText_Text))
-                                .automation_id("HistogramEmptyText")
-                                .horizontal_alignment(HorizontalAlignment::Center)
-                                .vertical_alignment(VerticalAlignment::Center),
-                        )
-                        .into(),
-                );
-                items.push(caption(tr!(HistogramWhiteText_Text)).into());
-                items.push(row(tr!(HistogramAvgLuminance_Text), "—".into()).into());
-                items.push(row(tr!(HistogramPeakLuminance_Text), "—".into()).into());
+                self.histogram_view(None, &mut items);
             }
         } else {
             if gamut {
@@ -623,35 +647,13 @@ impl Viewer {
                 if gamut {
                     self.gamut_view(ctx, snapshot, &mut items);
                 } else {
+                    self.histogram_view(Some(snapshot), &mut items);
                     items.push(
-                        Image::new()
-                            .source_data(EncodedImage::new(snapshot.histogram.clone()))
-                            .stretch(Stretch::Uniform)
-                            .height(126.)
-                            .automation_name(tr!(LumaChart))
+                        caption(tr!(AnalysisPixelCountFormat, count(snapshot.count)))
+                            .automation_id("AnalysisSummary")
                             .into(),
                     );
-                    items.push(caption(tr!(LumaScale)).into());
-                    items.push(
-                        row(
-                            tr!(HistogramAvgLuminance_Text),
-                            format!("{:.2} {}", snapshot.mean, tr!(Nits)),
-                        )
-                        .into(),
-                    );
-                    items.push(
-                        row(
-                            tr!(HistogramPeakLuminance_Text),
-                            format!("{:.2} {}", snapshot.peak, tr!(Nits)),
-                        )
-                        .into(),
-                    );
                 }
-                items.push(
-                    caption(tr!(AnalysisPixelCountFormat, snapshot.count))
-                        .automation_id("AnalysisSummary")
-                        .into(),
-                );
             } else {
                 items.push(
                     caption(t.error.as_deref().unwrap_or(tr!(AnalysisAnalyzingPreview))).into(),
@@ -659,11 +661,48 @@ impl Viewer {
             }
             if gamut {
                 items.push(
-                    caption("CIE 2019 · CIE 1931 xy · 380–700 nm · 1 nm · CC BY-SA 4.0").into(),
+                    Button::new()
+                        .automation_id("GamutAboutButton")
+                        .style(ButtonStyle::Subtle)
+                        .content(tr!(GamutAboutButton_Content))
+                        .flyout_with(Flyout::rich(
+                            ScrollViewer::new()
+                                .max_height(350.)
+                                .max_width(300.)
+                                .content(StackPanel::new().spacing(10.).children((
+                                    caption(tr!(GamutAboutDescription_Text)),
+                                    caption(tr!(GamutClassificationHelp_Text)),
+                                    caption(
+                                        "CIE 2019 · CIE 1931 xy · 380–700 nm · 1 nm · CC BY-SA 4.0",
+                                    ),
+                                ))),
+                        )),
                 );
+
                 return items;
             }
         }
+        items.push(Border::new().height(1.).background(self.ink(20)).into());
+        items.push(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((
+                    TextBlock::new()
+                        .text(tr!(AnalysisScreenAssist_Text))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    chrome::icon(
+                        "\u{e777}",
+                        tr!(AnalysisCloseAssist),
+                        "ResetViewerToolsButton",
+                    )
+                    .grid_column(1)
+                    .is_enabled(t.heatmap || t.split.is_some())
+                    .on_click(ctx.callback(|()| Message::Tools(Update::ResetAssist)))
+                    .tooltip(tr!(AnalysisCloseAssistToolTip)),
+                ))
+                .into(),
+        );
         let toggle =
             |id: &'static str, label: &'static str, value: bool, change: fn(bool) -> Update| {
                 ToggleButton::new()
@@ -789,9 +828,7 @@ impl Viewer {
                 )
                 .into(),
         );
-        if self.current.is_some() {
-            items.push(caption(tr!(HistogramSubtitle_Text)).into());
-        }
+        items.push(self.histogram_about());
         items
     }
 }

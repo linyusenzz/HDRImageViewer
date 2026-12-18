@@ -174,8 +174,21 @@ impl Metadata {
     }
 }
 
+/// Marker evidence is independent of whether the secondary image decoded.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Jpeg {
+    pub icc: bool,
+    pub iso: bool,
+    pub adobe: bool,
+    pub apple: bool,
+    pub span: Option<(u64, u64)>,
+}
+
 #[derive(Default)]
 struct Header {
+    icc: bool,
+    adobe: bool,
+    iso_marker: bool,
     apple: bool,
     ratio: Option<f32>,
     marked: bool,
@@ -217,6 +230,7 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
             0xe1 => {
                 if data.windows(12).any(|s| s == b"hdr-gain-map") {
                     h.marked = true;
+                    h.adobe = true;
                     h.xmp = h.xmp.or_else(|| Metadata::adobe(&data));
                 }
                 if data
@@ -231,6 +245,7 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
                 }
             }
             0xe2 if data.starts_with(b"ICC_PROFILE\0") => {
+                h.icc = true;
                 if let Some(out) = profile.as_deref_mut() {
                     // Preserve ICC APP2 segments including their sequence numbers.
                     if out.len() + data.len() + 4 > 16 * 1024 * 1024 {
@@ -250,6 +265,7 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
             0xe2 => {
                 if let Some(raw) = data.strip_prefix(b"urn:iso:std:iso:ts:21496:-1\0") {
                     h.marked = true;
+                    h.iso_marker = true;
                     h.iso = h.iso.or_else(|| Metadata::iso(raw));
                 }
             }
@@ -285,21 +301,29 @@ fn scan_end(input: &mut impl BufRead) -> Option<()> {
     }
 }
 
-pub fn jpeg(path: &Path) -> Option<(Metadata, Vec<u8>)> {
-    jpeg_pair(BufReader::new(File::open(path).ok()?))
+pub fn jpeg(path: &Path, markers: &mut Jpeg) -> Option<(Metadata, Vec<u8>)> {
+    jpeg_pair(BufReader::new(File::open(path).ok()?), markers)
 }
 
-fn jpeg_pair(mut file: impl BufRead + Seek) -> Option<(Metadata, Vec<u8>)> {
-    let (meta, start, size) = jpeg_layout(&mut file)?;
+fn jpeg_pair(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Metadata, Vec<u8>)> {
+    let (meta, start, size) = jpeg_layout(&mut file, markers)?;
+    markers.span = Some((start, size));
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut data = vec![0; size as usize];
     file.read_exact(&mut data).ok()?;
     Some((meta, data))
 }
 
-fn jpeg_layout(mut file: impl BufRead + Seek) -> Option<(Metadata, u64, u64)> {
+fn jpeg_layout(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Metadata, u64, u64)> {
     const MAX: u64 = 128 * 1024 * 1024;
     let base = header(&mut file, None)?;
+    *markers = Jpeg {
+        icc: base.icc,
+        iso: base.iso_marker,
+        adobe: base.adobe,
+        apple: base.apple,
+        span: None,
+    };
     let origin = file.stream_position().ok()?;
     let mut input = (&mut file).take(MAX);
     scan_end(&mut input)?;
@@ -321,6 +345,9 @@ fn jpeg_layout(mut file: impl BufRead + Seek) -> Option<(Metadata, u64, u64)> {
         let start = MAX - input.limit() - 2;
         let mut stream = std::io::Cursor::new([0xff, 0xd8]).chain(&mut input);
         let gain = header(&mut stream, None)?;
+        markers.iso |= gain.iso_marker;
+        markers.adobe |= gain.adobe;
+        markers.apple |= gain.apple;
         scan_end(&mut stream)?;
         let span = (start, MAX - input.limit() - start, gain.gamut);
         if let Some(meta) = gain.iso.or(gain.xmp).or_else(|| {
@@ -354,7 +381,7 @@ fn jpeg_layout(mut file: impl BufRead + Seek) -> Option<(Metadata, u64, u64)> {
 
 pub fn jpeg_profiles(path: &Path) -> Option<(Metadata, [Vec<u8>; 2])> {
     let mut file = BufReader::new(File::open(path).ok()?);
-    let (meta, start, size) = jpeg_layout(&mut file)?;
+    let (meta, start, size) = jpeg_layout(&mut file, &mut Jpeg::default())?;
     if meta.apple || meta.headroom[0] > meta.headroom[1] {
         return None;
     }
@@ -427,11 +454,24 @@ mod tests {
         let empty = jpeg(b"");
         let apple =
             jpeg(br#"<x xmlns:a="http://ns.apple.com/HDRGainMap/1.0/" a:HDRGainMapHeadroom="4"/>"#);
-        let join = |images: &[&[u8]]| jpeg_pair(std::io::Cursor::new(images.concat()));
+        let join = |images: &[&[u8]]| {
+            jpeg_pair(std::io::Cursor::new(images.concat()), &mut Jpeg::default())
+        };
         let (meta, bytes) = join(&[&empty, &empty, &apple]).unwrap();
         assert!(meta.apple);
         assert_eq!(meta.headroom, [0.0, 2.0]);
         assert_eq!(bytes, apple);
+        let mut markers = Jpeg::default();
+        jpeg_pair(
+            std::io::Cursor::new([&empty[..], &empty, &apple].concat()),
+            &mut markers,
+        )
+        .unwrap();
+        assert_eq!(
+            markers.span,
+            Some((2 * empty.len() as u64, apple.len() as u64))
+        );
+        assert!(markers.apple && !markers.adobe && !markers.iso);
         assert!(join(&[&apple, &empty]).is_some());
         assert!(join(&[&apple, &empty, &empty]).is_none());
         assert!(join(&[&empty[..empty.len() - 2], &apple]).is_none());
