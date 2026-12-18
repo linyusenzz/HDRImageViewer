@@ -1,5 +1,7 @@
 pub mod actions;
+mod exif;
 mod index;
+pub use exif::summary as exif;
 pub use index::{Album, Catalog, retry_direction};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -121,62 +123,12 @@ pub fn can_read_background(path: &Path) -> bool {
     local(unsafe { GetFileAttributesW(&HSTRING::from(path.as_os_str())) })
 }
 
-/// Query the installed Shell metadata provider only when the EXIF section
-/// is expanded. The property formatter handles rationals, dates and units.
-pub fn exif(path: &Path) -> windows::core::Result<String> {
-    use windows::Win32::{
-        Storage::EnhancedStorage::*,
-        System::Com::{
-            COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
-            StructuredStorage::PropVariantClear,
-        },
-        UI::Shell::PropertiesSystem::*,
-    };
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() }
-        }
-    }
-    let mut fields = Vec::new();
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let _apartment = Apartment;
-        let store: IPropertyStore =
-            SHGetPropertyStoreFromParsingName(&HSTRING::from(path), None, GPS_DEFAULT)?;
-        for (name, key) in [
-            (tr!(ExifDateTaken), PKEY_Photo_DateTaken),
-            (tr!(Manufacturer), PKEY_Photo_CameraManufacturer),
-            (tr!(ExifCamera), PKEY_Photo_CameraModel),
-            (tr!(ExifLens), PKEY_Photo_LensModel),
-            (tr!(Aperture), PKEY_Photo_FNumber),
-            (tr!(Shutter), PKEY_Photo_ExposureTime),
-            ("ISO", PKEY_Photo_ISOSpeed),
-            (tr!(Focal), PKEY_Photo_FocalLength),
-            (tr!(ExposureBias), PKEY_Photo_ExposureBias),
-        ] {
-            let Ok(mut value) = store.GetValue(&key) else {
-                continue;
-            };
-            let mut buffer = [0u16; 512];
-            let result = PSFormatForDisplay(&key, &value, PDFF_DEFAULT, &mut buffer);
-            _ = PropVariantClear(&mut value);
-            if result.is_ok() && buffer[0] != 0 {
-                let n = buffer.iter().position(|v| *v == 0).unwrap_or(buffer.len());
-                let text = String::from_utf16_lossy(&buffer[..n]);
-                fields.push(format!("{name}    {text}"));
-            }
-        }
-    }
-    Ok(fields.join("\n"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires HDR_VIEWER_INTEGRATION and the Windows JPEG property handler"]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION"]
     fn exif_reads_camera_model_on_demand() {
         let dir = PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
         let jpeg = std::fs::read(dir.join("codecs/ultrahdr-Monochrome.jpg")).unwrap();
