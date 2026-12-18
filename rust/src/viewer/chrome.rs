@@ -209,6 +209,7 @@ pub(super) struct CommandState {
     loaded: bool,
     crop: bool,
     hdr: bool,
+    exporting: bool,
 }
 
 impl Viewer {
@@ -278,7 +279,7 @@ impl Viewer {
                 },
                 action: Action::Inspector,
                 active: self.inspector_visible(),
-                enabled: !cropping,
+                enabled: !cropping && !self.file_actions.exporting(),
             },
             TitleCommand {
                 id: "ViewerToolsButton",
@@ -288,7 +289,7 @@ impl Viewer {
                 tip: tr!(ToolbarViewerToolsToolTip),
                 action: Action::Analysis,
                 active: false,
-                enabled: !cropping,
+                enabled: !cropping && !self.file_actions.exporting(),
             },
         ];
         let layout = TitleLayout::new(
@@ -305,15 +306,14 @@ impl Viewer {
         }
         let state = if self.page == Page::Image {
             let (_, layout) = self.title_commands();
-            (layout.visible < 4 && (self.crop.is_none() || layout.visible < 3)).then_some(
-                CommandState {
-                    first: layout.visible,
-                    active: self.inspector_visible(),
-                    loaded: self.current.is_some(),
-                    crop: self.crop.is_some(),
-                    hdr: self.hdr,
-                },
-            )
+            (layout.visible < 4).then_some(CommandState {
+                first: layout.visible,
+                active: self.inspector_visible(),
+                loaded: self.current.is_some(),
+                crop: self.crop.is_some(),
+                hdr: self.hdr,
+                exporting: self.file_actions.exporting(),
+            })
         } else {
             None
         };
@@ -361,7 +361,6 @@ impl Viewer {
 
     pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> TitleBar {
         let loaded = self.current.is_some();
-        let cropping = self.crop.is_some();
         let (commands, layout) = self.title_commands();
         let mut primary: Vec<View> = Vec::new();
         let mut overflow = Vec::new();
@@ -454,62 +453,54 @@ impl Viewer {
                     .tooltip(cmd.tip),
             );
         }
-        if !cropping {
-            if !overflow.is_empty() {
-                overflow.push(keyed("before-batch", AppBarSeparator::new()));
-            }
-            overflow.extend([
-                item(
-                    "BatchExportButton",
-                    tr!(ViewerCommandBatch),
-                    tr!(TopToolbarBatchExport),
-                    "\u{e8b7}",
-                    Action::Batch,
-                    true,
-                ),
-                item(
-                    "ReloadImageButton",
-                    tr!(ToolbarReloadImage),
-                    tr!(ToolbarReloadImage),
-                    "\u{e72c}",
-                    Action::Reload,
-                    loaded,
-                ),
-                keyed("before-settings", AppBarSeparator::new()),
-                item(
-                    "SettingsNavigationItem",
-                    tr!(NavSettings),
-                    tr!(NavSettings),
-                    "\u{e713}",
-                    Action::Page(Page::Settings),
-                    true,
-                ),
-                item(
-                    "AboutNavigationItem",
-                    tr!(NavAbout),
-                    tr!(NavAbout),
-                    "\u{e946}",
-                    Action::Page(Page::About),
-                    true,
-                ),
-            ]);
+        // As in the release, crop mode disables Info and Analysis only.
+        // Keep Batch, Reload, Settings and About in the secondary group.
+        if !overflow.is_empty() {
+            overflow.push(keyed("before-batch", AppBarSeparator::new()));
         }
+        overflow.extend([
+            item(
+                "BatchExportButton",
+                tr!(ViewerCommandBatch),
+                tr!(TopToolbarBatchExport),
+                "\u{e8b7}",
+                Action::Batch,
+                true,
+            ),
+            item(
+                "ReloadImageButton",
+                tr!(ToolbarReloadImage),
+                tr!(ToolbarReloadImage),
+                "\u{e72c}",
+                Action::Reload,
+                loaded,
+            ),
+            keyed("before-settings", AppBarSeparator::new()),
+            item(
+                "SettingsNavigationItem",
+                tr!(NavSettings),
+                tr!(NavSettings),
+                "\u{e713}",
+                Action::Page(Page::Settings),
+                true,
+            ),
+            item(
+                "AboutNavigationItem",
+                tr!(NavAbout),
+                tr!(NavAbout),
+                "\u{e946}",
+                Action::Page(Page::About),
+                true,
+            ),
+        ]);
         // Use the same native overflow as TopActionBar. The primary buttons
         // retain their responsive labels and checked inspector state.
-        let more: View = if cropping && layout.visible >= 3 {
-            icon("\u{e712}", tr!(More), "MoreButton")
-                .width(TitleLayout::BUTTON)
-                .height(TitleLayout::BUTTON)
-                .is_enabled(false)
-                .into()
-        } else {
-            CommandBar::new()
-                .automation_id("ViewerCommandBar")
-                .width(TitleLayout::BUTTON)
-                .height(TitleLayout::BUTTON)
-                .keyed_secondary_commands(overflow)
-                .into()
-        };
+        let more: View = CommandBar::new()
+            .automation_id("ViewerCommandBar")
+            .width(TitleLayout::BUTTON)
+            .height(TitleLayout::BUTTON)
+            .keyed_secondary_commands(overflow)
+            .into();
         primary.push(more);
         let commands = StackPanel::new()
             .orientation(Orientation::Horizontal)

@@ -224,6 +224,9 @@ impl Action {
             Self::Escape
                 | Self::Step(_)
                 | Self::Open
+                | Self::Batch
+                | Self::Reload
+                | Self::Page(_)
                 | Self::File(_)
                 | Self::Filmstrip(None)
                 | Self::Fullscreen
@@ -636,7 +639,9 @@ impl Viewer {
                         .as_ref()
                         .is_some_and(|menu| menu.close_if_open()) => {}
             // Escape closes crop tools first. A second press leaves fullscreen.
-            Message::Action(Action::Crop | Action::Escape) if self.crop.is_some() => {
+            Message::Action(Action::Crop | Action::Escape)
+                if self.page == Page::Image && self.crop.is_some() =>
+            {
                 // Cancel stays available even when the next file has only a
                 // cached frame. Never open a deferred save after cancellation.
                 self.restore.pending = None;
@@ -661,7 +666,9 @@ impl Viewer {
                     crop.change(update);
                 }
             }
-            Message::Action(Action::Crop) if !self.loading && !self.chrome.fullscreen() => {
+            Message::Action(Action::Crop)
+                if self.page == Page::Image && !self.loading && !self.chrome.fullscreen() =>
+            {
                 self.stop_live()?;
                 self.toggle_crop(ctx)?
             }
@@ -1372,9 +1379,20 @@ fn crop_shortcuts_preserve_file_actions_and_control_editing_keys() {
         assert!(!FocusKind::Text.allows(action, true));
     }
     assert!(Action::Step(1).allowed_while_cropping());
+    for action in [
+        Action::Batch,
+        Action::Reload,
+        Action::Page(Page::Settings),
+        Action::Page(Page::About),
+        Action::Page(Page::Image),
+    ] {
+        assert!(action.allowed_while_cropping());
+    }
     assert!(!FocusKind::Adjust.allows(Action::Step(1), true));
     for action in [
         Action::Inspector,
+        Action::InspectorChecked(true),
+        Action::Analysis,
         Action::PlayMotion,
         Action::Filmstrip(Some(false)),
     ] {
