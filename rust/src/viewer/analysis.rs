@@ -2,7 +2,7 @@ mod diagram;
 use super::*;
 use crate::i18n::count;
 use crate::renderer::analysis::gamut::{self, Layers, PRIMARIES, THRESHOLDS};
-use crate::renderer::analysis::{BANDS, Pending, Snapshot};
+use crate::renderer::analysis::{Accumulator, BANDS, Measurement, Pending, Snapshot};
 use inspector::caption;
 use std::{
     cell::{Cell, OnceCell},
@@ -18,11 +18,14 @@ pub(super) struct Tools {
     divider_drag: Rc<Cell<Option<u32>>>,
     pub dirty: bool,
     active: bool,
+    opening: bool,
     compare_requested: bool,
     comparing: bool,
     base: Option<Box<gamut::Distribution>>,
     pair: Option<Box<GamutPair>>,
     pending: Option<Pending>,
+    partial: Option<Box<Accumulator>>,
+    readback: Option<((f64, f64), Pending)>,
     snapshot: Option<Box<Snapshot>>,
     timer: Option<ComponentTimer>,
     job: Option<ComponentTask>,
@@ -64,6 +67,7 @@ struct GamutPair {
 pub enum Update {
     ResetAssist,
     Overlay(bool),
+    Continue(u64, Box<Accumulator>),
     Density(u64, Box<gamut::Distribution>),
     Refresh,
     Layers(Layers),
@@ -105,6 +109,7 @@ impl Tools {
             job.cancel();
         }
         self.pending = None;
+        self.partial = None;
         self.base = None;
         self.pair = None;
         self.snapshot = None;
@@ -113,9 +118,80 @@ impl Tools {
     }
     pub(super) fn clear_probe(&mut self) {
         self.pointer.take();
+        self.readback = None;
         self.last = None;
         self.probe_timer = None;
         self.probe = Probe::Idle;
+    }
+    fn sample_pixel(
+        &mut self,
+        renderer: &Renderer,
+        zoom: f32,
+        scale: (f32, f32),
+        ctx: &ComponentContext<Viewer>,
+    ) {
+        let Some(point) = self.pointer.get() else {
+            return;
+        };
+        let retry = |delay| Some(ctx.set_timeout(delay, Message::Tools(Update::Probe)));
+        let poll = Duration::from_millis(3);
+        // An exact CPU frame supersedes any pending single-pixel copy.
+        let cached = self.snapshot.as_ref().filter(|s| s.has_samples());
+        if cached.is_some() {
+            self.readback = None;
+        }
+        if self.readback.is_none() {
+            if let Some(last) = self.last
+                && let Some(delay) = Duration::from_millis(32).checked_sub(last.elapsed())
+            {
+                self.probe_timer = retry(delay);
+                return;
+            }
+            self.last = Some(Instant::now());
+        }
+        let sample = if let Some(snapshot) = cached {
+            snapshot.sample_at(point, scale)
+        } else if let Some((_, request)) = &self.readback {
+            match renderer.poll_analysis(request) {
+                Ok(None) => {
+                    self.probe_timer = retry(poll);
+                    return;
+                }
+                Ok(Some(frame)) => frame.pixel(),
+                Err(_) => None,
+            }
+        } else {
+            match renderer.capture_pixel(zoom, point, scale) {
+                Ok(Some(request)) => {
+                    self.readback = Some((point, request));
+                    self.probe_timer = retry(poll);
+                    return;
+                }
+                _ => None,
+            }
+        };
+        // A fast mouse may move between every submission and poll. Publish
+        // this result, then sample the latest point from this same scene.
+        if self.readback.take().is_some_and(|(p, _)| p != point) {
+            self.probe_timer = retry(poll);
+        } else {
+            self.pointer.take();
+        }
+        self.probe = match sample {
+            None => Probe::Outside,
+            Some(([px, py], [r, g, b], lum)) => Probe::Pixel {
+                point: gamut::chromaticity([r, g, b]).map(|p| (p, lum)),
+                text: tr!(
+                    PixelSampleFormat,
+                    px,
+                    py,
+                    format_args!("{lum:.2}"),
+                    format_args!("{r:.3}"),
+                    format_args!("{g:.3}"),
+                    format_args!("{b:.3}")
+                ),
+            },
+        };
     }
     pub fn sampler(
         &self,
@@ -176,15 +252,25 @@ impl Viewer {
                 t.clear();
             }
         } else if !t.active || t.dirty {
+            // Let the inspector take its width before the first readback.
+            // Further layout notifications during opening restart this short
+            // wait. Once submitted, keep coalescing continuous pan and zoom.
+            if !t.active {
+                t.opening = true;
+            }
             // A pan can invalidate the frame before its queued pointer event.
             // Preserve only an unconsumed position for this document.
             let point = t.pointer.take();
+            let last = t.last;
             t.clear();
-            if t.active && !t.comparing {
+            if t.active && !t.comparing && point.is_some() {
+                t.last = last;
                 t.pointer.set(point);
+                t.probe_timer =
+                    Some(ctx.set_timeout(Duration::from_millis(1), Message::Tools(Update::Probe)));
             }
             t.timer = Some(ctx.set_timeout(
-                Duration::from_millis(160),
+                Duration::from_millis(if t.opening { 32 } else { 160 }),
                 Message::Tools(Update::Capture(t.version)),
             ));
         }
@@ -233,6 +319,7 @@ impl Viewer {
                 t.dirty = true;
             }
             Update::Capture(v) if t.version == v => {
+                t.opening = false;
                 let Some(r) = self.renderer.as_ref() else {
                     return Ok(());
                 };
@@ -241,7 +328,11 @@ impl Viewer {
                 } else {
                     Mode::Alternate
                 });
-                match r.capture(zoom, mode) {
+                let capture = match &t.partial {
+                    Some(previous) => r.capture_next(zoom, mode, previous),
+                    None => r.capture(zoom, mode),
+                };
+                match capture {
                     Ok(pending) => {
                         t.pending = Some(pending);
                         t.timer = Some(ctx.set_timeout(
@@ -249,7 +340,10 @@ impl Viewer {
                             Message::Tools(Update::Poll(v)),
                         ));
                     }
-                    Err(e) => t.error = Some(format!("{} {e}", tr!(PreviewError))),
+                    Err(e) => {
+                        t.partial = None;
+                        t.error = Some(format!("{} {e}", tr!(PreviewError)));
+                    }
                 }
             }
             Update::Poll(v) if t.version == v => {
@@ -267,28 +361,31 @@ impl Viewer {
                         t.pending = None;
                         let layers = t.layers;
                         let comparing = t.comparing;
+                        let partial = t.partial.take();
                         t.job = Some(ctx.spawn_background(move |cancel| {
-                            if comparing {
-                                return Message::Tools(
-                                    match frame.distribution(|| cancel.is_cancelled()) {
-                                        Some(d) => Update::Density(v, Box::new(d)),
-                                        None => Update::Done(v, None),
-                                    },
-                                );
-                            }
-                            Message::Tools(Update::Done(
-                                v,
-                                frame
-                                    .measure(layers, || cancel.is_cancelled())
-                                    .map(Box::new),
-                            ))
+                            Message::Tools(
+                                match frame
+                                    .advance(partial, layers, comparing, || cancel.is_cancelled())
+                                {
+                                    Some(Measurement::More(next)) => Update::Continue(v, next),
+                                    Some(Measurement::Density(d)) => Update::Density(v, d),
+                                    Some(Measurement::Complete(s)) => Update::Done(v, Some(s)),
+                                    None => Update::Done(v, None),
+                                },
+                            )
                         }));
                     }
                     Err(e) => {
+                        t.partial = None;
                         t.pending = None;
                         t.error = Some(format!("{} · {e}", tr!(AnalysisError)));
                     }
                 }
+            }
+            Update::Continue(v, totals) if v == t.version => {
+                t.job = None;
+                t.partial = Some(totals);
+                return self.update_analysis(ctx, Update::Capture(v));
             }
             Update::Density(v, density) if v == t.version && t.comparing => {
                 t.job = None;
@@ -322,35 +419,13 @@ impl Viewer {
             }
             Update::Probe => {
                 t.probe_timer = None;
-                let Some((x, y)) = t.pointer.get() else {
-                    return Ok(());
-                };
-                if let Some(last) = t.last
-                    && let Some(delay) = Duration::from_millis(32).checked_sub(last.elapsed())
-                {
-                    t.probe_timer = Some(ctx.set_timeout(delay, Message::Tools(Update::Probe)));
+                if !t.active || t.comparing || t.pointer.get().is_none() {
                     return Ok(());
                 }
-                let Some(snapshot) = &t.snapshot else {
+                let Some(renderer) = &self.renderer else {
                     return Ok(());
                 };
-                t.pointer.take();
-                t.last = Some(Instant::now());
-                t.probe = match snapshot.sample_at((x, y), self.viewport_scale) {
-                    None => Probe::Outside,
-                    Some(([px, py], [r, g, b], lum)) => Probe::Pixel {
-                        point: gamut::chromaticity([r, g, b]).map(|p| (p, lum)),
-                        text: tr!(
-                            PixelSampleFormat,
-                            px,
-                            py,
-                            format_args!("{lum:.2}"),
-                            format_args!("{r:.3}"),
-                            format_args!("{g:.3}"),
-                            format_args!("{b:.3}")
-                        ),
-                    },
-                };
+                t.sample_pixel(renderer, zoom, self.viewport_scale, ctx);
             }
             _ => {}
         }

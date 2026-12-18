@@ -2,7 +2,6 @@
 //! pixel coordinates and pitch, including during export and inspection.
 use super::*;
 use crate::decode::{Strip, strips};
-use windows::Win32::Foundation::RECT;
 
 pub(super) struct Strips {
     // Identifies the upload across moves without keeping any source SRV alive.
@@ -149,6 +148,7 @@ pub(super) fn draw(
     context: &ID3D11DeviceContext,
     texture: &Texture,
     scene: &Scene,
+    bounds: RECT,
     draw: impl Fn(Patch<'_>, Option<Patch<'_>>),
 ) {
     let base = texture.strips.as_deref();
@@ -161,21 +161,26 @@ pub(super) fn draw(
         );
         return;
     };
-    let bounds = RECT {
-        left: 0,
-        top: 0,
-        right: scene.size.0 as i32,
-        bottom: scene.size.1 as i32,
+    // Resolve all strip intersections in canvas space, then translate the
+    // final scissor to the local render target (possibly just one pixel).
+    let scissor = |rect: RECT| {
+        let local = RECT {
+            left: rect.left - bounds.left,
+            top: rect.top - bounds.top,
+            right: rect.right - bounds.left,
+            bottom: rect.bottom - bounds.top,
+        };
+        unsafe { context.RSSetScissorRects(Some(&[local])) };
     };
     unsafe { context.RSSetState(&state.rasterizer) };
     visit(scene, &texture.view, base, bounds, |primary, region| {
         if let Some(gain) = gain {
             visit(scene, &gain.view, aux, region, |map, overlap| {
-                unsafe { context.RSSetScissorRects(Some(&[overlap])) };
+                scissor(overlap);
                 draw(primary, Some(map));
             });
         } else {
-            unsafe { context.RSSetScissorRects(Some(&[region])) };
+            scissor(region);
             draw(primary, None);
         }
     });

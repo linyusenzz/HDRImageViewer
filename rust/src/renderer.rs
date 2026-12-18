@@ -19,7 +19,7 @@ use crate::{
 use samples::Grid;
 use windows::{
     Win32::{
-        Foundation::{E_POINTER, HMODULE},
+        Foundation::{E_POINTER, HMODULE, RECT},
         Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*, Dxgi::*},
     },
     core::{Error, IUnknown, Interface, Result as WinResult},
@@ -327,6 +327,7 @@ pub struct Renderer {
     pub split: Option<f32>,
     pub heatmap: bool,
     heat: std::cell::RefCell<Option<analysis::Heatmap>>,
+    probe: std::cell::RefCell<Option<analysis::ProbeTarget>>,
     size: (u32, u32),
     panel_pixels: (f64, f64),
     pan: (f32, f32),
@@ -445,6 +446,7 @@ impl Renderer {
                 split: None,
                 heatmap: false,
                 heat: Default::default(),
+                probe: Default::default(),
                 controls: Controls::default(),
                 size: (width, height),
                 panel_pixels: (width as f64, height as f64),
@@ -948,6 +950,24 @@ impl Renderer {
     }
 
     fn render_to(&self, target: &ID3D11RenderTargetView, texture: &Texture, scene: Scene) {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: scene.size.0 as i32,
+            bottom: scene.size.1 as i32,
+        };
+        self.render_window(target, texture, scene, bounds);
+    }
+
+    // Keep the original projection and filter footprint when only a small
+    // portion of the canvas is needed for clean FP16 readback.
+    fn render_window(
+        &self,
+        target: &ID3D11RenderTargetView,
+        texture: &Texture,
+        scene: Scene,
+        bounds: RECT,
+    ) {
         debug_assert!(!texture.cached_frame());
         let (width, height) = (scene.size.0 as f32, scene.size.1 as f32);
         // Each tile uses the same panel-space boundary, including gain-map tiles.
@@ -1001,6 +1021,9 @@ impl Renderer {
                 }
                 if let Some(p) = &wide {
                     p.configure(&mut constants);
+                    // WideDisplay addresses its reduced image with SV_Position.
+                    constants.gain_map[0][0] -= bounds.left as f32;
+                    constants.gain_map[0][1] -= bounds.top as f32;
                 }
                 if let Some(gain) = gain {
                     for (parameter, v) in constants.gain_map.iter_mut().zip(base.map_to(gain)) {
@@ -1040,6 +1063,8 @@ impl Renderer {
             self.context
                 .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: -(bounds.left as f32),
+                TopLeftY: -(bounds.top as f32),
                 Width: width,
                 Height: height,
                 MaxDepth: 1.0,
@@ -1064,7 +1089,7 @@ impl Renderer {
             {
                 present(strips::Patch::full(view, &scene), None);
             } else {
-                strips::draw(&self.context, texture, &scene, present);
+                strips::draw(&self.context, texture, &scene, bounds, present);
             }
             self.context.PSSetShaderResources(0, Some(&[None, None]));
             if linear.is_some() {

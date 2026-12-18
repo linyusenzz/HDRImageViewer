@@ -686,6 +686,59 @@ mod tests {
     }
 
     #[test]
+    fn wic_png_cicp_takes_precedence_over_srgb_and_gamma() {
+        use png::{BitDepth, ColorType, Encoder, chunk};
+
+        let path = std::env::temp_dir().join(format!("hdr-cicp-{}.png", std::process::id()));
+        let rgba8 = [200, 100, 50, 128];
+        let rgba16 = [51_201u16, 25_602, 12_803, 32_768];
+        let bytes16: Vec<_> = rgba16.into_iter().flat_map(u16::to_be_bytes).collect();
+        // Keep the fallback chunks and straight RGBA samples fixed. Only the
+        // cICP fields should determine which transfer and primaries reach D3D.
+        for (tags, gamut, transfer) in [
+            ([1, 1, 0, 1], 0., 1.),   // BT.709
+            ([1, 8, 0, 1], 0., 4.),   // linear
+            ([12, 13, 0, 1], 1., 0.), // Display P3
+            ([9, 16, 0, 1], 2., 3.),  // PQ
+            ([9, 18, 0, 1], 2., 2.),  // HLG
+        ] {
+            for (depth, bytes) in [
+                (BitDepth::Eight, rgba8.as_slice()),
+                (BitDepth::Sixteen, bytes16.as_slice()),
+            ] {
+                let mut encoder = Encoder::new(File::create_new(&path).unwrap(), 1, 1);
+                encoder.set_color(ColorType::Rgba);
+                encoder.set_depth(depth);
+                let mut writer = encoder.write_header().unwrap();
+                writer.write_chunk(chunk::sRGB, &[0]).unwrap();
+                writer
+                    .write_chunk(chunk::gAMA, &45_455u32.to_be_bytes())
+                    .unwrap();
+                writer.write_chunk(chunk::cICP, &tags).unwrap();
+                writer.write_image_data(bytes).unwrap();
+                writer.finish().unwrap();
+
+                let mut origin = Origin::default();
+                let decoded = load_for_view(&path, &Scratch::default(), &mut origin, None);
+                std::fs::remove_file(&path).unwrap();
+                assert!(matches!(origin, Origin::Wic { cicp: Some(t), .. } if t == tags));
+                let color = match (depth, decoded.unwrap().ready().unwrap().pixels) {
+                    (BitDepth::Eight, Pixels::Encoded8(data, color)) => {
+                        assert_eq!(data, rgba8);
+                        color
+                    }
+                    (BitDepth::Sixteen, Pixels::Encoded16(data, color)) => {
+                        assert_eq!(data, rgba16);
+                        color
+                    }
+                    _ => panic!("lost native PNG codes for {tags:?} at {depth:?}"),
+                };
+                assert_eq!(color, Color { gamut, transfer }, "{tags:?} at {depth:?}");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires the release integration P3 JPEG"]
     fn wide_gamut_wic_keeps_p3_codes() {
         let dir = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());

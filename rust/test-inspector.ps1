@@ -3,9 +3,11 @@
 param(
     [Parameter(Mandatory)][string]$Integration,
     [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
-    [string]$Official
+    [string]$Official,
+    [switch]$LargeCanvas
 )
 $ErrorActionPreference = 'Stop'
+if ($LargeCanvas -and !$Official) { throw '-LargeCanvas needs -Official for the 4K comparison' }
 . (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
 . (Join-Path $PSScriptRoot 'bench/ViewerSize.ps1')
 $root = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\inspector-' + [guid]::NewGuid().ToString('N')))
@@ -27,6 +29,67 @@ $old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_SE
 $process = $null
 $baseline = @{}
 $probes = @{}
+function Compare-Pixel([int]$X,[int]$Y,[string]$Image) {
+    $readout = (winapp ui inspect -a $process.Id --depth 17 | Out-String -Width 500) -replace '\s+',''
+    if ($readout -notmatch 'PixelSampleTextText"预览\((\d+),(\d+)\)·([\d.]+)nits') { throw "No sample at $x,$y" }
+    $xy = "$($Matches[1]),$($Matches[2])"
+    $nits = [double]$Matches[3]
+    $key = "$image@$x,$y"
+    if ($build -eq 'official') {
+        $probes[$key] = @{ XY = $xy; Nits = $nits }
+    } else {
+        if ($probes[$key].XY -ne $xy) { throw "Source pixel $key expected $($probes[$key].XY), got $xy" }
+        $delta = [math]::Round($nits - $probes[$key].Nits,2)
+        Write-Output "Verified $key source pixel $xy, $nits nits (delta $delta)"
+    }
+}
+
+function Compare-Stats([string]$Width,[int]$Minimum = 1) {
+    $deadline = [datetime]::UtcNow.AddSeconds(5)
+    do {
+        $text = (winapp ui inspect -a $process.Id --depth 16 | Out-String -Width 500) -replace '\s+',''
+        if ($text -match 'AverageLuminanceTextText"([\d.]+)nits".*PeakLuminanceTextText"([\d.]+)nits".*AnalysisSummaryText"已分析([0-9,]+)个预览像素') {
+            $stats = [pscustomobject]@{ Mean = [double]$Matches[1]; Peak = [double]$Matches[2]; Pixels = [int]($Matches[3] -replace ',','') }
+            if ($stats.Pixels -ge $Minimum) { break }
+        }
+        if ([datetime]::UtcNow -ge $deadline) { throw "Missing $build analysis at $width" }
+        Start-Sleep -Milliseconds 250
+    } while ($true)
+    if ($build -eq 'official') {
+        $baseline[$width] = $stats
+    } else {
+        $reference = $baseline[$width]
+        if ($stats.Pixels -ne $reference.Pixels) {
+            throw "Visible pixels at $width - expected $($reference.Pixels), got $($stats.Pixels)"
+        }
+        $mean = [math]::Round($stats.Mean-$reference.Mean,1)
+        $peak = [math]::Round($stats.Peak-$reference.Peak,1)
+        Write-Output "Verified $width - $($stats.Pixels) pixels, mean $($stats.Mean) nits (delta $mean), peak $($stats.Peak) nits (delta $peak)"
+    }
+}
+
+# Optional 4K desktop case. At 150% scale this exercises a second readback
+# band and requires live 1x1 sampling after the full analysis has completed.
+function Compare-LargeAnalysis {
+    $oldDpi = [ProbeSize]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    try {
+        if (![ProbeSize]::SetWindowPos($process.MainWindowHandle,[IntPtr]::Zero,16,14,3650,2030,0x14)) {
+            throw 'Failed to size the large viewer window'
+        }
+    } finally {
+        [void][ProbeSize]::SetThreadDpiAwarenessContext($oldDpi)
+    }
+    Start-Sleep -Milliseconds 500
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    Compare-Stats '3650x2030 px' 4194305
+    foreach ($point in @(@(860,700),@(1550,1100),@(1988,1500),@(2400,1620))) {
+        $x,$y = $point
+        Invoke-ViewerInput hover --at "$x,$y" --dwell-time 180
+        Compare-Pixel $x $y 'large'
+    }
+    Invoke-ViewerInput invoke InspectorDetailsTab
+}
+
 function Compare-PixelSamples {
     # Use identical physical positions. Moving the window between samples
     # changes subpixel rounding at fractional display scales.
@@ -52,18 +115,7 @@ function Compare-PixelSamples {
                 Confirm-Details @('PixelSampleText Text "鼠标不在有效图片区域内"') @('线性 scRGB')
                 continue
             }
-            $readout = (winapp ui inspect -a $process.Id --depth 17 | Out-String -Width 500) -replace '\s+',''
-            if ($readout -notmatch 'PixelSampleTextText"预览\((\d+),(\d+)\)·([\d.]+)nits') { throw "No sample at $x,$y" }
-            $xy = "$($Matches[1]),$($Matches[2])"
-            $nits = [double]$Matches[3]
-            $key = "$image@$x,$y"
-            if ($build -eq 'official') {
-                $probes[$key] = @{ XY = $xy; Nits = $nits }
-            } else {
-                if ($probes[$key].XY -ne $xy) { throw "Source pixel $key expected $($probes[$key].XY), got $xy" }
-                $delta = [math]::Round($nits - $probes[$key].Nits,2)
-                Write-Output "Verified $key source pixel $xy, $nits nits (delta $delta)"
-            }
+            Compare-Pixel $x $y $image
         }
     }
     Invoke-ViewerInput invoke PreviousImageButton
@@ -92,27 +144,7 @@ function Compare-FitAnalysis {
     foreach ($width in 1024,1026,1028,1030,1032,1034,1036,1038,1040,1042,1044,1046) {
         if (![ProbeSize]::Resize($process.MainWindowHandle,$width,912)) { throw 'Failed to resize viewer' }
         Start-Sleep -Milliseconds 900
-        $deadline = [datetime]::UtcNow.AddSeconds(5)
-        do {
-            $text = (winapp ui inspect -a $process.Id --depth 16 | Out-String -Width 500) -replace '\s+',''
-            if ($text -match 'AverageLuminanceTextText"([\d.]+)nits".*PeakLuminanceTextText"([\d.]+)nits".*AnalysisSummaryText"已分析([0-9,]+)个预览像素') {
-                $stats = [pscustomobject]@{ Mean = [double]$Matches[1]; Peak = [double]$Matches[2]; Pixels = [int]($Matches[3] -replace ',','') }
-                break
-            }
-            if ([datetime]::UtcNow -ge $deadline) { throw "Missing $build analysis at $width DIP" }
-            Start-Sleep -Milliseconds 250
-        } while ($true)
-        if ($build -eq 'official') {
-            $baseline[$width] = $stats
-        } else {
-            $reference = $baseline[$width]
-            if ($stats.Pixels -ne $reference.Pixels) {
-                throw "Visible pixels at $width DIP - expected $($reference.Pixels), got $($stats.Pixels)"
-            }
-            $mean = [math]::Round($stats.Mean-$reference.Mean,1)
-            $peak = [math]::Round($stats.Peak-$reference.Peak,1)
-            Write-Output "Verified $width DIP - $($stats.Pixels) pixels, mean $($stats.Mean) nits (delta $mean), peak $($stats.Peak) nits (delta $peak)"
-        }
+        Compare-Stats "$width DIP"
     }
     Invoke-ViewerInput invoke InspectorDetailsTab
 }
@@ -156,6 +188,7 @@ try {
         if ($Official) {
             Compare-PixelSamples
             Compare-FitAnalysis
+            if ($LargeCanvas) { Compare-LargeAnalysis }
             if (![ProbeSize]::Resize($process.MainWindowHandle,1030,912)) { throw 'Failed to restore viewer size' }
             Start-Sleep -Milliseconds 500
         }

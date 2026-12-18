@@ -3,7 +3,7 @@
 pub mod gamut;
 use super::*;
 use std::sync::Arc;
-use windows::Win32::Foundation::E_OUTOFMEMORY;
+use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
 
 // Shared with the legend. Lower bounds are inclusive (LuminanceHeatmap.cs).
 pub const BANDS: [(u16, [u8; 3]); 8] = [
@@ -83,26 +83,63 @@ impl Region {
         [pixel(u, width), pixel(v, height)]
     }
 
-    fn target_size(self) -> WinResult<(u32, u32)> {
-        // Bound the temporary full-canvas GPU target at 256 MiB (8K UHD)
-        // and each compact staging / CPU snapshot at 128 MiB.
-        let (w, h) = self.size;
-        if u64::from(self.canvas.0) * u64::from(self.canvas.1) > 32 * 1024 * 1024
-            || u64::from(w) * u64::from(h) > 16 * 1024 * 1024
-        {
-            return Err(E_OUTOFMEMORY.into());
+    fn point(self, point: (f64, f64), scale: (f32, f32)) -> Option<(u32, u32)> {
+        // Match WinUI's panel-relative float DIPs before flooring physical pixels.
+        let index = |p: f64, scale: f32, start: u32, len: u32| {
+            let local = p as f32 - start as f32 / scale;
+            let px = f64::from(local) * f64::from(scale);
+            (0.0..f64::from(len))
+                .contains(&px)
+                .then_some(start + px as u32)
+        };
+        Some((
+            index(point.0, scale.0, self.origin.0, self.size.0)?,
+            index(point.1, scale.1, self.origin.1, self.size.1)?,
+        ))
+    }
+
+    fn bounds(self) -> RECT {
+        RECT {
+            left: self.origin.0 as i32,
+            top: self.origin.1 as i32,
+            right: (self.origin.0 + self.size.0) as i32,
+            bottom: (self.origin.1 + self.size.1) as i32,
         }
-        // A subpixel image may cover no pixel centres. D3D11 still needs
-        // nonzero dimensions, while the snapshot keeps an empty sample set.
-        if w == 0 || h == 0 {
-            return Ok((1, 1));
+    }
+
+    fn whole(self) -> Self {
+        Self::visible(self.canvas, self.layout, self.image, self.orientation)
+    }
+
+    fn rows(self, first: u32, limit: u32) -> WinResult<Self> {
+        if first == 0 && self.size.1 == 0 {
+            return Ok(self);
         }
-        Ok(self.size)
+        if first >= self.size.1 || limit < self.size.0 {
+            return Err(E_INVALIDARG.into());
+        }
+        let height = (self.size.1 - first).min(limit / self.size.0);
+        Ok(Self {
+            origin: (self.origin.0, self.origin.1 + first),
+            size: (self.size.0, height),
+            ..self
+        })
     }
 }
 
+// At most 32 MiB of FP16 readback per submission. Larger visible areas
+// are measured in order without keeping a CPU copy of the full image.
+const BAND_PIXELS: u32 = 4 * 1024 * 1024;
+pub type Sample = ([u32; 2], [f32; 3], f32);
+
+pub(super) struct ProbeTarget {
+    buffer: ID3D11Texture2D,
+    view: ID3D11RenderTargetView,
+    staging: Arc<ID3D11Texture2D>,
+}
+
 pub struct Pending {
-    staging: ID3D11Texture2D,
+    staging: Arc<ID3D11Texture2D>,
     region: Region,
     white: f32,
 }
@@ -192,11 +229,11 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn capture(
+    fn analysis_scene(
         &self,
         zoom: f32,
         comparison: Option<crate::settings::Mode>,
-    ) -> WinResult<Pending> {
+    ) -> WinResult<(&Texture, Region, Scene)> {
         let texture = self.source_texture()?;
         let layout = self.layout(texture, zoom);
         let orientation = match texture.origin {
@@ -207,53 +244,144 @@ impl Renderer {
             _ => 1,
         };
         let region = Region::visible(self.size, layout, texture.dimensions(), orientation);
-        let size = region.target_size()?;
-        // Moving the viewport can change GPU interpolation at FP16 precision.
-        // Render in the original coordinate system and crop only the copy.
-        let buffer = self.scene_buffer(self.size, false)?;
+        let mut controls = self.controls;
+        if let Some(mode) = comparison {
+            controls.prefs.mode = mode;
+            controls.prefs.clip = false;
+        }
+        Ok((
+            texture,
+            region,
+            Scene {
+                size: self.size,
+                layout,
+                controls,
+                split: if comparison.is_some() {
+                    None
+                } else {
+                    self.split
+                },
+                clean: true,
+                export: None,
+            },
+        ))
+    }
+
+    pub fn capture_pixel(
+        &self,
+        zoom: f32,
+        point: (f64, f64),
+        scale: (f32, f32),
+    ) -> WinResult<Option<Pending>> {
+        let (texture, region, scene) = self.analysis_scene(zoom, None)?;
+        let Some(origin) = region.point(point, scale) else {
+            return Ok(None);
+        };
+        let pixel = Region {
+            origin,
+            size: (1, 1),
+            ..region
+        };
+        let mut cache = self.probe.borrow_mut();
+        if cache.is_none() {
+            let buffer = self.scene_buffer((1, 1), false)?;
+            let view = unsafe {
+                created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?
+            };
+            *cache = Some(ProbeTarget {
+                buffer,
+                view,
+                staging: Arc::new(self.scene_buffer((1, 1), true)?),
+            });
+        }
+        let target = cache.as_mut().unwrap();
+        // A prior caller may still own an in-flight copy. Never overwrite it.
+        if Arc::strong_count(&target.staging) != 1 {
+            target.staging = Arc::new(self.scene_buffer((1, 1), true)?);
+        }
+        unsafe {
+            self.context.ClearRenderTargetView(&target.view, &[0.; 4]);
+            self.render_window(&target.view, texture, scene, pixel.bounds());
+            self.context
+                .CopyResource(target.staging.as_ref(), &target.buffer);
+            self.context.Flush();
+        }
+        Ok(Some(Pending {
+            staging: target.staging.clone(),
+            region: pixel,
+            white: self.controls.display.white,
+        }))
+    }
+
+    pub fn capture(
+        &self,
+        zoom: f32,
+        comparison: Option<crate::settings::Mode>,
+    ) -> WinResult<Pending> {
+        self.capture_rows(zoom, comparison, 0, BAND_PIXELS)
+    }
+
+    pub fn capture_next(
+        &self,
+        zoom: f32,
+        comparison: Option<crate::settings::Mode>,
+        partial: &Accumulator,
+    ) -> WinResult<Pending> {
+        self.capture_rows(zoom, comparison, partial.rows, BAND_PIXELS)
+    }
+
+    fn capture_rows(
+        &self,
+        zoom: f32,
+        comparison: Option<crate::settings::Mode>,
+        first: u32,
+        limit: u32,
+    ) -> WinResult<Pending> {
+        let (texture, visible, scene) = self.analysis_scene(zoom, comparison)?;
+        let region = visible.rows(first, limit)?;
+        let (w, h) = region.size;
+        // Preserve original interpolation for the common single-pass case.
+        // A small picture on a very large canvas also fits a cropped target.
+        let crop = region.size != visible.size
+            || u64::from(self.size.0) * u64::from(self.size.1) > 32 * 1024 * 1024;
+        let size = (w.max(1), h.max(1));
+        let buffer = self.scene_buffer(if crop { size } else { self.size }, false)?;
         let staging = self.scene_buffer(size, true)?;
         unsafe {
             let target =
                 created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
             self.context.ClearRenderTargetView(&target, &[0.; 4]);
-            if let Some(mode) = comparison {
-                // Isolate the pair from split, heatmap and preview gamut clipping.
-                let mut controls = self.controls;
-                controls.prefs.mode = mode;
-                controls.prefs.clip = false;
-                self.render_to(
-                    &target,
-                    texture,
-                    Scene {
-                        size: self.size,
-                        layout,
-                        controls,
-                        split: None,
-                        clean: true,
-                        export: None,
-                    },
-                );
-            } else {
-                self.draw_scene(zoom, &target, true);
-            }
-            let (left, top) = region.origin;
-            let (w, h) = region.size;
             if w > 0 && h > 0 {
-                let rect = D3D11_BOX {
-                    left,
-                    top,
-                    front: 0,
-                    right: left + w,
-                    bottom: top + h,
-                    back: 1,
-                };
-                self.context
-                    .CopySubresourceRegion(&staging, 0, 0, 0, 0, &buffer, 0, Some(&rect));
+                if crop {
+                    self.render_window(&target, texture, scene, region.bounds());
+                    self.context.CopyResource(&staging, &buffer);
+                } else {
+                    self.render_to(&target, texture, scene);
+                    let (left, top) = region.origin;
+                    let rect = D3D11_BOX {
+                        left,
+                        top,
+                        front: 0,
+                        right: left + w,
+                        bottom: top + h,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &buffer,
+                        0,
+                        Some(&rect),
+                    );
+                }
             }
             self.context.Flush();
         }
         Ok(Pending {
-            staging,
+            staging: Arc::new(staging),
             region,
             white: self.controls.display.white,
         })
@@ -263,7 +391,7 @@ impl Renderer {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             match self.context.Map(
-                &request.staging,
+                request.staging.as_ref(),
                 0,
                 D3D11_MAP_READ,
                 D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
@@ -275,7 +403,7 @@ impl Renderer {
             let (w, h) = request.region.size;
             let mut pixels = Vec::new();
             if pixels.try_reserve_exact((w * h) as usize).is_err() {
-                self.context.Unmap(&request.staging, 0);
+                self.context.Unmap(request.staging.as_ref(), 0);
                 return Err(E_OUTOFMEMORY.into());
             }
             // RGBA16F staging rows may have padding. The copy owns its data
@@ -287,7 +415,7 @@ impl Renderer {
                     w as usize,
                 ));
             }
-            self.context.Unmap(&request.staging, 0);
+            self.context.Unmap(request.staging.as_ref(), 0);
             Ok(Some(Frame {
                 pixels,
                 region: request.region,
@@ -315,38 +443,26 @@ fn nits([r, g, b]: [f32; 3]) -> f32 {
     ((0.2126 * r + 0.7152 * g + 0.0722 * b) * 80.).max(0.)
 }
 
-impl Frame {
-    fn rows(&self) -> impl Iterator<Item = &[[u16; 4]]> {
-        self.pixels.chunks_exact(self.region.size.0.max(1) as usize)
-    }
+pub struct Accumulator {
+    rows: u32,
+    distribution: gamut::Distribution,
+    stats: Option<Box<Statistics>>,
+}
 
-    pub fn distribution(self, cancelled: impl Fn() -> bool) -> Option<gamut::Distribution> {
-        let mut d = gamut::Distribution::new();
-        let lut = samples::half_table();
-        for row in self.rows() {
-            if cancelled() {
-                return None;
-            }
-            for &[r, g, b, _] in row {
-                let rgb = [r, g, b].map(|v| lut[v as usize]);
-                d.add(rgb, nits(rgb));
-            }
-        }
-        Some(d)
-    }
+struct Statistics {
+    peak: f32,
+    sum: f64,
+    histogram: [u32; 64],
+    channels: [[u32; 256]; 3],
+    bins: Vec<u8>,
+}
 
-    pub fn measure(self, layers: gamut::Layers, cancelled: impl Fn() -> bool) -> Option<Snapshot> {
-        let mut mean = 0.;
-        let mut peak = 0f32;
-        let mut histogram = [0u32; 64];
-        let mut channels = [[0u32; 256]; 3];
-        let mut distribution = gamut::Distribution::new();
-        let count = self.pixels.len() as u32;
-        let lut = samples::half_table();
-        let bins: Vec<_> = lut
+impl Statistics {
+    fn new(white: f32) -> Self {
+        let bins = samples::half_table()
             .iter()
             .map(|v| {
-                let v = (v / self.white.max(0.01)).max(0.);
+                let v = (v / white.max(0.01)).max(0.);
                 let position = if v >= 1. {
                     0.5 + v.log2() / 12.
                 } else if v <= 0.0031308 {
@@ -357,6 +473,72 @@ impl Frame {
                 (position * 256.) as u8
             })
             .collect();
+        Self {
+            peak: 0.,
+            sum: 0.,
+            histogram: [0; 64],
+            channels: [[0; 256]; 3],
+            bins,
+        }
+    }
+}
+
+pub enum Measurement {
+    More(Box<Accumulator>),
+    Density(Box<gamut::Distribution>),
+    Complete(Box<Snapshot>),
+}
+
+impl Frame {
+    fn rows(&self) -> impl Iterator<Item = &[[u16; 4]]> {
+        self.pixels.chunks_exact(self.region.size.0.max(1) as usize)
+    }
+
+    fn sample(&self, (x, y): (u32, u32)) -> Option<Sample> {
+        let col = x.checked_sub(self.region.origin.0)?;
+        let row = y.checked_sub(self.region.origin.1)?;
+        let [r, g, b, _] = *self.pixels.get((row * self.region.size.0 + col) as usize)?;
+        let rgb = [r, g, b].map(samples::half);
+        rgb.iter()
+            .all(|v| v.is_finite())
+            .then(|| (self.region.source_pixel(x, y), rgb, nits(rgb)))
+    }
+
+    pub fn pixel(&self) -> Option<Sample> {
+        debug_assert_eq!(self.region.size, (1, 1));
+        self.sample(self.region.origin)
+    }
+
+    #[cfg(test)]
+    pub fn measure(self, layers: gamut::Layers, cancelled: impl Fn() -> bool) -> Option<Snapshot> {
+        match self.advance(None, layers, false, cancelled)? {
+            Measurement::Complete(snapshot) => Some(*snapshot),
+            _ => unreachable!("Expected a single analysis band"),
+        }
+    }
+
+    // The worker owns these totals while processing one band. Only the last
+    // band can publish an image, so cancellation never exposes partial counts.
+    pub fn advance(
+        mut self,
+        previous: Option<Box<Accumulator>>,
+        layers: gamut::Layers,
+        density_only: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Measurement> {
+        if cancelled() {
+            return None;
+        }
+        let mut totals = previous.unwrap_or_else(|| {
+            Box::new(Accumulator {
+                rows: 0,
+                distribution: gamut::Distribution::new(),
+                stats: (!density_only).then(|| Box::new(Statistics::new(self.white))),
+            })
+        });
+        let region = self.region.whole();
+        debug_assert_eq!(self.region.origin.1, region.origin.1 + totals.rows);
+        let lut = samples::half_table();
         for row in self.rows() {
             if cancelled() {
                 return None;
@@ -364,28 +546,50 @@ impl Frame {
             for &[r, g, b, _] in row {
                 let rgb = [r, g, b].map(|v| lut[v as usize]);
                 let value = nits(rgb);
-                peak = peak.max(value);
-                mean += value as f64;
-                histogram[(((1. + value).log2() * (64. / 10001f32.log2())) as usize).min(63)] += 1;
-                for (channel, v) in channels.iter_mut().zip([r, g, b]) {
-                    channel[bins[v as usize] as usize] += 1;
+                if let Some(ref mut stats) = totals.stats {
+                    stats.peak = stats.peak.max(value);
+                    stats.sum += value as f64;
+                    stats.histogram
+                        [(((1. + value).log2() * (64. / 10001f32.log2())) as usize).min(63)] += 1;
+                    for (channel, v) in stats.channels.iter_mut().zip([r, g, b]) {
+                        channel[stats.bins[v as usize] as usize] += 1;
+                    }
                 }
-                distribution.add(rgb, value);
+                totals.distribution.add(rgb, value);
             }
         }
-        Some(Snapshot {
-            mean: mean / count.max(1) as f64,
-            peak,
+        totals.rows += self.region.size.1;
+        if totals.rows < region.size.1 {
+            return Some(Measurement::More(totals));
+        }
+        let Accumulator {
+            distribution,
+            stats,
+            ..
+        } = *totals;
+        let Some(stats) = stats else {
+            return Some(Measurement::Density(Box::new(distribution)));
+        };
+        let count = region.size.0 * region.size.1;
+        if self.region.size != region.size {
+            // One band is never a valid lookup table for the whole preview.
+            // Large previews use the independent one-pixel pass on demand.
+            self.pixels = Vec::new();
+            self.region = region;
+        }
+        Some(Measurement::Complete(Box::new(Snapshot {
+            mean: stats.sum / count.max(1) as f64,
+            peak: stats.peak,
             count,
-            histogram: histogram_plot(&channels, layers.light),
-            luminance: luminance_plot(&histogram, layers.light),
-            luma: histogram,
-            channels: Box::new(channels),
+            histogram: histogram_plot(&stats.channels, layers.light),
+            luminance: luminance_plot(&stats.histogram, layers.light),
+            luma: stats.histogram,
+            channels: Box::new(stats.channels),
             gamut: distribution.draw(layers),
             layers,
             distribution,
             frame: self,
-        })
+        })))
     }
 }
 
@@ -411,26 +615,12 @@ impl Snapshot {
         self.sample_at((u * w as f64, v * h as f64), (1., 1.))
     }
 
-    pub fn sample_at(
-        &self,
-        point: (f64, f64),
-        scale: (f32, f32),
-    ) -> Option<([u32; 2], [f32; 3], f32)> {
-        let Region { origin, size, .. } = self.frame.region;
-        // The release receives pointer coordinates relative to the fitted
-        // image panel. WinUI transforms points in float DIPs before the
-        // app multiplies by composition scale and floors to a texel.
-        let index = |p: f64, scale: f32, start: u32, len: u32| {
-            let local = p as f32 - start as f32 / scale;
-            let px = f64::from(local) * f64::from(scale);
-            (0.0..f64::from(len)).contains(&px).then_some(px as u32)
-        };
-        let col = index(point.0, scale.0, origin.0, size.0)?;
-        let row = index(point.1, scale.1, origin.1, size.1)?;
-        let (x, y) = (col + origin.0, row + origin.1);
-        let [r, g, b, _] = self.frame.pixels[(row * size.0 + col) as usize];
-        let rgb = [r, g, b].map(samples::half);
-        Some((self.frame.region.source_pixel(x, y), rgb, nits(rgb)))
+    pub fn has_samples(&self) -> bool {
+        !self.frame.pixels.is_empty()
+    }
+
+    pub fn sample_at(&self, point: (f64, f64), scale: (f32, f32)) -> Option<Sample> {
+        self.frame.sample(self.frame.region.point(point, scale)?)
     }
 }
 
@@ -588,24 +778,23 @@ mod tests {
     }
 
     #[test]
-    fn analysis_limit_counts_only_the_visible_picture() {
+    fn bands_cover_only_visible_rows_without_skipping_the_last_one() {
         let canvas = (7680, 4320);
         let region = Region::visible(canvas, [1., 0.25, 0., 0.375], canvas, 1);
         assert_eq!(region.origin, (0, 1620));
-        assert_eq!(region.target_size().unwrap(), (7680, 1080));
-        assert!(
-            Region::visible(canvas, [1., 1., 0., 0.], canvas, 1)
-                .target_size()
-                .is_err()
-        );
-        assert!(
-            Region::visible((8192, 8192), [1., 0.1, 0., 0.45], (8192, 8192), 1)
-                .target_size()
-                .is_err()
-        );
+        for picture in [region, Region::visible(canvas, [1., 1., 0., 0.], canvas, 1)] {
+            let mut rows = 0;
+            while rows < picture.size.1 {
+                let band = picture.rows(rows, BAND_PIXELS).unwrap();
+                assert_eq!(band.origin.1, picture.origin.1 + rows);
+                assert!(band.size.0 * band.size.1 <= BAND_PIXELS);
+                rows += band.size.1;
+            }
+            assert_eq!(rows, picture.size.1);
+            assert!(picture.rows(rows, BAND_PIXELS).is_err());
+        }
         let empty = Region::visible(canvas, [1., 0.00001, 0., 0.5], canvas, 1);
-        assert_eq!(empty.target_size().unwrap(), (1, 1));
-        assert_eq!(empty.size, (0, 0));
+        assert_eq!(empty.rows(0, BAND_PIXELS).unwrap().size, (0, 0));
     }
 
     fn finish(r: &Renderer, pending: Pending) -> Frame {
@@ -639,6 +828,13 @@ mod tests {
             sustained: 12.5,
         };
         assert!(!cases.is_empty());
+        let mut probes =
+            std::io::BufWriter::new(fs::File::create_new(root.join("probes.csv")).unwrap());
+        writeln!(
+            probes,
+            "Frame,X,Y,ImageX,ImageY,FullNits,ProbeNits,MaxChannelError"
+        )
+        .unwrap();
         let mut last = "";
         for (index, line) in cases.lines().enumerate() {
             let fields: Vec<_> = line.split('\t').collect();
@@ -671,6 +867,35 @@ mod tests {
             }
             let frame = finish(&r, r.capture(1., None).unwrap());
             assert_eq!(frame.region.size, (width, height), "{line}");
+            for (col, row) in [
+                (0, 0),
+                (width / 3, height / 4),
+                (width / 2, height / 2),
+                (width - 1, height - 1),
+            ] {
+                let x = col + frame.region.origin.0;
+                let y = row + frame.region.origin.1;
+                let (expected, rgb, nits) = frame.sample((x, y)).unwrap();
+                let (source, actual, value) = probe(&r, 1., x, y).unwrap();
+                assert_eq!(expected, source, "{line}");
+                // A translated viewport can change the last interpolated
+                // FP16 bit. Bound that difference in linear scRGB.
+                for (a, b) in rgb.into_iter().zip(actual) {
+                    assert!(
+                        (a - b).abs() <= a.abs().max(1.) / 1024.,
+                        "{line} at ({x},{y}): {a} vs {b}"
+                    );
+                }
+                let error = (0..3)
+                    .map(|i| (rgb[i] - actual[i]).abs())
+                    .fold(0f32, f32::max);
+                writeln!(
+                    probes,
+                    "{index},{x},{y},{},{},{nits},{value},{error}",
+                    source[0], source[1]
+                )
+                .unwrap();
+            }
             let out = fs::File::create_new(root.join(format!("{index}.rust.rgba16f"))).unwrap();
             let mut writer = std::io::BufWriter::new(out);
             for value in frame.pixels.as_flattened() {
@@ -678,6 +903,7 @@ mod tests {
             }
             writer.flush().unwrap();
         }
+        probes.flush().unwrap();
     }
 
     fn full_canvas(r: &Renderer, zoom: f32) -> Frame {
@@ -694,18 +920,183 @@ mod tests {
         finish(
             r,
             Pending {
-                staging,
+                staging: Arc::new(staging),
                 region: Region::visible(r.size, [1., 1., 0., 0.], r.size, 1),
                 white: r.controls.display.white,
             },
         )
     }
 
+    fn probe(r: &Renderer, zoom: f32, x: u32, y: u32) -> Option<Sample> {
+        let point = ((x as f64 + 0.5) / 1.5, (y as f64 + 0.5) / 1.5);
+        let request = r.capture_pixel(zoom, point, (1.5, 1.5)).unwrap()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { request.staging.GetDesc(&mut desc) };
+        assert_eq!((desc.Width, desc.Height), (1, 1));
+        finish(r, request).pixel()
+    }
+
+    #[test]
+    fn single_texel_at_3200_nits_survives_pan_heatmap_and_delayed_readback() {
+        use crate::settings::Mode;
+        let mut r = Renderer::new(1600, 1200).unwrap();
+        r.controls.prefs.mode = Mode::Alternate;
+        r.controls.display = crate::display::Display {
+            hdr: true,
+            edid_peak: false,
+            white: 1.,
+            peak: 50.,
+            sustained: 50.,
+        };
+        let mut values = vec![0x3c00; 1600 * 1200 * 4];
+        let offset = (823 * 1600 + 1117) * 4;
+        values[offset..offset + 3].fill(0x5100); // 40.0 scRGB
+        r.load(&Image {
+            width: 1600,
+            height: 1200,
+            pixels: Pixels::Half(values, 0.),
+        })
+        .unwrap();
+        assert!(r.capture_pixel(1., (-1., 1.), (1., 1.)).unwrap().is_none());
+        assert!(r.probe.borrow().is_none());
+        let bright = r
+            .capture_pixel(1., (1117.5, 823.5), (1., 1.))
+            .unwrap()
+            .unwrap();
+        let adjacent = r
+            .capture_pixel(1., (1118.5, 823.5), (1., 1.))
+            .unwrap()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&bright.staging, &adjacent.staging));
+        let expected = ([1117, 823], [40.; 3], 3200.);
+        assert_eq!(
+            finish(&r, adjacent).pixel().unwrap(),
+            ([1118, 823], [1.; 3], 80.)
+        );
+        assert_eq!(finish(&r, bright).pixel().unwrap(), expected);
+        let staging = r.probe.borrow().as_ref().unwrap().staging.as_raw();
+        r.resize(1200, 900).unwrap();
+        r.set_pan((48. / 1200., 75. / 900.));
+        r.set_heatmap(true);
+        let zoom = 1. / r.scales().unwrap().0;
+        assert_eq!(probe(&r, zoom, 965, 748), Some(expected));
+        assert_eq!(r.probe.borrow().as_ref().unwrap().staging.as_raw(), staging);
+        let snapshot = finish(&r, r.capture(zoom, None).unwrap())
+            .measure(Default::default(), || false)
+            .unwrap();
+        assert_eq!(snapshot.peak, 3200.);
+        assert_eq!(snapshot.sample_at((965.5, 748.5), (1., 1.)), Some(expected));
+    }
+
+    #[test]
+    fn band_measurements_preserve_histogram_gamut_and_the_final_row() {
+        let mut r = Renderer::new(512, 257).unwrap();
+        r.controls.prefs.mode = crate::settings::Mode::Alternate;
+        let mut values = vec![0x3c00; 512 * 257 * 4];
+        values[512 * 256 * 4..512 * 256 * 4 + 3].fill(0x5100);
+        r.load(&Image {
+            width: 512,
+            height: 257,
+            pixels: Pixels::Half(values, 0.),
+        })
+        .unwrap();
+        let layers = gamut::Layers::default();
+        let full = finish(&r, r.capture(1., None).unwrap())
+            .measure(layers, || false)
+            .unwrap();
+        assert_eq!(full.peak, 3200.);
+        for density in [false, true] {
+            let mut partial = None;
+            for offset in (0..257).step_by(64) {
+                let frame = finish(&r, r.capture_rows(1., None, offset, 512 * 64).unwrap());
+                assert_eq!(frame.region.origin, (0, offset));
+                let result = frame
+                    .advance(partial.take(), layers, density, || false)
+                    .unwrap();
+                match result {
+                    Measurement::More(totals) => {
+                        assert!(offset < 256);
+                        assert_eq!(totals.rows, offset + 64);
+                        partial = Some(totals);
+                    }
+                    Measurement::Complete(s) => {
+                        assert!(!density && offset == 256);
+                        assert_eq!(
+                            (s.count, s.mean, s.peak),
+                            (full.count, full.mean, full.peak)
+                        );
+                        assert_eq!(s.channels, full.channels);
+                        assert_eq!(s.luma, full.luma);
+                        assert!(s.gamut == full.gamut);
+                        assert!(!s.has_samples());
+                        assert!(s.sample_at((0.5, 256.5), (1., 1.)).is_none());
+                    }
+                    Measurement::Density(d) => {
+                        assert!(density && offset == 256);
+                        assert!(d.draw(layers) == full.gamut);
+                    }
+                }
+            }
+        }
+        let f = finish(&r, r.capture_rows(1., None, 0, 512 * 64).unwrap());
+        assert!(f.advance(None, layers, false, || true).is_none());
+    }
+
+    #[test]
+    #[ignore = "allocates an 8K offscreen swap chain"]
+    fn full_8k_analysis_uses_bounded_copies_and_supports_independent_sampling() {
+        let mut r = Renderer::new(7680, 4320).unwrap();
+        r.controls.prefs.mode = crate::settings::Mode::Alternate;
+        r.load(&Image {
+            width: 16,
+            height: 9,
+            pixels: Pixels::Half(vec![0x3c00; 16 * 9 * 4], 0.),
+        })
+        .unwrap();
+        let mut next = r.capture(1., None).unwrap();
+        let mut partial = None;
+        let mut bands = 0;
+        loop {
+            let f = finish(&r, next);
+            assert!(f.pixels.len() <= BAND_PIXELS as usize);
+            bands += 1;
+            match f
+                .advance(partial.take(), Default::default(), false, || false)
+                .unwrap()
+            {
+                Measurement::More(t) => {
+                    next = r.capture_next(1., None, &t).unwrap();
+                    partial = Some(t);
+                }
+                Measurement::Complete(s) => {
+                    assert_eq!(s.count, 7680 * 4320);
+                    assert!(!s.has_samples());
+                    assert!((s.mean - 80.).abs() < 0.1 && (s.peak - 80.).abs() < 0.1);
+                    eprintln!(
+                        "8K analysis: {bands} bands, {} pixels, {:.3} nits, peak {:.3}",
+                        s.count, s.mean, s.peak
+                    );
+                    break;
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(bands, 8);
+        let (source, _, nits) = probe(&r, 1., 7679, 4319).unwrap();
+        assert_eq!(source, [15, 8]);
+        assert!((nits - 80.).abs() < 0.1);
+    }
+
     #[test]
     fn compact_capture_matches_full_canvas_and_preserves_coordinates() {
         let mut r = Renderer::new(1430, 1109).unwrap();
         r.split = Some(0.415);
-        for (width, height, zoom) in [(20003, 1408, 1.), (127, 20003, 0.75), (137, 216, 1.25)] {
+        for (width, height, zoom) in [
+            (20003, 1408, 1.),
+            (127, 20003, 0.75),
+            (137, 216, 1.25),
+            (312, 149, 2.0),
+        ] {
             let mut pixels = Vec::with_capacity((width * height * 4) as usize);
             for y in 0..height {
                 for x in 0..width {
@@ -752,6 +1143,9 @@ mod tests {
                 let u = (f64::from(cx) + 0.5) / f64::from(r.size.0);
                 let v = (f64::from(cy) + 0.5) / f64::from(r.size.1);
                 let (source, rgb, _) = snap.sample(u, v).unwrap();
+                let live = probe(&r, zoom, cx, cy).unwrap();
+                assert_eq!(live.0, source);
+                assert_eq!(live.1, rgb, "Probe {width} at {cx},{cy}");
                 assert!(source[0] < width && source[1] < height);
                 let [red, green, blue, _] = reference.pixels[(cy * r.size.0 + cx) as usize];
                 assert_eq!(rgb, [red, green, blue].map(samples::half));
@@ -759,7 +1153,10 @@ mod tests {
                     assert_eq!(source[0], if cx == x { 6 } else { 19996 });
                 }
             }
-            assert!(snap.sample(0., 0.).is_none());
+            let corner = snap.sample(0., 0.);
+            assert_eq!(corner.is_some(), (x, y) == (0, 0));
+            assert_eq!(probe(&r, zoom, 0, 0), corner);
+            assert!(probe(&r, zoom, r.size.0, r.size.1).is_none());
         }
     }
 
