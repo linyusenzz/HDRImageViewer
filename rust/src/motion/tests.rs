@@ -29,6 +29,11 @@ fn jpeg_declared_movie_range_must_be_valid() {
     let ftyp = atom_bytes(b"ftyp", b"isom0000");
     for (attr, pad) in [
         ("Camera:MotionPhoto='1' Camera:MicroVideoOffset='16'/>", 0),
+        ("Camera:MotionPhoto='1' Camera:MicroVideoOffset=' 16 '/>", 0),
+        (
+            "Camera:MicroVideo='true' Camera:MotionPhotoVideoOffset=' +16 '/>",
+            0,
+        ),
         (
             "><Item:Item Item:Semantic='MotionPhoto' Item:Mime='video/mp4' Item:Length='16' Item:Padding='2'/></rdf:Description>",
             2,
@@ -46,6 +51,8 @@ fn jpeg_declared_movie_range_must_be_valid() {
     }
     for attr in [
         "Camera:MicroVideoOffset='16'/>",
+        "Camera:MicroVideo='1' Camera:MicroVideoOffset=' -16 '/>",
+        "Camera:MicroVideo='1' Camera:MicroVideoOffset=' 1 6 '/>",
         "Camera:MicroVideo='1' Camera:MicroVideoOffset='18446744073709551615'/>",
     ] {
         let data = photo(attr, &ftyp);
@@ -123,6 +130,24 @@ fn heif_requires_terminal_top_level_movie() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn heic_extended_movie_brand_must_fit_the_mpvd_payload() {
+    let heic = atom_bytes(b"ftyp", b"heic0000");
+    for size in [0_u64, 16, 23, 24, 25, u64::MAX] {
+        let movie = [
+            b"\0\0\0\x01ftyp".as_slice(),
+            &size.to_be_bytes(),
+            b"isom0000",
+        ]
+        .concat();
+        let data = [heic.as_slice(), &atom_bytes(b"mpvd", &movie)].concat();
+        assert_eq!(
+            heif(&mut Cursor::new(&data), data.len() as u64),
+            (size == 24).then_some(Span { start: 24, len: 24 })
+        );
+    }
 }
 
 #[test]

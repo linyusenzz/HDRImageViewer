@@ -30,7 +30,8 @@ function Write-MotionSamples([string]$dir) {
 "@
     foreach ($name in '02.jpg','05.jpg') {
         $directory = if ($name -eq '05.jpg') { $staleDirectory } else { '' }
-        $xmp=[Text.Encoding]::UTF8.GetBytes("http://ns.adobe.com/xap/1.0/`0<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:Camera='http://ns.google.com/photos/1.0/camera/'><rdf:Description Camera:MotionPhoto='1' Camera:MicroVideoOffset='$($movie.Length)'>$directory</rdf:Description></rdf:RDF></x:xmpmeta>")
+        $offset = if ($name -eq '05.jpg') { " $($movie.Length) " } else { $movie.Length }
+        $xmp=[Text.Encoding]::UTF8.GetBytes("http://ns.adobe.com/xap/1.0/`0<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:Camera='http://ns.google.com/photos/1.0/camera/'><rdf:Description Camera:MotionPhoto='1' Camera:MicroVideoOffset='$offset'>$directory</rdf:Description></rdf:RDF></x:xmpmeta>")
         $size=$xmp.Length+2
         $jpeg=[byte[]](255,216,255,225,($size -shr 8),($size -band 255))+$xmp+$photo[2..($photo.Length-1)]+$movie
         [IO.File]::WriteAllBytes((Join-Path $dir $name),$jpeg)
@@ -44,7 +45,23 @@ function Write-MotionSamples([string]$dir) {
     $size=[BitConverter]::GetBytes([int]($movie.Length+8))
     [array]::Reverse($size)
     $avif=[IO.File]::ReadAllBytes($heif)
-    [IO.File]::WriteAllBytes($heif,$avif+$size+[Text.Encoding]::ASCII.GetBytes('mpvd')+$movie)
+    $tag=[Text.Encoding]::ASCII.GetBytes('mpvd')
+    [IO.File]::WriteAllBytes($heif,$avif+$size+$tag+$movie)
+
+    # Keep the same PQ still and H.264 payload for both mpvd header sizes.
+    $encoder = Join-Path (Split-Path -Parent $PSScriptRoot) 'external/encoders/x64/heif-enc.exe'
+    $png = Join-Path $dir 'red.png'
+    $normal = Join-Path $dir '07.heic'
+    & ffmpeg -nostdin -v error -n -f lavfi -i 'color=c=red:s=640x320' -frames:v 1 -pix_fmt rgb48be $png
+    if ($LASTEXITCODE) { throw 'Cannot synthesize HEIC input' }
+    & $encoder --bit-depth 10 --quality 90 --matrix_coefficients 9 --colour_primaries 9 --transfer_characteristic 16 --full_range_flag 1 --output $normal $png
+    if ($LASTEXITCODE) { throw 'Cannot synthesize HDR HEIC' }
+    Remove-Item -LiteralPath $png
+    $heic = [IO.File]::ReadAllBytes($normal)
+    [IO.File]::WriteAllBytes($normal,$heic+$size+$tag+$movie)
+    $extended = [BitConverter]::GetBytes([uint64]($movie.Length + 16))
+    [array]::Reverse($extended)
+    [IO.File]::WriteAllBytes((Join-Path $dir '08.heic'),$heic+[byte[]](0,0,0,1)+$tag+$extended+$movie)
 }
 
 function Assert-VisibleFrame([bool]$Green) {
@@ -121,6 +138,17 @@ try {
     Assert-ViewerText '播放动态照片'
     Invoke-ViewerInput invoke LivePhotoButton
     Assert-VisibleFrame $true
+    foreach ($name in '07.heic','08.heic') {
+        Send-CanvasKey '27'
+        Assert-ViewerText "ViewerFileName Text `"$name`""
+        Assert-ViewerText 'Motion Photo · mpvd'
+        Assert-ViewerText "内嵌视频，$length 字节"
+        Assert-ViewerText 'HEIC PQ'
+        Assert-VisibleFrame $false
+        Invoke-ViewerInput invoke LivePhotoButton
+        Assert-VisibleFrame $true
+        Write-Output "Verified $name embedded movie"
+    }
     Close-TestViewer
     $after = (Get-ChildItem -LiteralPath $root -File -Exclude viewer.ini | Get-FileHash).Hash
     if (Compare-Object $before $after) { throw 'Source files changed or extracted video left behind' }
@@ -128,7 +156,7 @@ try {
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $oldSettings
     Close-TestViewer
-    foreach ($name in '01.jpg','01.mp4','02.jpg','03.jpg','04.jpg','04.mov','05.jpg','06.avif','viewer.ini') {
+    foreach ($name in '01.jpg','01.mp4','02.jpg','03.jpg','04.jpg','04.mov','05.jpg','06.avif','07.heic','08.heic','red.png','viewer.ini') {
         $file = Join-Path $root $name
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
     }

@@ -86,15 +86,16 @@ fn packet_ranges(data: &[u8], size: u64) -> Option<[Option<Span>; 2]> {
                     signaled |= a.value() == "1" || a.value().eq_ignore_ascii_case("true")
                 }
                 "MicroVideoOffset" | "MotionPhotoVideoOffset" if offset.is_none() => {
-                    offset = a.value().parse::<u64>().ok()
+                    // Match LivePhotoProbe's invariant NumberStyles.Integer.
+                    offset = a.value().trim_ascii().parse::<i64>().ok()
                 }
                 _ => {}
             }
         }
     }
     let camera = offset
-        .filter(|_| signaled)
-        .and_then(|len| Span::from_tail(size, len, 0));
+        .filter(|&len| signaled && len > 0)
+        .and_then(|len| Span::from_tail(size, len as u64, 0));
     (container.is_some() || camera.is_some()).then_some([container, camera])
 }
 
