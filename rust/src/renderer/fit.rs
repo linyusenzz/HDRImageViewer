@@ -615,7 +615,13 @@ mod tests {
         )
         .unwrap();
         cache.leave(key.clone(), r.texture.take().unwrap());
-        cache.compact(&r);
+        // A large window can reject both views at 600 ms. Even when the
+        // current source cannot compact, keep the later idle pass scheduled.
+        r.resize(2000, 1501).unwrap();
+        assert!(cache.compact(&r));
+        assert_eq!(cache.remaining(), BUDGET - bytes);
+        r.resize(67, 46).unwrap();
+        assert!(!cache.compact(&r));
         assert_eq!(cache.remaining(), BUDGET - (61 + 67) * 46 * 8);
         r.select(cache.take(&key).unwrap());
         assert!(r.has_fit_frame());

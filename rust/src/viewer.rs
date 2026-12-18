@@ -1046,9 +1046,9 @@ impl Viewer {
                     && let Some(renderer) = &self.renderer
                 {
                     renderer.scratch.release();
-                    self.cache.compact(renderer);
+                    let pending_neighbours = self.cache.compact(renderer);
                     renderer.trim_allocations();
-                    if !renderer.can_cache_active() {
+                    if !pending_neighbours && !renderer.can_cache_active() {
                         return Ok(());
                     }
                 }

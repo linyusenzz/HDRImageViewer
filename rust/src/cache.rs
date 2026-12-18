@@ -198,10 +198,15 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn compact(&mut self, renderer: &crate::renderer::Renderer) {
+    // A large viewport may prevent compaction until the next idle pass.
+    // Report remaining candidates without skipping any other neighbours.
+    pub fn compact(&mut self, renderer: &crate::renderer::Renderer) -> bool {
+        let mut pending = false;
         for (_, texture) in &mut self.textures {
             renderer.cache_fit(texture);
+            pending |= texture.can_cache_fit();
         }
+        pending
     }
 
     pub fn remaining(&self) -> u64 {
