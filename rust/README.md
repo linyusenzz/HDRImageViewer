@@ -13,7 +13,7 @@
 .\rust\target\release\hdr-image-viewer.exe
 ```
 
-运行 `.\rust\package-preview.ps1` 可在 `artifacts` 下生成本地测试 ZIP。脚本要求 PowerShell 7.3 或更高版本、完整编解码库和已编译的 OpenEXR 原生桥接库，会新建暂存目录并逐文件验证归档 SHA-256。解压后直接运行 `hdr-image-viewer.exe`。此包依赖已安装的 Windows App Runtime，不含运行库安装程序，未签名。
+运行 `.\rust\package-preview.ps1` 可在 `artifacts` 下生成本地测试 ZIP。脚本要求 PowerShell 7.3 或更高版本、完整编解码库和已编译的 OpenEXR 原生桥接库，会新建暂存目录并逐文件验证归档 SHA-256。请解压到独立目录，运行 `HdrImageViewer.exe`。程序名与正式版相同，切勿覆盖正式版目录。开发构建仍使用 Cargo 的 `hdr-image-viewer.exe`。此包依赖已安装的 Windows App Runtime，不含运行库安装程序，未签名。
 
 运行 `.\rust\package-msix.ps1` 会为同一次构建生成 ZIP 和未签名的开发用 MSIX。需要 Windows SDK 的 x64 MakePri 和 MakeAppx。MSIX 使用独立包标识 `LinYuSen.HDRImageViewer.RustPreview`，声明 16 种图片扩展名和 12 种语言，最低要求为 Windows 11 24H2 x64、Microsoft.WindowsAppRuntime.2 2.6.4.0 和 Microsoft.VCLibs.140.00.UWPDesktop 14.0.33728.0。脚本只打包并解包校验，不安装应用、不导入证书、不修改默认打开方式。直接试用请选 ZIP。
 
@@ -28,7 +28,7 @@ $preview = .\rust\package-msix.ps1
 
 构建时从项目的 `Strings/<语言>/Resources.resw` 读取正式版资源。`rust/strings/languages.txt` 定义顺序，`viewer.txt` 存放 Rust 新增文案，`labels.txt` 从译文生成快捷键及带格式名称的标签。构建会检查每种语言是否缺少条目、占位符是否一致，Rust 编译器会检查调用时的参数数量。预览包无需附带 XML。
 
-再次运行同一位置的查看器并传入图片时，预览版会尝试复用相同配置下的主窗口。无参数启动会另开空窗口。若要将图片单独打开，用 `hdr-image-viewer.exe --new-window "D:\照片\示例.png"`。主窗口正在选择文件或导出时，新图片会在独立窗口打开。
+再次运行同一位置的查看器并传入图片时，预览版会尝试复用相同配置下的主窗口。无参数启动会另开空窗口。若要将图片单独打开，在预览包目录下用 `HdrImageViewer.exe --new-window "D:\照片\示例.png"`。主窗口正在选择文件或导出时，新图片会在独立窗口打开。
 
 指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键（也可按住 Shift）、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片、按 0 或 Ctrl+0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或在信息栏里更改显示模式，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
 
@@ -72,7 +72,7 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 
 展开「详情」中的「诊断」，可查看当前文件路径、解码和显示模式、色彩标记、动态照片轨道信息及 D3D11 输出尺寸。JPEG 增益图显示起始字节和长度，HEIF 显示主图与辅助图编号。重建参数来自正在显示的纹理。容器里有标记但解码失败时，面板只显示实际使用的图层和模式。
 
-选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。直方图中线是系统 SDR 白点，右侧每条虚线增加一档曝光。点击「关于分析数值」可查看亮度分布图。像素取样显示原图坐标和当前预览的亮度、线性 scRGB 值。统计尚未完成或画面过大、没有保留快照时，可单独读取指针下的像素。开启亮度热图可查看八档亮度分布。进入分屏时热图暂停，退出分屏后自动恢复。在分屏中关闭热图可取消恢复。点击画面辅助旁的重置按钮可同时关闭热图和分屏。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。
+选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。直方图中线是系统 SDR 白点，右侧每条虚线增加一档曝光。「关于分析数值」显示与正式版相同的说明文字。像素取样显示原图坐标和当前预览的亮度、线性 scRGB 值。统计尚未完成或画面过大、没有保留快照时，可单独读取指针下的像素。开启亮度热图可查看八档亮度分布。进入分屏时热图暂停，退出分屏后自动恢复。在分屏中关闭热图可取消恢复。点击画面辅助旁的重置按钮可同时关闭热图和分屏。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。
 
 「色域」页显示预览的 CIE 1931 xy 分布，尚未打开图片时也可查看光谱轨迹和 D65 白点。可切换 sRGB、Display P3 和 BT.2020 边界，查看指针位置对应的 xy 坐标和色域归属。可选择忽略低于 0.01、0.1 或 1 尼特的像素。红叉代表光谱边界外的非物理色度。筛选只影响色度统计。对于含可渲染增益图的图片，开启叠加可分别查看青色 SDR、橙色 HDR 和灰色重叠区域。重叠表示处于同一个色度网格，两层亮度可能不同。「关于色域图」会根据当前模式解释单图或叠加图的读法，并提供 CIE 数据来源链接。按 F 或 F11 切换全屏，Esc 退出全屏。
 
@@ -167,11 +167,11 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 
 `-CheckShortcut` 在 Rust 菜单展开后按 Esc，再直接按 I 确认可以打开详情栏。`-SkipExport` 和 `-SkipImageMenu` 可分别跳过导出对话框和图片菜单，以便单独复现。默认仍测试完整流程。结果中 `CanvasActivation` 表示启动时是否通过点击画布激活窗口。 `-HoldMs` 设置标题栏主键按住的毫秒数，默认 95，测试短按可用 12，长按可用 510。
 
-首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。最后一种操作在本机仍能复现说明自动收起，脚本会报告失败。输出表中的 `FirstVisibleMs`、`FirstMissingAfterOpenMs` 记录从调用开始到第一次检测到打开、首次检测到随后关闭的时间，单位为毫秒。
+首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。用 `-Viewer` 指向预览包的 `HdrImageViewer.exe`。本机预览包的两次预取调用均通过，直接运行 Cargo 输出的 `hdr-image-viewer.exe` 仍观察过说明自动收起。输出表中的 `FirstVisibleMs`、`FirstMissingAfterOpenMs` 记录从调用开始到第一次检测到打开、首次检测到随后关闭的时间，单位为毫秒。
 
 可加 `-FirstProbeDelayMs 1200` 在打开操作返回后等待 1.2 秒才开始查询自动化树。随后仍观察约 1.15 秒。等待期间出现又消失的弹窗不会被记录，`Observed=False` 只能说明查询时未找到。默认延迟为 0 毫秒。
 
-批量和动态照片测试还需要本地 FFmpeg。所有桌面测试脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
+批量和动态照片测试还需要本地 FFmpeg。所有桌面测试脚本都接受 `-Viewer`，可传入解压后的 `HdrImageViewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
 
 运行交互脚本时请预留桌面，单独运行每个脚本。若调用终端处于后台且 Windows 拒绝激活新窗口，可仅在本次测试进程设置 `$env:HDRIV_TEST_ACTIVATE_CANVAS='1'`。启动时助手会核对窗口所属进程，必要时短暂置顶并单击测试画布。默认关闭此行为。计时脚本 `compare-view.ps1 -KeepVisible` 可将两版的测试窗口分别置顶到该轮结束，保持桌面采样点可见。计时按目标进程投递按键，无需单击。
 

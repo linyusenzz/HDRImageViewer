@@ -1,0 +1,5 @@
+"Exe","OverlayModules","Build","Action","TargetMs","FirstProbeDelayMs","StartMs","ReturnedMs","FirstVisibleMs","FirstMissingAfterOpenMs","Observed","OpenAtEnd"
+"hdr-image-viewer.exe","nvspcap64.dll|nvppex.dll","Rust","cached","8200","0","8210","8212","17","62","True","False"
+"HdrImageViewerRust.exe","nvspcap64.dll|nvppex.dll","Rust","cached","8200","0","8214","8215","","","False","False"
+"HdrImageViewer.exe","","Rust","cached","8200","0","8201","8203","17","","True","True"
+"hdr-image-viewer.exe","nvspcap64.dll|nvppex.dll","Rust","cached","8200","0","8200","8201","20","74","True","False"
