@@ -30,9 +30,21 @@ $preview = .\rust\package-msix.ps1
 
 左上角出现「动态」时点击或按空格键播放，再按一次停止。每张图默认静音。支持同名 MOV、MP4、M4V，以及 JPEG、HEIC、HEIF 和 AVIF 的内嵌视频。详情面板列出视频来源与可识别的编码参数。需要可用的 Windows 媒体解码器。HDR 屏幕上，PQ、HLG 和未标记传递函数的高位深 HEVC 视频优先使用 FP16 scRGB。SDR 视频、SDR 屏幕或浮点输出失败时使用 BGRA8。播放时可在「详情」→「动态照片」核对实际纹理格式。播放结束后恢复原图。
 
-在图片上右键或按 Shift+F10 可打开文件菜单。Ctrl+C 复制图像，Ctrl+Shift+C 复制路径，Ctrl+E 在资源管理器显示文件。Delete 需要确认后才调用系统删除，是否进入回收站取决于存储位置。Ctrl+S 可另存原文件副本，或转换格式并按原始尺寸导出。SDR 可选 8 位 sRGB PNG、JPEG 或 16 位 sRGB TIFF。PNG 和 TIFF 保留透明度，JPEG 将透明区域合成到黑底。HDR 图片可输出 BT.2020 PQ 或 HLG 的 16 位 PNG、JPEG XL、10 位 AVIF 或 HEIC。HLG 参考峰值可在 400 到 1000 尼特之间调节，默认 1000 尼特。线性 scRGB 可选 32 位浮点 TIFF、16 位半精度 OpenEXR 或 JPEG XR。HDR 导出将透明区域合成到黑底。整图和裁剪共用输出选项。选择 JPEG、HEIC 或 AVIF 增益图格式时，程序会从完整 HDR 重新生成 Display P3 基础图和单色或 RGB 增益图。转换格式后不保留原增益图及原始元数据，也不包含热图、分隔线和当前视图的缩放效果。
+在图片上右键或按 Shift+F10 可打开文件菜单。Ctrl+C 复制图像，Ctrl+S 和右键「另存为」始终保存整图。普通 SDR 图片直接进入原文件复制，若需转换格式，可用工具栏「导出」。
 
-含增益图的 JPEG 另存为单层 HDR 时，默认自动匹配当前预览。关闭「自动计算 Gain-map 重建强度」可以输入 0% 到 100%。该设置只影响这次整图导出。选择「JPEG · 保留原增益图」时，整图会原样复制。裁剪会分别重新压缩基础图和增益图，保留原增益参数和两层 ICC，移除 EXIF 和动态片段。Apple 和反向增益图不提供这种裁剪方式。
+HDR 图片默认打开「另存为 HDR」，选好模式和参数后点击「继续」，再在 Windows 保存窗口中选择文件类型。默认使用单层 HDR 和 PQ HDR10。切到 HLG 可以设置 400 到 1000 尼特的目标峰值，默认 1000 尼特。每次打开另存为对话框都会恢复默认值。裁剪面板单独保留选择，按「完成」才会导出选区。
+
+| 导出模式 | Windows 保存窗口中的文件类型 |
+| --- | --- |
+| 单层 HDR | 16 位 PNG、32 位浮点 TIFF、JPEG XR、OpenEXR、JPEG XL、AVIF、HEIC |
+| 转为 Gain Map HDR | JPEG、AVIF、HEIC，可选单色或 RGB 增益图，自动生成 Display P3 底图 |
+| Gain-map 保真另存为 | 保持原始数据的增益图 JPEG |
+| SDR 预览 | 8 位 PNG、16 位 TIFF、JPEG |
+| 原文件副本 | 保持源文件格式 |
+
+PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF、半精度 OpenEXR 和 JPEG XR 使用线性 scRGB。SDR PNG 与 TIFF 保留透明度，SDR JPEG 和 HDR 转换将透明区域合成到黑底。转换格式会重新编码，不保留原增益图和原始元数据。查看器里的热图、分隔线和缩放效果不会写入导出图像。
+
+含增益图的 JPEG 另存为单层 HDR 时，默认自动匹配当前预览。关闭「自动计算 Gain-map 重建强度」可以输入 0% 到 100%。该设置只影响这次整图导出。选择「Gain-map 保真另存为」时，整图会原样复制。选择「Gain-map 保真裁切」会分别重新压缩基础图和增益图，保留原增益参数和两层 ICC，移除 EXIF 和动态片段。Apple 和反向增益图不提供这种裁剪方式。
 
 单张导出时，默认文件名会标明导出方式并区分整图和裁剪图。例如 `原图-single-layer-hdr.png` 和 `原图-crop-single-layer-hdr.png`。普通 SDR 图片裁剪使用 `-crop`，HDR 图片裁剪后转 SDR 使用 `-crop-sdr-preview`。[完整命名和验证范围](PARITY.md#单张导出默认文件名)列出各增益图选项。
 
@@ -105,13 +117,14 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 .\rust\test-hdr-motion.ps1
 ```
 
-[窗口对照测试](test-layout.ps1)、[设置页对照测试](test-settings.ps1)和[详情与分析对照测试](test-inspector.ps1)需要已解压的正式版 1.0.50.0 x64 便携包。在没有运行正式版的情况下执行下列命令，脚本使用各自独立的设置和样片副本。对照测试会移动两个测试窗口，逐点核对 PQ PNG 和 EXIF 旋转增益图 JPEG 的取样坐标。设置页检查 11 种窗宽下的控件位置，检查器还验证分组折叠状态与滑块方向键步长。测试期间需让两个程序轮流处于前台。
+[窗口对照测试](test-layout.ps1)、[设置页对照测试](test-settings.ps1)、[单张另存为对照测试](test-save-dialog.ps1)和[详情与分析对照测试](test-inspector.ps1)需要已解压的正式版 1.0.50.0 x64 便携包。在没有运行正式版的情况下执行下列命令，脚本使用各自独立的设置和样片副本。对照测试会移动两个测试窗口，逐点核对 PQ PNG 和 EXIF 旋转增益图 JPEG 的取样坐标。设置页检查 11 种窗宽下的控件位置，检查器还验证分组折叠状态与滑块方向键步长。另存为测试会对照两版的曲线、增益图选项和手动值，并将窗口截图保存到脚本输出的目录。测试期间需让两个程序轮流处于前台。
 
 ```powershell
 $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Hash
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-settings.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
+.\rust\test-save-dialog.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-inspector.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 # 以下两项在 4K 桌面、150% 缩放下验证。测试窗口为 3650 × 2030 物理像素。
 .\rust\test-inspector.ps1 -Official $official -Integration .\artifacts\integration-1.0.50 -LargeCanvas
@@ -162,6 +175,8 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 测试使用两版渲染器离屏捕获 97 对 FP16 帧，不启动查看器窗口。每次在 `rust/target/frames-*` 下保留两版原始帧、`frames.tsv`、`comparison.csv` 和 `probes.csv`，控制台列出最大的十组差异。`probes.csv` 对比 Rust 单像素回读与同版整帧的四个位置。详见[对照结果和已知偏差](PARITY.md#离屏逐像素对照)。计时仍使用原有的 `-Images` 参数，独立运行。
 
 ### 本机对照结果
+
+[单张保存界面更新后的实测](PARITY.md#单张保存界面更新后的实测)记录预览包 1864e5e8 的首帧、连续翻图、内存和显存数据。
 
 [缓存空白边优化后的实测](PARITY.md#缓存空白边优化后的实测)记录预览包 b7aaeb80 的照片与全景图结果。[相邻纹理回收后的实测](PARITY.md#相邻纹理回收后的实测)记录预览包 fe700eec 的结果。[连续翻图测试](PARITY.md#连续翻图和大图缓存)对照默认窗口下的耗时、进程内存与专用显存。[大图空闲内存和放大测试](PARITY.md#大图空闲缓存复测)包含恢复原图前后的对照。[桌面性能对照](PARITY.md#窄窗口和裁剪界面更新后)记录了 PNG、HEIC、AVIF 和 JPEG XL 从启动或按键到桌面出现目标图片的耗时。下面保留最初的 HEIF 预览对照。含 JPEG XL、PNG、EXR 以及复用缓冲后的两轮全尺寸对照见[最新测试结果](PARITY.md#解码和上传性能)。
 
