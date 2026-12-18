@@ -202,6 +202,15 @@ struct TitleCommand {
     enabled: bool,
 }
 
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+pub(super) struct CommandState {
+    first: usize,
+    active: bool,
+    loaded: bool,
+    crop: bool,
+    hdr: bool,
+}
+
 impl Viewer {
     pub(super) fn inspector_visible(&self) -> bool {
         self.page == Page::Image
@@ -211,7 +220,7 @@ impl Viewer {
             && (self.chrome.wide() || self.chrome.narrow_inspector_requested)
     }
 
-    pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> TitleBar {
+    fn title_commands(&self) -> ([TitleCommand; 5], TitleLayout) {
         let loaded = self.current.is_some();
         let cropping = self.crop.is_some();
         let commands = [
@@ -287,6 +296,73 @@ impl Viewer {
             self.chrome.compact_title,
             commands.map(|cmd| cmd.label),
         );
+        (commands, layout)
+    }
+
+    pub(super) fn queue_commands(&mut self, ctx: &ComponentContext<Self>) {
+        if self.overflow.is_none() {
+            return;
+        }
+        let state = if self.page == Page::Image {
+            let (_, layout) = self.title_commands();
+            (layout.visible < 4 && (self.crop.is_none() || layout.visible < 3)).then_some(
+                CommandState {
+                    first: layout.visible,
+                    active: self.inspector_visible(),
+                    loaded: self.current.is_some(),
+                    crop: self.crop.is_some(),
+                    hdr: self.hdr,
+                },
+            )
+        } else {
+            None
+        };
+        if self.command_state != state {
+            self.command_state = state;
+            _ = ctx.run_window(|_| Message::SyncCommands);
+        }
+    }
+
+    pub(super) fn sync_commands(&mut self, ctx: &ComponentContext<Self>) {
+        let Some(bar) = &self.overflow else {
+            return;
+        };
+        if self.command_state.is_none() && !self.native_commands {
+            return;
+        }
+        let (commands, _) = self.title_commands();
+        let first = self
+            .command_state
+            .map_or(commands.len(), |state| state.first);
+        let group = commands[first..].iter().map(|cmd| {
+            let action = cmd.action;
+            let sender = ctx.completion();
+            crate::overflow::Button {
+                id: cmd.id,
+                name: cmd.name,
+                label: cmd.label,
+                glyph: cmd.glyph,
+                help: cmd.tip,
+                checked: matches!(action, Action::Inspector).then_some(cmd.active),
+                enabled: cmd.enabled,
+                click: Box::new(move || {
+                    _ = sender.clone().complete(Message::Action(action));
+                }),
+            }
+        });
+        // Leave the ordinary secondary commands in place until the native
+        // primary group is ready, including on systems without XamlReader.
+        let installed = bar.set_primary(group);
+        if installed.is_err() && self.native_commands {
+            _ = bar.set_primary([]);
+        }
+        self.native_commands = installed.is_ok() && self.command_state.is_some();
+    }
+
+    pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> TitleBar {
+        let loaded = self.current.is_some();
+        let cropping = self.crop.is_some();
+        let (commands, layout) = self.title_commands();
         let mut primary: Vec<View> = Vec::new();
         let mut overflow = Vec::new();
         let item = |id: &'static str,
@@ -310,6 +386,9 @@ impl Viewer {
         };
         for (i, cmd) in commands.iter().copied().enumerate() {
             if i >= layout.visible {
+                if self.native_commands && self.command_state.is_some() {
+                    continue;
+                }
                 overflow.push(item(
                     cmd.id,
                     cmd.label,

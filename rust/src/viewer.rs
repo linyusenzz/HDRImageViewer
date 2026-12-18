@@ -106,6 +106,7 @@ pub enum Message {
     Restart,
     Scheme(ColorScheme),
     Window(isize),
+    SyncCommands,
     Crop(crop::Update),
     File(actions::Update),
     Size(WindowSize),
@@ -170,6 +171,8 @@ pub struct Viewer {
     navigation: navigation::Navigation,
     wheel: Option<wheel::Subscription>,
     overflow: Option<crate::overflow::Subscription>,
+    native_commands: bool,
+    command_state: Option<chrome::CommandState>,
     focus_timer: Option<ComponentTimer>,
     idle: Option<ComponentTimer>,
     restore: fit::Restore,
@@ -726,7 +729,11 @@ impl Viewer {
                 }
             }
             Message::Window(window) => {
-                self.overflow = crate::overflow::subscribe(window).ok();
+                let sender = ctx.completion();
+                self.overflow = crate::overflow::subscribe(window, move || {
+                    _ = sender.clone().complete(Message::SyncCommands);
+                })
+                .ok();
                 self.window = window;
                 let completion = ctx.completion();
                 let sub = wheel::subscribe(move |delta, ctrl, position| {
@@ -795,6 +802,7 @@ impl Viewer {
             Message::WindowEvent(display::WindowEvent::CloseDialog) => {
                 self.file_actions.close_with_window(ctx);
             }
+            Message::SyncCommands => self.sync_commands(ctx),
             Message::WindowEvent(display::WindowEvent::HostFocus) => {
                 self.focus_timer = None;
                 // If focus is still parked on the host after WinUI processes
@@ -1507,6 +1515,7 @@ impl Component for Viewer {
             self.crop = None;
         }
         self.sync_panels(previous_layout, ctx);
+        self.queue_commands(ctx);
         self.sync_fit(ctx);
         self.sync_analysis(ctx);
         if self.inspector_visible()

@@ -174,7 +174,7 @@ pub struct Subscription {
     root: Arc<OnceLock<AgileReference<Root>>>,
 }
 
-pub fn subscribe(window: isize) -> Result<Subscription> {
+pub fn subscribe(window: isize, ready: impl Fn() + Send + Sync + 'static) -> Result<Subscription> {
     let manager = factory::<Focus, Focus>()?;
     let root = Arc::new(OnceLock::new());
     let captured = Arc::downgrade(&root);
@@ -184,8 +184,9 @@ pub fn subscribe(window: isize) -> Result<Subscription> {
             && let Some(args) = args.as_ref()
             && let Ok(Some(root)) = window_root(args, window)
             && let Ok(root) = AgileReference::new(&root)
+            && captured.set(root).is_ok()
         {
-            let _ = captured.set(root);
+            ready();
         }
         Ok(())
     });
@@ -201,9 +202,8 @@ pub fn subscribe(window: isize) -> Result<Subscription> {
 }
 
 impl Subscription {
-    // Only walk the current tree when the host got focus or Escape was pressed.
     // Narrowing the window can replace the whole CommandBar, so never retain it.
-    fn open_bar(&self) -> Option<Bar> {
+    fn bar(&self) -> Option<Bar> {
         let root = self.root.get()?.resolve().ok()?;
         let tree = factory::<Tree, Tree>().ok()?;
         // SAFETY: the root returns UIElement. All VisualTreeHelper inputs
@@ -213,15 +213,13 @@ impl Subscription {
             let mut pending = vec![content.cast::<Dependency>().ok()?];
             while let Some(node) = pending.pop() {
                 if let Ok(bar) = node.cast::<Bar>() {
-                    let mut open = false;
-                    (bar.vtable().open)(bar.as_raw(), &mut open).ok().ok()?;
                     let props = factory::<Automation, Automation>().ok()?;
                     let mut id = HSTRING::new();
                     (props.vtable().id)(props.as_raw(), node.as_raw(), &mut id)
                         .ok()
                         .ok()?;
                     if id == "ViewerCommandBar" {
-                        return open.then_some(bar);
+                        return Some(bar);
                     }
                 }
                 let mut n = 0;
@@ -240,6 +238,16 @@ impl Subscription {
         None
     }
 
+    fn open_bar(&self) -> Option<Bar> {
+        let bar = self.bar()?;
+        let mut open = false;
+        // SAFETY: get IsOpen on this window's AppBar.
+        unsafe {
+            (bar.vtable().open)(bar.as_raw(), &mut open).ok().ok()?;
+        }
+        open.then_some(bar)
+    }
+
     /// Never move focus back to the canvas while WinUI is opening More.
     pub fn focus_if_open(&self) -> bool {
         let Some(bar) = self.open_bar() else {
@@ -254,17 +262,19 @@ impl Subscription {
         // SAFETY: SecondaryCommands is an IObservableVector<ICommandBarElement>.
         // WinUI Focus returns false for a disabled or non-focusable item.
         unsafe {
-            let items: IObservableVector<Item> = read(&commands, commands.vtable().secondary)?;
-            for index in 0..items.Size()? {
-                let item = items.GetAt(index)?.cast::<Element>()?;
-                if !crate::display::host_has_focus(self.window) {
-                    break;
-                }
-                let mut focused = false;
-                const PROGRAMMATIC: i32 = 3;
-                (item.vtable().focus)(item.as_raw(), PROGRAMMATIC, &mut focused).ok()?;
-                if focused {
-                    break;
+            for source in [commands.vtable().primary, commands.vtable().secondary] {
+                let items: IObservableVector<Item> = read(&commands, source)?;
+                for index in 0..items.Size()? {
+                    let item = items.GetAt(index)?.cast::<Element>()?;
+                    if !crate::display::host_has_focus(self.window) {
+                        return Ok(());
+                    }
+                    let mut focused = false;
+                    const PROGRAMMATIC: i32 = 3;
+                    (item.vtable().focus)(item.as_raw(), PROGRAMMATIC, &mut focused).ok()?;
+                    if focused {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -276,5 +286,120 @@ impl Subscription {
             // SAFETY: set IsOpen on this window's currently expanded AppBar.
             unsafe { (bar.vtable().set_open)(bar.as_raw(), false).is_ok() }
         })
+    }
+}
+
+// The 48 DIP CommandBar has room for the ellipsis only. WinUI moves its
+// primary group to the front of More and supplies the group separator.
+// Reactor 0.101 knows AppBarButton but not AppBarToggleButton. Keep the
+// primary vector entirely native and the secondary vector entirely Reactor
+// managed so neither side changes the other's indices during a resize.
+imp::define_winrt_interface!(Reader, ReaderVtbl, 0x82a4cd9e_435e_5aeb_8c4f_300cece45cae);
+impl RuntimeName for Reader {
+    const NAME: &'static str = "Microsoft.UI.Xaml.Markup.XamlReader";
+}
+#[repr(C)]
+pub struct ReaderVtbl {
+    base: IInspectable_Vtbl,
+    load: unsafe extern "system" fn(Ptr, Ptr, *mut Ptr) -> HRESULT,
+}
+imp::define_winrt_interface!(
+    ButtonBase,
+    ButtonBaseVtbl,
+    0x65714269_2473_5327_a652_0ea6bce7f403
+);
+#[repr(C)]
+pub struct ButtonBaseVtbl {
+    base: IInspectable_Vtbl,
+    before_click: [usize; 8],
+    click: unsafe extern "system" fn(Ptr, Ptr, *mut i64) -> HRESULT,
+}
+
+#[windows_core::interface("dae23d85-69ca-5bdf-805b-6161a3a215cc")]
+unsafe trait Routed: windows_core::IUnknown {
+    fn invoke(&self, sender: Ptr, args: Ptr) -> HRESULT;
+}
+#[windows_core::implement(Routed)]
+struct Click(Box<dyn Fn() + Send + Sync>);
+impl Routed_Impl for Click_Impl {
+    unsafe fn invoke(&self, _: Ptr, _: Ptr) -> HRESULT {
+        (self.0)();
+        HRESULT(0)
+    }
+}
+
+pub struct Button {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub label: &'static str,
+    pub glyph: &'static str,
+    pub help: &'static str,
+    pub checked: Option<bool>,
+    pub enabled: bool,
+    pub click: Box<dyn Fn() + Send + Sync>,
+}
+impl Button {
+    // All strings are static application resources. Never load markup
+    // supplied by a document or interpolate filenames into a command.
+    fn build(self) -> Result<Item> {
+        let Self {
+            id,
+            name,
+            label,
+            glyph,
+            help,
+            checked,
+            enabled,
+            click,
+        } = self;
+        let (tag, state) = if let Some(value) = checked {
+            ("AppBarToggleButton", format!(" IsChecked=\"{value}\""))
+        } else {
+            ("AppBarButton", String::new())
+        };
+        let escape = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let (label, name, help) = (escape(label), escape(name), escape(help));
+        let markup = HSTRING::from(format!(
+            r#"<{tag} xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+            AutomationProperties.AutomationId="{id}" AutomationProperties.Name="{name}"
+            AutomationProperties.HelpText="{help}" ToolTipService.ToolTip="{help}"
+            Label="{label}" IsEnabled="{enabled}"{state}>
+            <{tag}.Icon><FontIcon Glyph="{glyph}"/></{tag}.Icon></{tag}>"#
+        ));
+        let reader = factory::<Reader, Reader>()?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: XamlReader.Load takes HSTRING and returns IInspectable.
+        // The command owns the handler, which captures only the sender.
+        unsafe {
+            (reader.vtable().load)(reader.as_raw(), std::mem::transmute_copy(&markup), &mut raw)
+                .ok()?;
+            let control: windows_core::IInspectable = imp::from_abi(raw)?;
+            let button = control.cast::<ButtonBase>()?;
+            let handler: Routed = Click(click).into();
+            let mut token = 0;
+            (button.vtable().click)(button.as_raw(), handler.as_raw(), &mut token).ok()?;
+            control.cast()
+        }
+    }
+}
+
+impl Subscription {
+    pub fn set_primary(&self, commands: impl IntoIterator<Item = Button>) -> Result<()> {
+        let bar = self
+            .bar()
+            .ok_or_else(windows_core::Error::empty)?
+            .cast::<Commands>()?;
+        let parts = commands
+            .into_iter()
+            .map(|button| button.build().map(Some))
+            .collect::<Result<Vec<_>>>()?;
+        // SAFETY: PrimaryCommands is an IObservableVector<ICommandBarElement>.
+        let items: IObservableVector<Item> = unsafe { read(&bar, bar.vtable().primary)? };
+        items.ReplaceAll(&parts)
     }
 }
