@@ -1,0 +1,5 @@
+Build,Action,TargetMs,StartMs,ReturnedMs,FirstVisibleMs,FirstMissingAfterOpenMs,Observed,OpenAtEnd,GlobalPopupNode
+Official,click,8200,8223,8625,409,,True,True,True
+Rust,click,8200,8231,8620,394,,True,True,True
+Official,cached,8200,8205,8206,16,,True,True,True
+Rust,cached,8200,8202,8203,24,76,True,False,False

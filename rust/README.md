@@ -2,7 +2,7 @@
 
 这一分支保留仓库根目录的 C# 1.0.50，独立运行的 Rust 查看器在 `rust/` 下。它使用 Windows Reactor 0.101.0、WinUI 3、D3D11 和 FP16 scRGB 交换链。[正式版功能对照](PARITY.md)列出当前已验证的能力、限制和待迁移项。
 
-[最新桌面实测](PARITY.md#按文件头识别格式后的桌面复测)对比 1.0.50.0 和预览包 b624c5e8 的首帧、翻图、内存和显存。[文件头和 EXIF](PARITY.md#文件头解码和-exif)记录格式识别、改名回归和读取限制。
+[最新桌面实测](PARITY.md#菜单和色彩修正后的桌面复测)对比 1.0.50.0 和预览包 71b7a9c2 的首帧、翻图、内存和显存。另见[窄窗口菜单和键盘焦点](PARITY.md#菜单首击与焦点恢复)、[PNG 预览与浮点导出](PARITY.md#png-预览与浮点导出)和[HLG 测光与缩略图](PARITY.md#hlg-测光与缩略图)。
 
 ## 在 Windows x64 上运行
 
@@ -91,7 +91,7 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 1. 后台线程用 libheif 解码主图，由 `Plane` 独占解码结果，同时保留真实行跨度、位深和 NCLX 色彩信息。查看器的单边上限为 131,072 像素，单层解码像素上限为 1 GiB。各格式还受解码器限制。
 2. D3D11 从原生缓冲直接初始化不可变纹理。上传仍需 CPU 到 GPU 的传输。应用无需额外分配一份 CPU 全图和一份 CPU 预览图。纹理创建完成后即可释放原生图像。
 3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩放单层静态图片时，优先在线性光下预乘透明度后滤波。放大时只转换可见块和滤波边界。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。支持的分块 HDR 图片在适应窗口时通过计算着色器按面积缩小。临时预览纹理预算为 64 MiB。大图超过预算又需要大幅缩小时，尝试按面积累加到较小的目标纹理，保留孤立高光。无法分配纹理或设备不支持时仍可回退到原有采样路径。详见[离屏对照](PARITY.md#离屏逐像素对照)。
-4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息，保留 16 位样本，浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
+4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息并保留 16 位样本。整数 PNG 预览与正式版一致，PQ 和 HLG 使用各自的传递函数，其余已识别的 cICP 标记使用 SDR 曲线。批量输出浮点格式时，标为线性光的 PNG 可保留负值和超白。浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
 5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
 6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。[备用色域字段省略时](PARITY.md#jpeg-xl-增益图的备用色域)保留增益图并沿用正式版的 Display P3 默认值。同时支持[独立压缩的备用 ICC](PARITY.md#独立压缩的备用-icc)，按文件声明的色域重建。Radiance RGBE / XYZE 由 Rust 解码。
 7. 优先预加载翻图方向的近邻。若在同一相册内跳出预加载范围，仍可在缓存预算内复用上一张图的纹理（最大 128 MiB）。这张图不会加入后台读取队列。跨过多张图片时先显示目标图，停留 500 毫秒后再补周围的图与缺失的缩略图。普通相邻翻图不等待。默认前后各 5 张，可关闭或设为每侧 1 至 12 张。缓存按路径、文件大小和修改时间校验。普通文件还会在文件系统支持时核对卷标识、文件 ID 和更改时间，防止原图被同长度、同修改时间的文件替换后仍然导出。占位文件和重解析点跳过这项额外检查。默认跳过脱机和标有按需下载属性的条目，关闭「避免下载云端文件」后，后台预加载和胶片栏可能触发文件下载。相邻和最近查看的纹理预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
@@ -161,11 +161,11 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 
 [详情栏 EXIF 对照](test-exif.ps1)在正式版和预览包中分别展开同一张照片，逐行检查文件信息和相机参数。它还生成带方向和拍摄参数的 JPEG，并核对三张源文件在操作前后的哈希。命令默认使用本地 Release 构建，`-Viewer` 可指定解压后的预览包程序。
 
-[PNG 传递函数对照](bench/verify-png-transfer.py)用 `python -X utf8 rust/bench/verify-png-transfer.py --rust` 运行。需要正式版便携包、集成样片和下文离屏对照的依赖。它单独生成 26 个输出，与默认 97 帧对照分开。
+[PNG 传递函数对照](bench/verify-png-transfer.py)用 `python -X utf8 rust/bench/verify-png-transfer.py --rust` 运行。需要正式版便携包、集成样片和下文离屏对照的依赖。它单独生成 26 个输出，与默认 97 帧对照分开。 加 `--matrix` 可另测 48 个 PNG 输入的 96 帧结果，覆盖 8 位、16 位和三个色域。
 
 [菜单首击对照](test-more-click.ps1)在 420 × 570 DIP 窗口中用右键打开图片菜单，Esc 收起，再用鼠标点击一次「更多选项」。默认交替顺序测试两轮。`-PreviewOnly -Keyboard` 只运行 Rust 版，用 Shift+F10 打开图片菜单。`-EndOnly` 在松开鼠标一秒后才检查菜单，`-LegacyPreview` 适配仍用 ViewerMoreButton 的旧包。脚本记录窗口命中区域、展开状态和设置项可见性。测试时请让出鼠标、键盘和前台窗口。
 
-`-CheckShortcut` 在 Rust 菜单展开后按 Esc，再直接按 I 确认可以打开详情栏。`-SkipExport` 和 `-SkipImageMenu` 可分别跳过导出对话框和图片菜单，以便单独复现。默认仍测试完整流程。结果中 `CanvasActivation` 表示启动时是否通过点击画布激活窗口。
+`-CheckShortcut` 在 Rust 菜单展开后按 Esc，再直接按 I 确认可以打开详情栏。`-SkipExport` 和 `-SkipImageMenu` 可分别跳过导出对话框和图片菜单，以便单独复现。默认仍测试完整流程。结果中 `CanvasActivation` 表示启动时是否通过点击画布激活窗口。 `-HoldMs` 设置标题栏主键按住的毫秒数，默认 95，测试短按可用 12，长按可用 510。
 
 首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。最后一种操作在本机仍能复现说明自动收起，脚本会报告失败。 输出表中的 `FirstVisibleMs`、`FirstMissingAfterOpenMs` 记录从调用开始到第一次检测到打开、首次检测到随后关闭的时间，单位为毫秒。
 
