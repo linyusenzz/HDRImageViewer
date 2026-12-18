@@ -127,6 +127,27 @@ pub fn maker(data: &[u8]) -> Option<f32> {
 mod tests {
     use super::*;
     #[test]
+    fn long_maker_note_reads_signed_rationals_beyond_the_entry_table() {
+        // Recreate just the two fields from the iPhone 13 Pro fixture.
+        let mut note = b"Apple iOS\0\0\x01MM\0\x38".to_vec();
+        note.resize(1478, 0);
+        for (entry, tag, offset, n, d) in [
+            (28, 33, 1400u32, 117926i32, 114993i32),
+            (41, 48, 1470, 769, 456192),
+        ] {
+            let i = 16 + entry * 12;
+            note[i..i + 8].copy_from_slice(&[0, tag, 0, 10, 0, 0, 0, 1]);
+            note[i + 8..i + 12].copy_from_slice(&offset.to_be_bytes());
+            let j = offset as usize;
+            note[j..j + 4].copy_from_slice(&n.to_be_bytes());
+            note[j + 4..j + 8].copy_from_slice(&d.to_be_bytes());
+        }
+        assert_eq!(maker(&note[..256]), None);
+        let ratio = maker(&note).unwrap();
+        assert!((ratio - 7.3717).abs() < 0.0002);
+    }
+
+    #[test]
     fn maker_note_ratios_and_bad_offsets() {
         let mut note = b"Apple iOS\0\0\x01MM\0\x02".to_vec();
         note.extend([0, 33, 0, 5, 0, 0, 0, 1, 0, 0, 0, 40]);

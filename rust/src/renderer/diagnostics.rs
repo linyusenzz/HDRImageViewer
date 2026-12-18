@@ -21,6 +21,19 @@ fn components(v: [f32; 4]) -> String {
     }
 }
 
+fn gain_details((w, h): (u32, u32), meta: crate::gain::Metadata) -> String {
+    let [a, b] = meta.headroom;
+    if meta.apple {
+        // Apple's maximum is a linear multiplier, not an ISO log2 gain.
+        let ratio = components(meta.params[1]);
+        return format!("{w} × {h}\nApple HDRGainMap 1× → {ratio}×\nHeadroom {a} → {b:.4} EV");
+    }
+    let [min, max, gamma, base, alt] = meta.params.map(components);
+    format!(
+        "{w} × {h}\nlog₂ min {min}\nlog₂ max {max}\nγ {gamma}\nOffset {base} → {alt}\nHeadroom {a} → {b} EV"
+    )
+}
+
 impl Texture {
     pub fn curve(&self) -> String {
         let curve = self.signal().1;
@@ -78,12 +91,7 @@ impl Texture {
         let Some(gain) = &self.gain else {
             return tr!(WorkspaceNone).into();
         };
-        let [min, max, gamma, base, alt] = gain.meta.params.map(components);
-        let [a, b] = gain.meta.headroom;
-        let (w, h) = gain.size;
-        format!(
-            "{w} × {h}\nlog₂ min {min}\nlog₂ max {max}\nγ {gamma}\nOffset {base} → {alt}\nHeadroom {a} → {b} EV"
-        )
+        gain_details(gain.size, gain.meta)
     }
 
     pub fn container(&self) -> String {
@@ -202,5 +210,13 @@ mod tests {
         assert_eq!(components([0.0; 4]), "0");
         assert_eq!(components([-1.125, 0.03125, 4.0, 0.]), "-1.125, 0.03125, 4");
         assert_eq!(components([1.0, 1.0, 1.0, 0.0]), "1");
+    }
+
+    #[test]
+    fn apple_multiplier_is_not_labelled_as_log_gain() {
+        let details = gain_details((756, 425), crate::apple::metadata(8.));
+        assert!(details.contains("Apple HDRGainMap 1× → 8×"));
+        assert!(details.contains("Headroom 0 → 3.0000 EV"));
+        assert!(!details.contains("log₂"));
     }
 }
