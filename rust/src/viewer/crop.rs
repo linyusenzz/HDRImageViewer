@@ -65,7 +65,10 @@ pub enum Update {
 // inside a 2 DIP border. The corners are painted last and take precedence in
 // the 4 DIP overlap. Keep three distinct targets even on very thin pictures.
 fn grip_span(length: f64, direction: i8, corner: bool) -> (f64, f64) {
-    if length >= 112. {
+    // Two 36 DIP corners inside the border leave a 12 DIP unobstructed
+    // stretch target at 88 DIP. Below that, split the space three ways.
+    const FULL_GRIPS: f64 = 2. * (2. + 36.) + 12.;
+    if length >= FULL_GRIPS {
         if direction == 0 {
             return (34., length - 68.);
         }
@@ -608,13 +611,25 @@ mod tests {
         assert_eq!(grip_span(600., 0, false), (34., 532.));
         assert_eq!(grip_span(600., 1, true), (562., 36.));
         assert_eq!(grip_span(600., 1, false), (578., 20.));
-        for size in [3., 6.5, 32., 45., 64., 100.] {
+        for size in [3., 6.5, 32., 45., 64., 87.9] {
             let (left, a) = grip_span(size, -1, true);
             let (center, b) = grip_span(size, 0, false);
             let (right, c) = grip_span(size, 1, true);
             assert!(left + a <= center + 1e-6 && center + b <= right + 1e-6);
             assert!((left + right + c - size).abs() < 1e-6);
             assert!(a >= 12. && c >= 12. && b > 0.);
+        }
+    }
+
+    #[test]
+    fn release_grips_fit_short_frames_without_losing_the_edge_target() {
+        for size in [88., 96., 100., 101.5, 111., 112.] {
+            let (left, a) = grip_span(size, -1, true);
+            let (right, b) = grip_span(size, 1, true);
+            let (edge, span) = grip_span(size, 0, false);
+            assert_eq!((left, a, right, b), (2., 36., size - 38., 36.));
+            assert_eq!((edge, span), (34., size - 68.));
+            assert!(right - (left + a) >= 12.);
         }
     }
 
