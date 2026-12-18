@@ -10,6 +10,26 @@ using HdrImageViewer.Services;
 
 static class PreviewReference
 {
+    // Optional PNG matrix only. Record the actual decoder result, including
+    // straight alpha before the linear-light rendering and compositing steps.
+    static void RecordDecode(StreamWriter log, string name, int? transfer, DecodedBitmap image)
+    {
+        if (image.PixelWidth != 384 || image.PixelHeight != 96 ||
+            image.PixelFormat is not (DecodedBitmapPixelFormat.Rgba8Unorm or DecodedBitmapPixelFormat.Rgba16Unorm))
+            throw new InvalidDataException($"Unexpected transfer fixture: {name} {image.RenderEncodingSummary}");
+        int stride = image.BytesPerPixel;
+        int y = image.PixelHeight / 2;
+        foreach (int x in new[] { 64, 192, 320 })
+        {
+            int offset = (y * image.PixelWidth + x) * stride;
+            int Channel(int i) => stride == 4 ? image.RgbaPixels[offset + i] :
+                BitConverter.ToUInt16(image.RgbaPixels, offset + 2 * i);
+            log.WriteLine($"{name},{transfer},{image.Transfer},{image.ColorManagedToSrgb}," +
+                $"{image.PixelFormat},{image.EffectiveColorGamut},{x},{y}," +
+                $"{Channel(0)},{Channel(1)},{Channel(2)},{Channel(3)}");
+        }
+    }
+
     static async Task Main(string[] args)
     {
         if (typeof(D3D11HdrRenderPipeline).Assembly.GetName().Version != new Version(1, 0, 50, 0))
@@ -17,10 +37,14 @@ static class PreviewReference
         string input = args[0], output = args[1];
         using var cases = new StreamWriter(Path.Combine(output, "frames.tsv"));
         int count = 0;
-        async Task Capture(string name, int width, int height, string modes, int canvasWidth = 0)
+        async Task Capture(string name, int width, int height, string modes, int canvasWidth = 0,
+            StreamWriter decodeLog = null)
         {
             var root = name.StartsWith("generated/") ? output : input;
             var loaded = await ImageDocumentLoader.LoadAsync(Path.Combine(root, name));
+            if (decodeLog != null)
+                RecordDecode(decodeLog, name, loaded.Document.WicImageProbe?.PngCicpTransfer,
+                    await BitmapDecodeService.DecodeDocumentAsync(loaded.Document));
             using var renderer = new D3D11HdrRenderPipeline
             {
                 DisplayConfiguration = new HdrDisplayConfiguration(
@@ -57,6 +81,21 @@ static class PreviewReference
                 cases.WriteLine($"{name}\t{width}\t{height}\t{Math.Max(canvasWidth, width)}\t{mode}");
                 count++;
             }
+        }
+        if (args.Length == 3 && args[2] == "--png-transfer")
+        {
+            using var decoded = new StreamWriter(Path.Combine(output, "official-decoded.csv"));
+            decoded.WriteLine("File,CicpTransfer,Transfer,ColorManagedToSrgb,PixelFormat,EffectiveColorGamut,X,Y,R,G,B,A");
+            var files = Directory.GetFiles(Path.Combine(output, "generated"));
+            Array.Sort(files, StringComparer.Ordinal);
+            foreach (string file in files)
+            {
+                var name = "generated/" + Path.GetFileName(file);
+                await Capture(name, 384, 96, "S", decodeLog: decoded);
+                await Capture(name, 96, 24, "S");
+            }
+            Console.WriteLine($"Captured {count} PNG transfer control frames.");
+            return;
         }
         foreach (var size in new[] { 512, 384, 128, 32, 31, 17, 16, 15, 8, 768, 1023 })
             await Capture("gpu-pipeline/pq-checker.png", size, size, "H");
