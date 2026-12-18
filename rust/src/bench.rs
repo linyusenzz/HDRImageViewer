@@ -33,6 +33,7 @@ fn decode_and_upload() -> Result<(), String> {
         return Err("No benchmark images supplied".into());
     }
     let mut renderer = Renderer::new(3072, 2304)?;
+    let expected_gain = env::var("HDR_VIEWER_BENCH_GAIN").ok().map(|v| v == "1");
     let mut samples = vec![Samples::default(); paths.len()];
     for round in 0..WARMUP + REPEATS {
         for offset in 0..paths.len() {
@@ -48,7 +49,11 @@ fn decode_and_upload() -> Result<(), String> {
             let decoded = Instant::now();
             let size = (image.width, image.height);
             let prepared = renderer.uploader().submit(image)?;
-            renderer.select(renderer.finish(prepared));
+            let texture = renderer.finish(prepared);
+            if let Some(gain) = expected_gain {
+                assert_eq!(texture.has_gain(), gain, "{path:?}");
+            }
+            renderer.select(texture);
             let submitted = Instant::now();
             // Match the C# hardware benchmark, without draw or VSync.
             renderer.flush();

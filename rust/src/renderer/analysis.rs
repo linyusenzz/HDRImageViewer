@@ -830,6 +830,10 @@ mod tests {
                 };
                 r.load(&crate::decode::load(&base.join(name)).unwrap())
                     .unwrap();
+                if name.starts_with("generated/photo.") {
+                    let details = r.source_texture().unwrap().gain_parameters();
+                    fs::write(root.join("rust-gain.txt"), details).unwrap();
+                }
                 last = name;
             }
             if mode == "G" {

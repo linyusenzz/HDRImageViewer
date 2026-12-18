@@ -82,6 +82,21 @@ static class PreviewReference
                 count++;
             }
         }
+        if (args.Length == 4 && args[2] == "--gain-photo")
+        {
+            var loaded = await ImageDocumentLoader.LoadAsync(Path.Combine(output, args[3]));
+            if (!loaded.Document.HasRenderableGainMap)
+                throw new InvalidDataException("Release does not recognize a renderable gain map.");
+            var pair = await GainMapRenderInputDecoder.DecodeRenderInputsAsync(loaded.Document);
+            int w = pair.Primary.PixelWidth, h = pair.Primary.PixelHeight;
+            Console.WriteLine($"Release {w}x{h} {pair.Primary.RenderEncodingSummary}, " +
+                $"map {pair.GainMap.PixelWidth}x{pair.GainMap.PixelHeight}, " +
+                $"max {pair.Constants.GainMapMax}, capacity {pair.Constants.HdrCapacity}");
+            await Capture(args[3], w, h, "SAHG");
+            if (w % 2 == 0 && h % 2 == 0)
+                await Capture(args[3], w / 2, h / 2, "SAHG");
+            return;
+        }
         if (args.Length == 3 && args[2] == "--png-transfer")
         {
             using var decoded = new StreamWriter(Path.Combine(output, "official-decoded.csv"));

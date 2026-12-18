@@ -1,14 +1,17 @@
 # -Images compares full-resolution decode and texture submission time.
 # -Integration compares FP16 output, with no timing or desktop presentation.
+# -GainImage compares all four modes of one gain-map photo at its native size.
 # -ClipboardImages compares unpublished SDR bitmap streams. The clipboard stays untouched.
 [CmdletBinding(DefaultParameterSetName='Timing')]
 param(
     [Parameter(Mandatory, ParameterSetName='Timing')][string[]]$Images,
     [Parameter(Mandatory, ParameterSetName='Frames')][string]$Integration,
+    [Parameter(Mandatory, ParameterSetName='Photo')][string]$GainImage,
     [Parameter(Mandatory, ParameterSetName='Clipboard')][string[]]$ClipboardImages,
     [string]$Portable = (Join-Path $PSScriptRoot '..\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip'),
     [string]$Toolchain = '1.100.1',
-    [Parameter(ParameterSetName='Timing')][switch]$RustFirst
+    [Parameter(ParameterSetName='Timing')][switch]$RustFirst,
+    [Parameter(ParameterSetName='Timing')][switch]$WithGainMap
 )
 $ErrorActionPreference = 'Stop'
 if ($PSCmdlet.ParameterSetName -eq 'Timing') {
@@ -39,11 +42,12 @@ if ($PSCmdlet.ParameterSetName -eq 'Clipboard') {
     $bench = Join-Path $stage 'ClipboardReference.dll'
     $source = Join-Path $PSScriptRoot 'bench\ClipboardReference.cs.txt'
     $refs += @("/r:$stage\WinRT.Runtime.dll","/r:$stage\Microsoft.Windows.SDK.NET.dll")
-} elseif ($PSCmdlet.ParameterSetName -eq 'Frames') {
+} elseif ($PSCmdlet.ParameterSetName -in 'Frames','Photo') {
     $bench = Join-Path $stage 'HdrImageViewer.IntegrationTests.dll'
     $source = Join-Path $PSScriptRoot 'bench\PreviewReference.cs.txt'
 } else {
-    $bench = Join-Path $stage 'Compare.dll'
+    # Access the same internal gain-map decoder used in the release renderer.
+    $bench = Join-Path $stage 'HdrImageViewer.IntegrationTests.dll'
     $source = Join-Path $PSScriptRoot 'bench\Compare.cs.txt'
 }
 & dotnet $compiler /nologo /noconfig /nostdlib+ /optimize+ "/out:$bench" /target:exe @refs "/r:$assembly" $source
@@ -76,31 +80,46 @@ if ($PSCmdlet.ParameterSetName -eq 'Clipboard') {
         $env:HDR_VIEWER_CLIPBOARD_CASES = $old
     }
 }
-if ($PSCmdlet.ParameterSetName -eq 'Frames') {
+if ($PSCmdlet.ParameterSetName -in 'Frames','Photo') {
     $dir = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\frames-' + [guid]::NewGuid().ToString('N')))
     $generated = New-Item -ItemType Directory -Path (Join-Path $dir 'generated')
     Write-Output "Reference captures in $dir"
-    # Alternating opaque red / transparent green. Hidden RGB must not bleed through.
-    $bitmap = [Drawing.Bitmap]::new(4,4)
-    try {
-        foreach ($y in 0..3) {
-            foreach ($x in 0..3) {
-                $color = if ($x % 2) { [Drawing.Color]::FromArgb(0,0,255,0) } else { [Drawing.Color]::Red }
-                $bitmap.SetPixel($x,$y,$color)
-            }
+    $options = @()
+    if ($PSCmdlet.ParameterSetName -eq 'Photo') {
+        $file = Get-Item -LiteralPath $GainImage
+        if ($file.PSIsContainer -or $file.Extension -notin '.heic','.heif','.avif','.jpg','.jpeg','.jxl') {
+            throw 'Expected a gain-map image file.'
         }
-        $bitmap.Save((Join-Path $generated 'alpha.png'),[Drawing.Imaging.ImageFormat]::Png)
-    } finally { $bitmap.Dispose() }
+        $name = "photo$($file.Extension)"
+        Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $generated $name)
+        $options = @('--gain-photo', "generated/$name")
+        $Integration = $dir.FullName
+    } else {
+        # Alternating opaque red / transparent green. Hidden RGB must not bleed through.
+        $bitmap = [Drawing.Bitmap]::new(4,4)
+        try {
+            foreach ($y in 0..3) {
+                foreach ($x in 0..3) {
+                    $color = if ($x % 2) { [Drawing.Color]::FromArgb(0,0,255,0) } else { [Drawing.Color]::Red }
+                    $bitmap.SetPixel($x,$y,$color)
+                }
+            }
+            $bitmap.Save((Join-Path $generated 'alpha.png'),[Drawing.Imaging.ImageFormat]::Png)
+        } finally { $bitmap.Dispose() }
+    }
     $old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_REFERENCE_DIR,$env:HDR_VIEWER_INTEGRATION
     try {
         $env:HDRIV_SETTINGS_PATH = Join-Path $dir 'official.json'
         $env:HDRIV_METADATA_CACHE_DIR = Join-Path $dir 'metadata'
         $env:HDR_VIEWER_REFERENCE_DIR = $dir.FullName
         $env:HDR_VIEWER_INTEGRATION = (Resolve-Path -LiteralPath $Integration).Path
-        & dotnet exec --runtimeconfig $runtime $bench $env:HDR_VIEWER_INTEGRATION $dir.FullName
+        & dotnet exec --runtimeconfig $runtime $bench $env:HDR_VIEWER_INTEGRATION $dir.FullName @options
         if ($LASTEXITCODE) { throw 'C# capture failed.' }
         & cargo "+$Toolchain" test --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml') --locked --release --features reference-tests renderer::analysis::tests::capture_reference_cases -- --exact --ignored
         if ($LASTEXITCODE) { throw 'Rust capture failed.' }
+        if ($PSCmdlet.ParameterSetName -eq 'Photo') {
+            Get-Content -LiteralPath (Join-Path $dir 'rust-gain.txt')
+        }
         & python -X utf8 (Join-Path $PSScriptRoot 'bench\compare-frames.py') $dir.FullName
         if ($LASTEXITCODE) { throw 'Comparison failed.' }
     } finally {
@@ -110,18 +129,23 @@ if ($PSCmdlet.ParameterSetName -eq 'Frames') {
 }
 
 function Measure-ManagedViewer {
-    & dotnet exec --runtimeconfig $runtime $bench @paths
+    $flags = @()
+    if ($WithGainMap) { $flags += '--gain' }
+    & dotnet exec --runtimeconfig $runtime $bench @flags @paths
     if ($LASTEXITCODE) { throw 'C# benchmark failed.' }
 }
 
 function Measure-RustViewer {
     $previous = $env:HDR_VIEWER_BENCH_INPUT
+    $previousGain = $env:HDR_VIEWER_BENCH_GAIN
     try {
         $env:HDR_VIEWER_BENCH_INPUT = $paths -join ';'
+        $env:HDR_VIEWER_BENCH_GAIN = if ($WithGainMap) { '1' } else { '0' }
         & cargo "+$Toolchain" test --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml') --locked --release bench::decode_and_upload -- --ignored --nocapture
         if ($LASTEXITCODE) { throw 'Rust benchmark failed.' }
     } finally {
         $env:HDR_VIEWER_BENCH_INPUT = $previous
+        $env:HDR_VIEWER_BENCH_GAIN = $previousGain
     }
 }
 

@@ -15,14 +15,14 @@ static class Compare {
         return values[Runs / 2];
     }
 
-    static ID3D11ShaderResourceView Submit(ID3D11Device device, DecodedBitmap image) {
+    static ID3D11ShaderResourceView Submit(ID3D11Device device, DecodedBitmap image, bool gain) {
         uint w = checked((uint)image.PixelWidth), h = checked((uint)image.PixelHeight);
         uint pitch = checked(w * (uint)image.BytesPerPixel);
         if (image.RgbaPixels.Length != checked(pitch * h)) throw new InvalidOperationException("Invalid stride");
         var format = image.PixelFormat switch {
             DecodedBitmapPixelFormat.Rgba16Unorm => Format.R16G16B16A16_UNorm,
             DecodedBitmapPixelFormat.Rgba16Float => Format.R16G16B16A16_Float,
-            _ => Format.R8G8B8A8_UNorm_SRgb
+            _ => gain ? Format.R8G8B8A8_UNorm : Format.R8G8B8A8_UNorm_SRgb
         };
         var desc = new Texture2DDescription(format, w, h, arraySize:1, mipLevels:1, BindFlags.ShaderResource,
             ResourceUsage.Immutable, CpuAccessFlags.None, sampleCount:1, sampleQuality:0, ResourceOptionFlags.None);
@@ -37,6 +37,8 @@ static class Compare {
     }
 
     static async Task Main(string[] paths) {
+        bool withGain = paths[0] == "--gain";
+        if (withGain) paths = paths[1..];
         using var device = D3D11.D3D11CreateDevice(DriverType.Hardware, DeviceCreationFlags.BgraSupport, new[] { FeatureLevel.Level_11_0 });
         using var context = device.ImmediateContext;
         using var dxgi = device.QueryInterface<IDXGIDevice>();
@@ -46,22 +48,30 @@ static class Compare {
         var times = new (double[] decode, double[] upload, double[] total)[paths.Length];
         for (int i = 0; i < paths.Length; ++i) {
             docs[i] = (await ImageDocumentLoader.LoadAsync(paths[i])).Document;
-            if (docs[i].HasRenderableGainMap) throw new InvalidOperationException("Use single-layer HDR inputs");
+            if (docs[i].HasRenderableGainMap != withGain)
+                throw new InvalidOperationException("Use -WithGainMap for a set of gain-map images only.");
             times[i] = (new double[Runs], new double[Runs], new double[Runs]);
         }
         ID3D11ShaderResourceView current = null;
+        ID3D11ShaderResourceView currentMap = null;
         for (int round = 0; round < 3 + Runs; round++) {
             for (int offset = 0; offset < paths.Length; offset++) {
                 int i = round % 2 == 0 ? offset : paths.Length - 1 - offset;
                 long start = Stopwatch.GetTimestamp();
-                var image = await BitmapDecodeService.DecodeDocumentAsync(docs[i]);
+                var pair = withGain ? await GainMapRenderInputDecoder.DecodeRenderInputsAsync(docs[i]) : null;
+                var image = pair?.Primary ?? await BitmapDecodeService.DecodeDocumentAsync(docs[i]);
                 long decoded = Stopwatch.GetTimestamp();
-                var next = Submit(device, image);
+                var next = Submit(device, image, withGain);
+                var nextMap = withGain ? Submit(device, pair.GainMap, true) : null;
                 current?.Dispose();
+                currentMap?.Dispose();
                 current = next;
+                currentMap = nextMap;
                 long submitted = Stopwatch.GetTimestamp();
                 context.Flush();
-                if (!image.IsHdrEncoded) throw new Exception("Unexpected SDR conversion: " + image.RenderEncodingSummary);
+                if (!withGain && !image.IsHdrEncoded) throw new Exception("Unexpected SDR conversion: " + image.RenderEncodingSummary);
+                if (round == 0 && withGain)
+                    Console.WriteLine($"Map {pair.GainMap.PixelWidth}x{pair.GainMap.PixelHeight} {pair.GainMap.PixelFormat}");
                 if (round == 0) Console.WriteLine($"{paths[i]} {image.PixelWidth}x{image.PixelHeight} {image.RenderEncodingSummary}");
                 if (round >= 3) {
                     var sample = times[i];
@@ -72,6 +82,7 @@ static class Compare {
             }
         }
         current?.Dispose();
+        currentMap?.Dispose();
         for (int i = 0; i < paths.Length; i++) {
             var sample = times[i];
             Console.WriteLine($"{Path.GetFileName(paths[i])}: decode {Median(sample.decode):F2}, texture submission {Median(sample.upload):F2}, combined {Median(sample.total):F2} ms");
