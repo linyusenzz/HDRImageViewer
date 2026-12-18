@@ -40,9 +40,11 @@ float3 DecodeBt2020Hdr(float3 value)
 {
     if (SourceEncoding.x > 3.5)
         return value * ViewModeParams.z;
+    // DecodeStorage already linearized narrow RGB. Preserve this direct
+    // BT.2020 path without applying the transfer function a second time.
     if (SourceEncoding.x > 2.5)
-        return PqToSceneLinear(value);
-    float3 scene = max(HlgToSceneLinear(value), 0.0);
+        return IsNarrowRgb() ? value : PqToSceneLinear(value);
+    float3 scene = max(IsNarrowRgb() ? value : HlgToSceneLinear(value), 0.0);
     float luma = dot(scene, GetHlgLumaWeights(SourceEncoding.y));
     const float peak = 1000.0 / 80.0;
     return scene * pow(max(luma, 0.000001), CalculateHlgSystemGamma(peak) - 1.0) * peak;

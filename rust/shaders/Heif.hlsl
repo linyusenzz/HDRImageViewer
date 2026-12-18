@@ -1,12 +1,17 @@
 // Reuse the viewer's transfer functions, gamut transforms and filtering.
-#include "../../Rendering/Shaders/GainMap.hlsl"
+#include "Storage.hlsl"
 
 // Keep scene-linear half-float highlights and negative gamut components.
 float4 DecodeStorage(float4 rgba)
 {
-    if (SourceEncoding.x > 3.5f)
-        return float4(SanitizeFinite3(rgba.rgb), saturate(rgba.a));
-    return saturate(rgba * ViewerTools.w);
+    float4 decoded = 0.0;
+    [branch] if (IsNarrowRgb())
+        decoded = LinearStorage(rgba);
+    else if (SourceEncoding.x > 3.5f)
+        decoded = float4(SanitizeFinite3(rgba.rgb), saturate(rgba.a));
+    else
+        decoded = saturate(rgba * ViewerTools.w);
+    return decoded;
 }
 
 // Average radiance, not PQ/HLG code values. For example a one-pixel white

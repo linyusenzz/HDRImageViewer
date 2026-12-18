@@ -62,6 +62,7 @@ impl Frame {
                             bits: 8,
                             transfer: 0.,
                             gamut: 0.,
+                            narrow: false,
                         }
                     },
                     gain: None,

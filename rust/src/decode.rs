@@ -321,6 +321,7 @@ fn wic(
                         Output::Encoded8(Color {
                             gamut: meta.base_gamut,
                             transfer: if meta.rec709 { 1.0 } else { 0.0 },
+                            narrow: false,
                         })
                     } else {
                         Output::Raw
@@ -376,7 +377,7 @@ fn wic(
             } else {
                 None
             };
-            let cicp = tags.map(|v| Color::cicp(v[0], v[1]));
+            let cicp = tags.map(Color::png);
             let icc = if cicp.is_none() {
                 embedded_profile(&factory, &frame)
             } else {
@@ -701,6 +702,10 @@ mod tests {
             ([12, 13, 0, 1], 1., 0.), // Display P3
             ([9, 16, 0, 1], 2., 3.),  // PQ
             ([9, 18, 0, 1], 2., 2.),  // HLG
+            ([1, 1, 0, 0], 0., 1.),   // narrow RGB, straight alpha
+            ([1, 13, 0, 0], 0., 0.),  // narrow sRGB still needs a shader
+            ([9, 16, 0, 0], 2., 3.),
+            ([9, 18, 0, 0], 2., 2.),
         ] {
             for (depth, bytes) in [
                 (BitDepth::Eight, rgba8.as_slice()),
@@ -733,7 +738,15 @@ mod tests {
                     }
                     _ => panic!("lost native PNG codes for {tags:?} at {depth:?}"),
                 };
-                assert_eq!(color, Color { gamut, transfer }, "{tags:?} at {depth:?}");
+                assert_eq!(
+                    color,
+                    Color {
+                        gamut,
+                        transfer,
+                        narrow: tags[3] == 0
+                    },
+                    "{tags:?} at {depth:?}"
+                );
             }
         }
     }

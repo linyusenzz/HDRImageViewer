@@ -6,6 +6,8 @@ mod diagnostics;
 mod fit;
 mod linear;
 pub mod output;
+#[cfg(test)]
+mod png_range;
 mod samples;
 mod strips;
 pub mod thumbnail;
@@ -64,10 +66,23 @@ enum Encoding {
         bits: u32,
         transfer: f32,
         gamut: f32,
+        narrow: bool,
     },
 }
 
 impl Encoding {
+    // For a narrow-range PNG the D3D UNORM value times this scale
+    // gives code values in 8-bit units (black 16, reference white 235).
+    // Full-range textures use zero, including low-bit HEIF planes.
+    fn narrow_scale(self) -> f32 {
+        match self {
+            Self::Unorm {
+                bits, narrow: true, ..
+            } => ((1u32 << bits) - 1) as f32 / (1u32 << (bits - 8)) as f32,
+            _ => 0.,
+        }
+    }
+
     fn bytes_per_pixel(self) -> usize {
         match self {
             Self::ScRgb => 16,
@@ -124,13 +139,15 @@ impl Texture {
             } => (transfer, gamut),
         };
         let multiplier = self.encoding.multiplier();
-        let linear = if matches!(self.encoding, Encoding::Unorm { .. }) {
+        let narrow = self.encoding.narrow_scale();
+        // Narrow codes are linearized with their sign in DecodeStorage.
+        let linear = if narrow == 0. && matches!(self.encoding, Encoding::Unorm { .. }) {
             0.0
         } else {
             1.0
         };
         let mut constants = Constants {
-            source_encoding: [transfer, gamut, 0.0, 0.0],
+            source_encoding: [transfer, gamut, narrow, 0.0],
             orientation: [1.0, linear, 0.0, 0.0],
             display_mapping: [1.0, 0.0, 0.0, 0.0],
             image_layout,
@@ -219,6 +236,16 @@ impl Texture {
                         2 => "HLG",
                         3 => "PQ",
                         4 | 5 => tr!(Linear),
+                        _ if matches!(
+                            self.origin,
+                            crate::decode::Origin::Wic {
+                                cicp: Some([_, 13, _, _]),
+                                ..
+                            }
+                        ) =>
+                        {
+                            "sRGB"
+                        }
                         _ => "SDR",
                     },
                 ),
@@ -621,6 +648,7 @@ impl Uploader {
                     bits: 8,
                     transfer: color.transfer,
                     gamut: color.gamut,
+                    narrow: color.narrow,
                 },
                 data.as_ptr().cast(),
                 width * 4,
@@ -630,6 +658,7 @@ impl Uploader {
                     bits: 16,
                     transfer: color.transfer,
                     gamut: color.gamut,
+                    narrow: color.narrow,
                 },
                 data.as_ptr().cast(),
                 width * 8,
@@ -681,6 +710,7 @@ impl Uploader {
                         bits: plane.bits,
                         transfer,
                         gamut,
+                        narrow: false,
                     },
                     plane.data(),
                     plane.stride(),
@@ -1614,6 +1644,7 @@ mod tests {
                 bits: 10,
                 transfer: 0.0,
                 gamut: 0.0,
+                narrow: false,
             };
             // The stack pixel owns the complete row throughout the upload.
             unsafe {
@@ -1904,6 +1935,7 @@ mod tests {
                 bits,
                 transfer,
                 gamut: 2.0,
+                narrow: false,
             };
             // A single RGBA16 texel remains borrowed for the upload.
             renderer.texture = Some(
@@ -1931,6 +1963,7 @@ mod tests {
             bits: 10,
             transfer: 3.0,
             gamut: 2.0,
+            narrow: false,
         };
         // The array contains two complete rows and lives through upload.
         renderer.texture =

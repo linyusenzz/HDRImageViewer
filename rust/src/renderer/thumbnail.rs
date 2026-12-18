@@ -58,6 +58,7 @@ impl Preview {
             _ => (image, None),
         };
         let (encoding, data) = Uploader::plane_data(image, false)?;
+        let narrow = encoding.narrow_scale();
         let (width, height) = (image.width, image.height);
         let (w, h) = Self::size(width, height);
         let (transfer, gamut, white) = match encoding {
@@ -135,11 +136,27 @@ impl Preview {
                 let mut sum = [0.; 4];
                 for &sy in &rows[..taps as usize] {
                     for &sx in &columns[..taps as usize] {
-                        let rgba = read(sx, sy);
+                        let mut rgba = read(sx, sy);
+                        if narrow != 0. {
+                            for channel in &mut rgba[..3] {
+                                *channel = (*channel * narrow - 16.) / 219.;
+                            }
+                        }
                         let alpha = rgba[3].clamp(0., 1.);
                         for c in 0..3 {
                             let channel = input.map_or(rgba[c], |lut| {
-                                lut[(rgba[c].clamp(0., 1.) * 4096. + 0.5) as usize]
+                                let v = rgba[c];
+                                // The LUT ends at reference white. Preserve excursions
+                                // through the gamut matrix instead of changing their hue.
+                                if narrow != 0. && !(0.0..=1.0).contains(&v) {
+                                    if transfer == 3. {
+                                        samples::pq(v.abs()).copysign(v)
+                                    } else {
+                                        samples::hlg(v.max(0.))
+                                    }
+                                } else {
+                                    lut[(v.clamp(0., 1.) * 4096. + 0.5) as usize]
+                                }
                             });
                             sum[c] += channel * alpha;
                         }
@@ -201,10 +218,10 @@ fn map_color(rgb: [f32; 3], transfer: f32, gamut: f32, white: f32, table: &[u8])
             [r, g, b].map(|v| v * scale)
         }
         4 | 5 => rgb.map(|v| v * white),
-        1 => rgb.map(samples::rec709),
+        1 => rgb.map(|v| samples::rec709(v.abs()).copysign(v)),
         _ if gamut == 4. => rgb.map(|v| v.powf(563. / 256.)),
         _ if gamut == 3. => rgb.map(|v| if v < 0.03125 { v / 16. } else { v.powf(1.8) }),
-        _ => rgb.map(samples::srgb),
+        _ => rgb.map(|v| samples::srgb(v.abs()).copysign(v)),
     };
     samples::convert(linear, gamut, false)
         .map(|v| table[((v * 4096. + 0.5) as usize).min(table.len() - 1)])

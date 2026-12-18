@@ -66,38 +66,38 @@ if ($CompileShader) {
     if (-not $fxc) { throw 'Install the Windows SDK to regenerate the HEIF shader with fxc.exe.' }
     $source = Join-Path $PSScriptRoot 'shaders\Heif.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Heif.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E HeifPSMain /Fo $shader $source
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E HeifPSMain /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'HEIF shader compilation failed.' }
     $source = Join-Path $PSScriptRoot 'shaders\Fit.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Fit.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E FitPSMain /Fo $shader $source
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E FitPSMain /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Fit preview shader compilation failed.' }
     $source = Join-Path $PSScriptRoot 'shaders\Export.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Export.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /Gfa /T ps_5_0 /E ExportPSMain /Fo $shader $source
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /Gfa /T ps_5_0 /E ExportPSMain /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'HDR output shader compilation failed.' }
     $source = Join-Path $repo 'Rendering\Shaders\GainMap.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Gain.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /D NATIVE_GAIN_PLANES=1 /T ps_5_0 /E PSMain /Fo $shader $source
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /D NATIVE_GAIN_PLANES=1 /T ps_5_0 /E PSMain /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Gain map shader compilation failed.' }
     $shader = Join-Path $PSScriptRoot 'shaders\LinearDisplay.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E BaseImagePSMain /Fo $shader /D LINEAR_VIEW=1 $source
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E BaseImagePSMain /Fo $shader /D LINEAR_VIEW=1 $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Linear display shader compilation failed.' }
     $shader = Join-Path $PSScriptRoot 'shaders\Tile.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E BaseImagePSMain /Fo $shader /D LINEAR_VIEW=1 /D LINEAR_VIEW_TILE=1 $source
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E BaseImagePSMain /Fo $shader /D LINEAR_VIEW=1 /D LINEAR_VIEW_TILE=1 $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Tile shader compilation failed.' }
     $source = Join-Path $PSScriptRoot 'shaders\Linear.hlsl'
     foreach ($factor in 1,2) {
         $shader = Join-Path $PSScriptRoot "shaders\Linear$factor.PS.cso"
-        & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E LinearViewPS /Fo $shader /D "STEP=$factor" $source
+        & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E LinearViewPS /Fo $shader /D "STEP=$factor" $source | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Linear shader $factor compilation failed." }
     }
     $source = Join-Path $PSScriptRoot 'shaders\Wide.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Wide.CS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T cs_5_0 /E WideCS /Fo $shader $source
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T cs_5_0 /E WideCS /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Wide reduction shader compilation failed.' }
     $shader = Join-Path $PSScriptRoot 'shaders\Wide.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E WideDisplay /D DISPLAY=1 /Fo $shader $source
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E WideDisplay /D DISPLAY=1 /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Wide display shader compilation failed.' }
 }
 

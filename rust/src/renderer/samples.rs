@@ -138,7 +138,21 @@ impl Grid {
                 }
             }
         } else if let Encoding::Unorm { transfer, .. } = encoding {
-            if transfer == 3. {
+            let scale = encoding.narrow_scale();
+            if scale != 0. {
+                // The tone mapper samples original codes, not the linear
+                // preview. Match the shader, including excursions above white.
+                for rgb in &mut self.primary {
+                    *rgb = rgb.map(|v| {
+                        let code = (v * scale - 16.) / 219.;
+                        match transfer as u8 {
+                            3 => pq(code.abs()).copysign(code),
+                            2 => hlg(code.max(0.)),
+                            _ => code,
+                        }
+                    });
+                }
+            } else if transfer == 3. {
                 // 12-bit interpolation keeps the sparse PQ pass off the powf hot path.
                 let lut = pq_table();
                 for rgb in &mut self.primary {
@@ -305,7 +319,7 @@ pub(super) fn pq_table() -> &'static [f32] {
     static PQ: OnceLock<Vec<f32>> = OnceLock::new();
     PQ.get_or_init(|| (0..=4096).map(|i| pq(i as f32 / 4096.)).collect())
 }
-fn pq(v: f32) -> f32 {
+pub(super) fn pq(v: f32) -> f32 {
     let y = v.powf(32. / 2523.);
     125. * ((y - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * y).max(1e-6))
         .powf(16384. / 2610.)
@@ -377,6 +391,7 @@ mod tests {
             bits: 10,
             transfer: 0.,
             gamut: 0.,
+            narrow: false,
         };
         // The source is one pixel wide with two trailing padding words per row.
         let grid = unsafe { Grid::capture(encoding, &data, (1, 2), (2, 3)) };
@@ -406,6 +421,7 @@ mod tests {
                 bits: 16,
                 transfer: 3.,
                 gamut: 2.,
+                narrow: false,
             },
             None,
         );
@@ -424,6 +440,7 @@ mod tests {
                 bits: 10,
                 transfer: 2.,
                 gamut: 2.,
+                narrow: false,
             },
             None,
         );

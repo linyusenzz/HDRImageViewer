@@ -169,6 +169,7 @@ fn output_color(api: &Api, dec: &Owned, info: &Info) -> Color {
         Color {
             transfer: 4.0,
             gamut: 0.0,
+            narrow: false,
         }
     } else {
         Color::default()

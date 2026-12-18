@@ -144,7 +144,8 @@ impl Wide {
             cache.take();
         }
         let mut c = Constants {
-            source_encoding: [transfer, gamut, 0., 0.],
+            source_encoding: [transfer, gamut, texture.encoding.narrow_scale(), 0.],
+            orientation: [1., 0., 1., 0.], // Premultiply before reducing coverage.
             viewer_tools: [0., 1., 0., texture.encoding.multiplier()],
             ..Default::default()
         };
@@ -277,6 +278,36 @@ mod tests {
         assert!(allocation([1024, 2048], 1, 3).is_none());
         assert!(allocation([8193, 1], 0, 2).is_none());
         assert!(allocation([1, u32::MAX], 1, 2).is_none());
+    }
+
+    #[test]
+    fn narrow_pq_uses_the_same_light_across_strip_boundaries() {
+        for (width, height, w, h) in [(LONG, 1, 625, 1), (1, LONG, 1, 625)] {
+            let mut r = Renderer::new(w, h).unwrap();
+            r.controls.prefs.mode = Mode::Alternate;
+            let mut render = |red, black, range| {
+                r.load(&Image {
+                    width,
+                    height,
+                    pixels: Pixels::Encoded16(
+                        [red, black, black, u16::MAX].repeat(LONG as usize),
+                        Color::png([1, 16, 0, range]),
+                    ),
+                })
+                .unwrap();
+                let frame = readback(&r).unwrap();
+                assert!(r.wide.cached.borrow().is_some());
+                frame
+            };
+            let full = render(u16::MAX / 3, 0, 1);
+            let narrow = render(89 * 256, 16 * 256, 0);
+            for (a, b) in full.into_iter().zip(narrow) {
+                let [r, g, b, _] = b.map(samples::half);
+                assert!((samples::half(a[0]) - r).abs() < 0.001);
+                assert!((r - samples::pq_table()[1365]).abs() < 0.002);
+                assert!(g.abs() < 0.001 && b.abs() < 0.001);
+            }
+        }
     }
 
     #[test]

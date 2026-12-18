@@ -1,33 +1,14 @@
-#include "../../Rendering/Shaders/GainMap.hlsl"
+#include "Storage.hlsl"
 
 #ifndef DISPLAY
 RWTexture2D<float4> FitOutput : register(u0);
 groupshared float4 partial[64];
 
-// Like LinearizeSourcePSMain, with the low-bit UNORM scaling used by HeifPSMain.
-// Keep HLG in scene light so the display's system gamma can change on redraw.
+// LinearStorage premultiplies before reduction. HLG stays in scene
+// light so changing display headroom doesn't require another reduction.
 float4 WideLinearSample(int2 texel)
 {
-    float4 rgba = SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0)));
-    float transfer = SourceEncoding.x;
-    if (transfer < 3.5f)
-        rgba = saturate(rgba * ViewerTools.w);
-    float3 rgb = rgba.rgb;
-    if (transfer > 3.5f)
-        return float4(rgb * rgba.a, rgba.a);
-    if (transfer > 2.5f)
-        rgb = PqToSceneLinear(rgb);
-    else if (transfer > 1.5f)
-        rgb = max(HlgToSceneLinear(rgb), 0.0f);
-    else if (transfer > 0.5f)
-        rgb = Rec709ToLinear(rgb);
-    else if (SourceEncoding.y > 3.5f)
-        rgb = AdobeRgbToLinear(rgb);
-    else if (SourceEncoding.y > 2.5f)
-        rgb = RommRgbToLinear(rgb);
-    else
-        rgb = SrgbToLinear(rgb);
-    return float4(SanitizeFinite3(rgb) * rgba.a, rgba.a);
+    return LinearStorage(SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0))));
 }
 
 // One group per destination pixel. Express the source footprint in integer

@@ -1,12 +1,9 @@
-#include "../../Rendering/Shaders/GainMap.hlsl"
+#include "Storage.hlsl"
 
 float4 ReadLinear(int2 coord)
 {
     float4 value = SanitizeFinite4(PrimaryTexture.Load(int3(coord, 0)));
-    // Native 10/12-bit words occupy the low bits of a UNORM16 texture.
-    if (SourceEncoding.x < 3.5f)
-        value = saturate(value * ViewerTools.w);
-    return LinearizeSource(value);
+    return LinearStorage(value);
 }
 
 float4 LinearViewPS(VertexOutput input) : SV_TARGET
