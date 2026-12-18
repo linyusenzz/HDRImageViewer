@@ -10,9 +10,15 @@ pub struct Color {
 
 impl Color {
     pub fn png(tags: [u8; 4]) -> Self {
+        // 1.0.50 previews non-PQ/HLG integer PNG as SDR through WIC.
+        // The unmodified tags stay in Origin::Wic for floating-point export.
+        let transfer = match tags[1] {
+            1 | 6 | 8 | 14 | 15 => 13,
+            other => other,
+        };
         Self {
             narrow: tags[3] == 0,
-            ..Self::cicp(tags[0], tags[1])
+            ..Self::cicp(tags[0], transfer)
         }
     }
 
@@ -233,19 +239,32 @@ mod tests {
     }
 
     #[test]
-    fn png_preserves_supported_primaries_curve_and_range() {
-        for primaries in [1, 9, 12] {
-            for transfer in [1, 6, 8, 13, 14, 15, 16, 18] {
+    fn png_keeps_source_tags_and_resolves_wic_transfer_separately() {
+        for (primaries, gamut) in [(1, 0.), (9, 2.), (12, 1.)] {
+            for (transfer, resolved) in [
+                (1, 0.),
+                (6, 0.),
+                (8, 0.),
+                (13, 0.),
+                (14, 0.),
+                (15, 0.),
+                (16, 3.),
+                (18, 2.),
+            ] {
                 for range in [0, 1] {
                     let tags = [primaries, transfer, 0, range];
                     let bytes = png_with_tags(tags);
                     assert_eq!(png_tags(Cursor::new(&bytes)), Some(tags));
                     let expected = Color {
+                        gamut,
+                        transfer: resolved,
                         narrow: range == 0,
-                        ..Color::cicp(primaries, transfer)
                     };
                     assert_eq!(png(Cursor::new(bytes)), Some(expected));
                 }
+            }
+            for transfer in [1, 6, 14, 15] {
+                assert_eq!(Color::cicp(primaries, transfer).transfer, 1.);
             }
         }
     }

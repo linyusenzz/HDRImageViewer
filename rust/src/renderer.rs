@@ -1170,7 +1170,7 @@ impl Renderer {
                     }
                 }
                 if let Some(pass) = &scene.export {
-                    pass.configure(&mut constants);
+                    pass.configure(&mut constants, texture);
                 }
                 constants.viewer_tools[..3].copy_from_slice(&[
                     start,

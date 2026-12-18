@@ -282,7 +282,7 @@ impl Encoder {
                 .ready()
                 .ok_or(tr!(BatchStateFailed))?;
             let texture = r.finish(*prepared);
-            if format.hdr() && !texture.is_hdr() {
+            if !format.accepts_source(&texture) {
                 return Err(tr!(NoHdr).into());
             }
             if canceled() {

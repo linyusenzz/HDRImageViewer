@@ -100,6 +100,22 @@ impl ExportFormat {
     pub fn hdr(self) -> bool {
         !matches!(self, Self::Png | Self::Jpeg | Self::Tiff)
     }
+    // Non-PQ/HLG integer PNGs have an SDR preview. When the file
+    // explicitly identifies linear RGB, floating-point output can
+    // still carry the source's negative values and superwhites.
+    fn use_linear_png(self, source: &Texture) -> bool {
+        matches!(self, Self::FloatTiff | Self::Exr | Self::Jxr)
+            && matches!(
+                source.origin,
+                crate::decode::Origin::Wic {
+                    cicp: Some([_, 8, 0, _]),
+                    ..
+                }
+            )
+    }
+    pub fn accepts_source(self, source: &Texture) -> bool {
+        !self.hdr() || source.is_hdr() || self.use_linear_png(source)
+    }
     pub fn single_hdr(self) -> bool {
         self.hdr() && !matches!(self, Self::Gain(..) | Self::Preserve)
     }
@@ -170,7 +186,13 @@ pub(super) struct Pass {
 }
 
 impl Pass {
-    pub(super) fn configure(&self, c: &mut Constants) {
+    pub(super) fn configure(&self, c: &mut Constants, source: &Texture) {
+        if self.format.use_linear_png(source) {
+            // Bypass the SDR preview exposure and roll-off as well as its EOTF.
+            c.source_encoding[0] = 4.;
+            c.view_mode = [Mode::Alternate as u8 as f32, 0., 1., 0.];
+            c.display_mapping = [1., 0., 0., 0.];
+        }
         if let ExportFormat::Hlg(_, nits) = self.format {
             let peak = f32::from(nits) / 80.;
             c.hdr_capacity[2..].copy_from_slice(&[peak, samples::hlg_gamma(peak)]);
@@ -387,7 +409,7 @@ impl Renderer {
         };
         let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
         if matches!(format,ExportFormat::Hlg(_, n) if !(400..=1000).contains(&n))
-            || (hdr && !texture.is_hdr())
+            || !format.accepts_source(texture)
             || left >= w
             || top >= h
             || width == 0

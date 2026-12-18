@@ -144,29 +144,61 @@ fn filmstrip_converts_superwhite_before_clipping_to_srgb() {
 
 #[test]
 fn linear_export_preserves_narrow_excursions_and_full_alpha() {
+    let path = std::env::temp_dir().join(format!("linear-export-{}.png", std::process::id()));
+    let mut png = Encoder::new(File::create_new(&path).unwrap(), 1, 1);
+    png.set_color(ColorType::Rgba);
+    png.set_depth(BitDepth::Sixteen);
+    let mut writer = png.write_header().unwrap();
+    writer.write_chunk(chunk::cICP, &[1, 8, 0, 0]).unwrap();
+    writer
+        .write_image_data(&[0, 0, 16, 0, 255, 255, 128, 0])
+        .unwrap();
+    writer.finish().unwrap();
     let mut r = Renderer::new(1, 1).unwrap();
-    r.load(&Image {
-        width: 1,
-        height: 1,
-        pixels: Pixels::Encoded16(vec![0, 16 * 256, 65535, 32768], Color::png([1, 8, 0, 0])),
-    })
-    .unwrap();
-    let out = r.output_region(None, ExportFormat::FloatTiff).unwrap();
+    let key = crate::cache::Key::read(path.clone()).unwrap();
+    let prepared = key
+        .prepare(&r.uploader(), None, || false)
+        .unwrap()
+        .ready()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let texture = r.finish(*prepared);
+    assert!(matches!(
+        texture.encoding,
+        Encoding::Unorm { transfer: 0., .. }
+    ));
+    assert!(!texture.is_hdr());
+    assert!(!ExportFormat::Pq(Codec::Png).accepts_source(&texture));
+    r.select(texture);
     let alpha = 32768. / 65535.;
-    for (word, expected) in out.pixels.as_chunks::<4>().0.iter().zip([
+    let expected = [
         -16. / 219. * alpha,
         0.,
         (65535. / 256. - 16.) / 219. * alpha,
         1.,
-    ]) {
+    ];
+    let out = r.output_region(None, ExportFormat::FloatTiff).unwrap();
+    assert_eq!(out.pixels.len(), 16);
+    for (word, expected) in out.pixels.as_chunks::<4>().0.iter().zip(expected) {
         let v = f32::from_le_bytes(*word);
         assert!((v - expected).abs() < 0.00001, "{v} vs {expected}");
     }
+    for format in [ExportFormat::Exr, ExportFormat::Jxr] {
+        let out = r.output_region(None, format).unwrap();
+        assert_eq!(out.pixels.len(), 8);
+        for (word, expected) in out.pixels.as_chunks::<2>().0.iter().zip(expected) {
+            let v = samples::half(u16::from_le_bytes(*word));
+            assert!((v - expected).abs() < 0.0005, "{v} vs {expected}");
+        }
+    }
+    let sdr = fixture(13, false, true);
+    r.load(&sdr).unwrap();
+    assert!(r.output_region(None, ExportFormat::FloatTiff).is_err());
 }
 
 #[test]
 #[ignore = "requires the transparent BT.709 reference PNG in HDR_VIEWER_INTEGRATION"]
-fn tagged_png_matches_bt709_light_at_both_reference_sizes() {
+fn tagged_png_matches_wic_sdr_light_at_both_reference_sizes() {
     let path = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap())
         .join("thumbnails/transparent-bt709.png");
     assert_eq!(
@@ -174,12 +206,16 @@ fn tagged_png_matches_bt709_light_at_both_reference_sizes() {
         Some([1, 1, 0, 1])
     );
     let image = crate::decode::load(&path).unwrap();
-    // The right third is opaque. Its RGB codes are above BT.709's linear toe.
-    let expected =
-        [200., 100., 50.].map(|code: f64| ((code / 255. + 0.099) / 1.099).powf(1. / 0.45));
+    // WIC renders these PNG codes as sRGB even though cICP specifies BT.709.
+    let expected = [200., 100., 50.].map(|code: f64| ((code / 255. + 0.055) / 1.055).powf(2.4));
     let mut r = Renderer::new(384, 96).unwrap();
     r.controls.prefs.mode = Mode::Alternate;
     r.load(&image).unwrap();
+    let output = r.output_region(None, ExportFormat::Png).unwrap();
+    for (x, alpha) in [(64, 0), (192, 128), (320, 255)] {
+        let offset = (384 * 48 + x) * 4;
+        assert_eq!(&output.pixels[offset..offset + 4], &[50, 100, 200, alpha]);
+    }
     for (w, h) in [(384, 96), (96, 24)] {
         r.resize(w, h).unwrap();
         let frame = readback(&r).unwrap();
@@ -192,12 +228,12 @@ fn tagged_png_matches_bt709_light_at_both_reference_sizes() {
         }
         let [red, green, blue, _] = rgba;
         let nits = (red * 0.2126 + green * 0.7152 + blue * 0.0722) * 80.;
-        eprintln!("BT.709 opaque patch {w}x{h}: {rgba:?}, {nits} nits");
+        eprintln!("WIC SDR opaque patch {w}x{h}: {rgba:?}, {nits} nits");
     }
 }
 
 #[test]
-fn transparent_bt709_png_uses_its_transfer_and_preserves_straight_alpha() {
+fn explicit_bt709_pixels_use_their_transfer_and_preserve_straight_alpha() {
     let mut r = Renderer::new(3, 1).unwrap();
     r.load(&Image {
         width: 3,
@@ -207,7 +243,7 @@ fn transparent_bt709_png_uses_its_transfer_and_preserves_straight_alpha() {
                 .into_iter()
                 .flat_map(|a| [200, 100, 50, a])
                 .collect(),
-            Color::png([1, 1, 0, 1]),
+            Color::cicp(1, 1),
         ),
     })
     .unwrap();

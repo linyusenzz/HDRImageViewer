@@ -395,10 +395,12 @@ fn wic(
             let profile = cicp.or_else(|| icc.as_ref().and_then(profile_tags));
             if high {
                 Output::Encoded16(profile.unwrap_or_default())
-            } else if let Some(tags) = profile
-                && tags != Color::default()
+            } else if let Some(color) = profile
+                && (cicp.is_some() || color != Color::default())
             {
-                Output::Encoded8(tags)
+                // Keep cICP codes in UNORM even for SDR. The shader then
+                // applies the same curve as it does to native 16-bit codes.
+                Output::Encoded8(color)
             } else {
                 Output::Managed(icc)
             }
@@ -698,22 +700,24 @@ mod tests {
     }
 
     #[test]
-    fn wic_png_cicp_takes_precedence_over_srgb_and_gamma() {
+    fn wic_png_resolves_sdr_and_keeps_cicp_gamut_range_and_hdr_over_fallbacks() {
         use png::{BitDepth, ColorType, Encoder, chunk};
 
         let path = std::env::temp_dir().join(format!("hdr-cicp-{}.png", std::process::id()));
         let rgba8 = [200, 100, 50, 128];
         let rgba16 = [51_201u16, 25_602, 12_803, 32_768];
         let bytes16: Vec<_> = rgba16.into_iter().flat_map(u16::to_be_bytes).collect();
-        // Keep the fallback chunks and straight RGBA samples fixed. Only the
-        // cICP fields should determine which transfer and primaries reach D3D.
+        // Keep the fallback chunks and straight RGBA samples fixed.
         for (tags, gamut, transfer) in [
-            ([1, 1, 0, 1], 0., 1.),   // BT.709
-            ([1, 8, 0, 1], 0., 4.),   // linear
+            ([1, 1, 0, 1], 0., 0.), // WIC SDR
+            ([1, 13, 0, 1], 0., 0.),
+            ([9, 14, 0, 1], 2., 0.),
+            ([12, 1, 0, 1], 1., 0.),
+            ([1, 8, 0, 1], 0., 0.),   // release SDR preview of linear codes
             ([12, 13, 0, 1], 1., 0.), // Display P3
             ([9, 16, 0, 1], 2., 3.),  // PQ
             ([9, 18, 0, 1], 2., 2.),  // HLG
-            ([1, 1, 0, 0], 0., 1.),   // narrow RGB, straight alpha
+            ([1, 1, 0, 0], 0., 0.),   // narrow RGB, straight alpha
             ([1, 13, 0, 0], 0., 0.),  // narrow sRGB still needs a shader
             ([9, 16, 0, 0], 2., 3.),
             ([9, 18, 0, 0], 2., 2.),
