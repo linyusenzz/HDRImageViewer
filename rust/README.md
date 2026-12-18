@@ -46,7 +46,7 @@ $preview = .\rust\package-msix.ps1
 
 展开「详情」中的「诊断」，可查看当前文件路径、解码和显示模式、色彩标记、动态照片轨道信息及 D3D11 输出尺寸。JPEG 增益图显示起始字节和长度，HEIF 显示主图与辅助图编号。重建参数来自正在显示的纹理。容器里有标记但解码失败时，面板只显示实际使用的图层和模式。
 
-选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。直方图中线是系统 SDR 白点，右侧每条虚线增加一档曝光。点击「关于分析数值」可查看亮度分布图。像素取样显示原图坐标和当前预览的亮度、线性 scRGB 值。开启亮度热图可查看八档亮度分布。进入分屏时热图暂停，退出分屏后自动恢复。在分屏中关闭热图可取消恢复。点击画面辅助旁的重置按钮可同时关闭热图和分屏。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。
+选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。直方图中线是系统 SDR 白点，右侧每条虚线增加一档曝光。点击「关于分析数值」可查看亮度分布图。像素取样显示原图坐标和当前预览的亮度、线性 scRGB 值。统计尚未完成或画面过大、没有保留快照时，可单独读取指针下的像素。开启亮度热图可查看八档亮度分布。进入分屏时热图暂停，退出分屏后自动恢复。在分屏中关闭热图可取消恢复。点击画面辅助旁的重置按钮可同时关闭热图和分屏。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。
 
 「色域」页显示预览的 CIE 1931 xy 分布，尚未打开图片时也可查看光谱轨迹和 D65 白点。可切换 sRGB、Display P3 和 BT.2020 边界，查看指针位置对应的 xy 坐标和色域归属。可选择忽略低于 0.01、0.1 或 1 尼特的像素。红叉代表光谱边界外的非物理色度。筛选只影响色度统计。对于含可渲染增益图的图片，开启叠加可分别查看青色 SDR、橙色 HDR 和灰色重叠区域。重叠表示处于同一个色度网格，两层亮度可能不同。「关于色域图」会根据当前模式解释单图或叠加图的读法，并提供 CIE 数据来源链接。按 F 或 F11 切换全屏，Esc 退出全屏。
 
@@ -109,7 +109,14 @@ $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Has
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-inspector.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
+# 以下两项在 4K 桌面、150% 缩放下验证。测试窗口为 3650 × 2030 物理像素。
+.\rust\test-inspector.ps1 -Official $official -Integration .\artifacts\integration-1.0.50 -LargeCanvas
+.\rust\compare-analysis.ps1 -Official $official -Integration .\artifacts\integration-1.0.50 -Rounds 3
 ```
+
+[分析面板计时](compare-analysis.ps1)按轮换顺序启动两版，可用 `-Previous` 指定第三个可执行文件。脚本从调用「分析」起计时，直到 UI 自动化首次读到完整像素数，在 1.25 秒后记录进程专用内存。结果保存到 `rust/target/analysis-*/analysis.csv`。详见[分块回读和桌面实测](PARITY.md#分析面板的回读量)。
+
+首次打开说明还可单独运行 [test-first-flyout.ps1](test-first-flyout.ps1)，参数同检查器测试，无需 `-LargeCanvas`。默认真实点击，`-Action invoke` 即时调用按钮，`-Action cached` 提前取得调用接口后等到相同时间调用。最后一种操作在本机仍能复现说明自动收起，脚本会报告失败。
 
 批量和动态照片测试还需要本地 FFmpeg。所有桌面测试脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
 
@@ -148,7 +155,7 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 .\rust\compare.ps1 -Integration .\artifacts\integration-1.0.50
 ```
 
-测试使用两版渲染器离屏捕获 97 对 FP16 帧，不启动查看器窗口。每次在 `rust/target/frames-*` 下保留两版原始帧、`frames.tsv` 和 `comparison.csv`，控制台列出最大的十组差异。详见[对照结果和已知偏差](PARITY.md#离屏逐像素对照)。计时仍使用原有的 `-Images` 参数，独立运行。
+测试使用两版渲染器离屏捕获 97 对 FP16 帧，不启动查看器窗口。每次在 `rust/target/frames-*` 下保留两版原始帧、`frames.tsv`、`comparison.csv` 和 `probes.csv`，控制台列出最大的十组差异。`probes.csv` 对比 Rust 单像素回读与同版整帧的四个位置。详见[对照结果和已知偏差](PARITY.md#离屏逐像素对照)。计时仍使用原有的 `-Images` 参数，独立运行。
 
 ### 本机对照结果
 
