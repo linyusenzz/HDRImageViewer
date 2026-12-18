@@ -1,0 +1,98 @@
+[
+  {
+    "Round": 1,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.2054,
+    "FitMs": 9.2349
+  },
+  {
+    "Round": 2,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.4848,
+    "FitMs": 4.1284
+  },
+  {
+    "Round": 3,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.8931,
+    "FitMs": 8.2029
+  },
+  {
+    "Round": 4,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.6813,
+    "FitMs": 8.1504
+  },
+  {
+    "Round": 5,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.6001,
+    "FitMs": 8.3157
+  },
+  {
+    "Round": 6,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 4.2798,
+    "FitMs": 8.2308
+  },
+  {
+    "Round": 7,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.7629,
+    "FitMs": 8.7007
+  },
+  {
+    "Round": 8,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.1627,
+    "FitMs": 8.4628
+  },
+  {
+    "Round": 9,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.2898,
+    "FitMs": 8.417
+  },
+  {
+    "Round": 10,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.0486,
+    "FitMs": 4.2933
+  },
+  {
+    "Round": 11,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.3667,
+    "FitMs": 8.141
+  },
+  {
+    "Round": 12,
+    "Width": 20003,
+    "Height": 1408,
+    "DwellMs": 300,
+    "ActualMs": 8.3887,
+    "FitMs": 8.2244
+  }
+]

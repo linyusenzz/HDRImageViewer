@@ -26,6 +26,8 @@ $preview = .\rust\package-msix.ps1
 
 构建时从项目的 `Strings/<语言>/Resources.resw` 读取正式版资源。`rust/strings/languages.txt` 定义顺序，`viewer.txt` 存放 Rust 新增文案，`labels.txt` 从译文生成快捷键及带格式名称的标签。构建会检查每种语言是否缺少条目、占位符是否一致，Rust 编译器会检查调用时的参数数量。预览包无需附带 XML。
 
+再次运行同一位置的查看器并传入图片时，预览版会尝试复用相同配置下的主窗口。无参数启动会另开空窗口。若要将图片单独打开，用 `hdr-image-viewer.exe --new-window "D:\照片\示例.png"`。主窗口正在选择文件或导出时，新图片会在独立窗口打开。
+
 指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键（也可按住 Shift）、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片、按 0 或 Ctrl+0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或在信息栏里更改显示模式，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
 
 底栏的胶片栏开关会保留偏好。只有一张图片时开关不可点击。将指针停在图片格式或尺寸上，可查看文件名、HDR 类型和当前渲染尺寸。
@@ -34,7 +36,7 @@ $preview = .\rust\package-msix.ps1
 
 在图片上右键或按 Shift+F10 可打开文件菜单。Ctrl+C 复制图像，Ctrl+S 和右键「另存为」始终保存整图。普通 SDR 图片直接进入原文件复制，若需转换格式，可用工具栏「导出」。
 
-HDR 图片默认打开「另存为 HDR」，选好模式和参数后点击「继续」，再在 Windows 保存窗口中选择文件类型。默认使用单层 HDR 和 PQ HDR10。切到 HLG 可以设置 400 到 1000 尼特的目标峰值，默认 1000 尼特。每次打开另存为对话框都会恢复默认值。裁剪面板单独保留选择，按「完成」才会导出选区。
+HDR 图片默认打开「另存为 HDR」，选好模式和参数后点击「继续」，再在 Windows 保存窗口中选择文件类型。默认使用单层 HDR 和 PQ HDR10。切到 HLG 可以设置 400 到 1000 尼特的目标峰值，默认 1000 尼特。每次打开另存为对话框都会恢复默认值。裁剪面板单独保留选择，按「完成」才会导出选区。 编辑时仍可用底部上一张和下一张按钮翻图。画布获得焦点时也可用左右方向键、Page Up / Page Down 和 Home / End。选区按画面位置换算到新图，超出图像边界的部分会被裁掉。
 
 开始保存后可点「取消导出」。如果正在运行原生编码器，界面会显示等待提示。取消时保留现有目标文件和裁剪选区。已完成的保存不会撤销。
 
@@ -90,7 +92,7 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 8. 文件夹索引监听变化通知，在不支持通知的目录中短暂缓存结果。胶片栏只创建可见范围附近的控件，用解码缓冲生成小预览，按需加载其他本地文件。WIC 支持先缩放再取像素，部分原生格式仍需整图解码。启用默认保护时，对云端占位文件只查询系统缩略图缓存，主动打开图片可能触发下载。
 9. 单张、裁剪和批量导出共用 GPU 转换。JPEG XL 在进程内送入 libjxl。AVIF 和 HEIC 在着色器里将 BT.2020 转为 10 位全范围 YUV，计算场景亮度统计，分别交给 libavif 和 libheif。JPEG XR 使用系统 WIC 编码器。增益图导出则将线性 BT.2100 半精度数据送入 libultrahdr。以上路径均不需要外部编码程序或临时 PNG。
 10. WIC 高位深和 JPEG XL 路径可在同一窗口内复用一块 16 位 CPU 缓冲，最大 128 MiB。只有纹理上传成功后才归还缓冲，空闲约 2 秒后释放。
-11. 固定磁盘上的大图在适应窗口时可以[回收原始纹理](PARITY.md#大图空闲缓存与原图恢复)。超过 64 MiB 的单层纹理进入相邻缓存后，可改存适应窗口和居中 100% 的两份 FP16 画面。按两张完整画布计算能至少节省一半时才启用，实际仅缓存图像所在的矩形，跳过空白边。直接打开的当前图只在纹理超过 128 MiB 且窗口空闲时回收。放大、分析、裁剪、导出或改变窗口后，后台重新读取原图。恢复期间可能短暂显示缩放后的缓存画面。如果文件已改变，按 F5 重新加载。
+11. 固定磁盘上的大图在适应窗口时可以[回收原始纹理](PARITY.md#大图空闲缓存与原图恢复)。超过 64 MiB 的单层纹理进入相邻缓存后，可改存适应窗口和居中 100% 的两份 FP16 画面。按两张完整画布计算能至少节省一半时才启用，实际仅缓存图像所在的矩形，跳过空白边。直接打开的当前图只在纹理超过 128 MiB 且窗口空闲时回收。视口和显示参数不变时，两份画面可以直接切换。平移、其他倍率、分析、裁剪、导出或改变窗口时，后台重新读取原图。恢复期间可能短暂显示缩放后的缓存画面。如果文件已改变，按 F5 重新加载。
 
 **超宽和超高图片**仍需整层解码。单独获取胶片栏缩略图时，EXR 可直接请求长边 240 像素的预览，JPEG XL 仍需整图解码。超出单张纹理尺寸时，PNG、TIFF、EXR 和单层 HDR JPEG XL 支持分块回读再拼接，仍须为完整输出分配内存。普通 JPEG 单边最多 65,535 像素，具体取决于编码器。HEIC、AVIF、JPEG XR 和增益图导出单边最多 16,384 像素，可以先裁剪到支持的尺寸。详见[分块与裁剪验证](PARITY.md#超宽和超高图片)。
 
@@ -112,6 +114,7 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 .\rust\test-panorama.ps1
 .\rust\test-fit.ps1
 .\rust\test-fit.ps1 -Photo
+.\rust\test-fit.ps1 -ZoomTiming
 .\rust\measure-zoom.ps1
 .\rust\test-languages.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-export.ps1 -Integration .\artifacts\integration-1.0.50
@@ -126,6 +129,8 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 ```powershell
 $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Hash
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
+.\rust\test-activation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
+.\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-settings.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-save-dialog.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -180,7 +185,9 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 
 ### 本机对照结果
 
-[预览包 8e865cf1 的桌面实测](PARITY.md#底栏和导出进度更新后的实测)记录四图和全景图的首帧、翻图、内存和显存。[五种格式的后台实测](PARITY.md#窄范围-png-支持后的解码复测)分别比较了全尺寸解码和纹理提交。
+[预览包 77932f2c 的桌面实测](PARITY.md#窗口复用和大图缓存更新后的实测)包含首帧、翻图、独占及共享显存。[五种格式的后台实测](PARITY.md#并行生成缩略图后的解码复测)记录解码和纹理提交。[窗口复用与裁剪翻图](PARITY.md#再次启动与裁剪中翻图)记录与正式版的交互对照。
+
+[预览包 8e865cf1 的桌面实测](PARITY.md#底栏和导出进度更新后的实测)记录四图和全景图的首帧、翻图、内存和显存。
 
 [单张保存界面更新后的实测](PARITY.md#单张保存界面更新后的实测)记录预览包 1864e5e8 的首帧、连续翻图、内存和显存数据。
 
