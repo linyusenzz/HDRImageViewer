@@ -44,7 +44,11 @@ $preview = .\rust\package-msix.ps1
 
 按 **I** 显示或隐藏信息栏，打开图片后也可以用 **Alt+Enter**。选择「详情」可查文件、解码器、HDR 信号、拍摄参数及显示设置。拍摄参数按需读取，受系统安装的元数据组件影响。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
 
-选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。开启亮度热图可查看八档亮度分布。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。「色域」页显示预览的 CIE 1931 xy 分布，可切换 sRGB、Display P3 和 BT.2020 边界，查看指针位置对应的 xy 坐标、亮度和色域归属。可选择忽略低于 0.01、0.1 或 1 尼特的像素。红叉代表光谱边界外的非物理色度。筛选只影响色度统计。对于含可渲染增益图的图片，开启叠加可分别查看青色 SDR、橙色 HDR 和灰色重叠区域。重叠表示处于同一个色度网格，两层亮度可能不同。按 F 或 F11 切换全屏，Esc 退出全屏。
+展开「详情」中的「诊断」，可查看当前文件路径、解码和显示模式、色彩标记、动态照片轨道信息及 D3D11 输出尺寸。JPEG 增益图显示起始字节和长度，HEIF 显示主图与辅助图编号。重建参数来自正在显示的纹理。容器里有标记但解码失败时，面板只显示实际使用的图层和模式。
+
+选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。直方图中线是系统 SDR 白点，右侧每条虚线增加一档曝光。点击「关于分析数值」可查看亮度分布图。开启亮度热图可查看八档亮度分布。点击画面辅助旁的重置按钮可同时关闭热图和分屏。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。
+
+「色域」页显示预览的 CIE 1931 xy 分布，标出坐标轴和 D65 白点。可切换 sRGB、Display P3 和 BT.2020 边界，查看指针位置对应的 xy 坐标、亮度和色域归属。可选择忽略低于 0.01、0.1 或 1 尼特的像素。红叉代表光谱边界外的非物理色度。筛选只影响色度统计。对于含可渲染增益图的图片，开启叠加可分别查看青色 SDR、橙色 HDR 和灰色重叠区域。重叠表示处于同一个色度网格，两层亮度可能不同。按 F 或 F11 切换全屏，Esc 退出全屏。
 
 从「更多选项」打开「设置」或按 Ctrl+逗号。主题可跟随系统，亦可切换为亮色和暗色。Esc 返回看图。主题、预加载、显示模式、色域、滚轮、触控缩放、胶片栏和侧栏开关保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust\viewer.ini`。手动亮度和白点覆盖仅本次运行有效。设置 `HDR_VIEWER_SETTINGS_DIR` 可指定独立测试目录。
 
@@ -98,12 +102,13 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 .\rust\test-hdr-motion.ps1
 ```
 
-[窗口对照测试](test-layout.ps1)需要已解压的正式版 1.0.50.0 x64 便携包。在没有运行正式版的情况下执行下列命令，脚本使用各自独立的设置和样片副本。
+[窗口对照测试](test-layout.ps1)和[详情与分析对照测试](test-inspector.ps1)需要已解压的正式版 1.0.50.0 x64 便携包。在没有运行正式版的情况下执行下列命令，脚本使用各自独立的设置和样片副本。
 
 ```powershell
 $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Hash
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
+.\rust\test-inspector.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 ```
 
 批量和动态照片测试还需要本地 FFmpeg。所有桌面测试脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。

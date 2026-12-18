@@ -43,7 +43,8 @@ try {
         Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
         Assert-ViewerText '缩放 100%'
         if ($i -eq 0) {
-            Assert-ViewerText "已分析 $fitPixels 个预览像素" -Absent
+            $fitLabel = $fitPixels.ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
+            Assert-ViewerText "已分析 $fitLabel 个预览像素" -Absent
             Assert-ViewerText 'AnalysisSummary Text "已分析'
             $actualPixels = Get-PanoramaAnalysisCount
             if ($fitPixels -le 0 -or $actualPixels -le $fitPixels -or $actualPixels % 128 -ne 0) {

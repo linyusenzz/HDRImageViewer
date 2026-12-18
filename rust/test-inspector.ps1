@@ -108,12 +108,24 @@ try {
         Confirm-Details @('绝对 203 nits','HdrGainSlider') @('SdrWhiteSlider')
         Invoke-ViewerInput invoke InspectorAnalysisTab
         Confirm-Details @('AverageLuminanceText','PeakLuminanceText','SDR 白点','+2','+4','AnalysisSummary','ResetViewerToolsButton','AnalysisAboutValuesButton')
+        Invoke-ViewerInput click AnalysisAboutValuesButton
+        $help = @('AnalysisAboutValuesText','RGB 曲线来自显示映射后的 scRGB')
+        if ($build -eq 'rust') { $help += @('Image "亮度与 RGB 直方图"','亮度 (0–10,000 尼特)') }
+        Confirm-Details $help
+        Invoke-ViewerInput send-keys --via send-input 'ESC'
+        Confirm-Details @('AnalysisSummary') @('AnalysisAboutValuesText')
         Invoke-ViewerInput invoke LuminanceHeatmapToggle
         Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [on]')
         Invoke-ViewerInput invoke ResetViewerToolsButton
         Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [off]') @('ComparisonDivider')
         Invoke-ViewerInput invoke InspectorGamutTab
         Confirm-Details @('CIE 1931 xy','Text "D65"','Text "0.8"','SrgbBoundaryToggle','P3BoundaryToggle','Bt2020BoundaryToggle','GamutSummaryText','GamutAboutButton')
+        if ($build -eq 'rust') {
+            Invoke-ViewerInput invoke GamutAboutButton
+            Confirm-Details @('CC BY-SA 4.0')
+            Invoke-ViewerInput send-keys --via send-input 'ESC'
+            Confirm-Details @('GamutSummaryText') @('CC BY-SA 4.0')
+        }
         Invoke-ViewerInput invoke InspectorDetailsTab
         Confirm-Details @('DiagnosticsExpander','RenderStatusTextBox')
         if ($build -eq 'official') { Close-TestViewer }
