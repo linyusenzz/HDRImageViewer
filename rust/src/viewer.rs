@@ -454,6 +454,9 @@ impl Viewer {
             .as_mut()
             .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
         let last = renderer.select(texture);
+        if let Some(crop) = &mut self.crop {
+            crop.change_source((width, height), self.viewport);
+        }
         let path = key.path.clone();
         let compact = self.can_cache_current();
         let old = self.current.replace(key);
@@ -578,11 +581,20 @@ impl Viewer {
                 }
             }
             Message::Restored(id, key, result) => self.finish_restore(ctx, id, key, result)?,
+            Message::Action(Action::Crop | Action::Escape) if self.crop.is_some() => {
+                // Cancel stays available even when the next file has only a
+                // cached frame. Never open a deferred save after cancellation.
+                self.restore.pending = None;
+                self.toggle_crop(ctx)?;
+            }
             Message::Action(
                 a @ (Action::Crop
                 | Action::PlayMotion
                 | Action::File(
-                    actions::Command::Copy | actions::Command::Save | actions::Command::Export,
+                    actions::Command::Copy
+                    | actions::Command::Save
+                    | actions::Command::Export
+                    | actions::Command::ApplyCrop,
                 )),
             ) if self.defer_until_restored(a) => {}
             Message::Action(Action::Escape) if self.restore.pending.is_some() => {
@@ -598,7 +610,6 @@ impl Viewer {
                 self.stop_live()?;
                 self.toggle_crop(ctx)?
             }
-            Message::Action(Action::Escape) if self.crop.is_some() => self.toggle_crop(ctx)?,
             Message::Action(Action::File(
                 command @ (actions::Command::Save
                 | actions::Command::Export
@@ -606,8 +617,9 @@ impl Viewer {
             )) if self.crop.is_some() => {
                 self.command(ctx, command)?;
             }
-            Message::Action(_) | Message::Drag(_) | Message::Wheel(..) | Message::Selected(_)
-                if self.crop.is_some() => {}
+            Message::Action(action)
+                if self.crop.is_some() && !matches!(action, Action::Step(_)) => {}
+            Message::Drag(_) | Message::Wheel(..) if self.crop.is_some() => {}
             Message::Scheme(scheme) => self.scheme = scheme,
             Message::Restart => {
                 if self.page != Page::Settings
@@ -624,12 +636,22 @@ impl Viewer {
                 }
                 let launch = || -> std::io::Result<()> {
                     let mut process = std::process::Command::new(std::env::current_exe()?);
+                    // Restarting a secondary window must also leave the primary alone.
+                    process.arg("--new-window");
                     if let Some(key) = &self.current
                         && key.path.is_file()
                     {
                         process.arg(&key.path);
                     }
-                    process.spawn()?;
+                    // A language restart must not redirect to this closing window.
+                    let hwnd = windows::Win32::Foundation::HWND(self.window as _);
+                    let primary = crate::activation::unpublish(hwnd);
+                    if let Err(error) = process.spawn() {
+                        if primary {
+                            crate::activation::publish(hwnd);
+                        }
+                        return Err(error);
+                    }
                     Ok(())
                 };
                 launch().map_err(|e| format!("{} · {e}", tr!(RestartError)))?;
@@ -719,6 +741,12 @@ impl Viewer {
                     self.exif_job = None;
                 }
             }
+            Message::WindowEvent(display::WindowEvent::OpenFiles(paths)) => {
+                crate::activation::activate(self.window);
+                self.stop_live()?;
+                self.go_to(ctx, Page::Image)?;
+                self.handle(Message::Selected(Ok(paths)), ctx)?;
+            }
             Message::WindowEvent(display::WindowEvent::CloseDialog) => {
                 self.file_actions.close_with_window(ctx);
             }
@@ -777,6 +805,9 @@ impl Viewer {
             Message::Selected(result) => {
                 let paths = files::selection(result?);
                 if let Some(path) = paths.first().cloned() {
+                    // An explicit open can target the current image again.
+                    // Reload it and reset zoom even when its file key matches.
+                    self.reload = true;
                     self.explicit = (paths.len() > 1).then(|| Arc::from(paths));
                     self.steps = 0;
                     self.skipped.clear();
@@ -867,7 +898,11 @@ impl Viewer {
                 }
                 self.restore.cancel();
                 _ = self.stop_live();
-                if let Some(texture) = self.cache.take(&key) {
+                let cached = self.cache.take(&key);
+                if self.reload {
+                    self.cancel_worker();
+                }
+                if let Some(texture) = cached.filter(|_| !self.reload) {
                     self.cancel_worker();
                     self.show(ctx, key, texture)?;
                 } else {
@@ -1253,18 +1288,19 @@ pub(crate) fn window_visuals() -> WindowVisuals {
 }
 
 impl Component for Viewer {
-    type Input = (Vec<PathBuf>, Preferences);
+    type Input = (Vec<PathBuf>, Preferences, crate::activation::Startup);
     type Message = Message;
 
-    fn create((path, preferences): &Self::Input, ctx: &ComponentContext<Self>) -> Self {
+    fn create((path, preferences, startup): &Self::Input, ctx: &ComponentContext<Self>) -> Self {
         let visuals = window_visuals();
         let navigation = navigation::Navigation::default();
         let file_actions = actions::FileActions::default();
         let modal = file_actions.modal_guard.clone();
         let observer = ctx.sender();
+        let startup = startup.clone();
         _ = ctx.run_window(move |window| {
             let handle = window.as_raw() as isize;
-            display::observe(handle, modal, move |event| {
+            display::observe(handle, startup, modal, move |event| {
                 _ = observer.send(Message::WindowEvent(event));
             });
             Message::Window(handle)
@@ -1500,7 +1536,11 @@ impl Component for Viewer {
             pending.take();
             if !modal.get()
                 && let Some(a) = shortcut(key)
-                && (!cropping || matches!(a, Action::Escape | Action::File(actions::Command::Save)))
+                && (!cropping
+                    || matches!(
+                        a,
+                        Action::Escape | Action::Step(_) | Action::File(actions::Command::Save)
+                    ))
                 && FocusKind::Ordinary.allows(a, viewing)
             {
                 // Queue one decision per key, so a later key or focus change

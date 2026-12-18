@@ -48,6 +48,39 @@ fn grip_span(length: f64, direction: i8) -> (f64, f64) {
 }
 
 impl Crop {
+    /// The release leaves the frame in place when navigating in crop mode.
+    /// Project those canvas edges onto the new image and clip to real pixels.
+    pub(super) fn change_source(&mut self, source: (u32, u32), view: (f64, f64)) {
+        let old = self.source;
+        let previous_scale = self.scale(view);
+        self.source = source;
+        self.drag = None;
+        // Cancelling this crop must not apply the previous file's pan or zoom.
+        self.zoom = Zoom::Fit;
+        self.pan = (0., 0.);
+        if old == source {
+            return;
+        }
+        let ratio = previous_scale / self.scale(view);
+        let axis = |start: u32, length: u32, before: u32, after: u32| {
+            let project = |edge: u32| {
+                ((edge as f64 - before as f64 / 2.) * ratio + after as f64 / 2.).round() as u32
+            };
+            let first = project(start);
+            let end = project(start + length).min(after);
+            (end > first).then(|| (first, end - first))
+        };
+        let [x, y, w, h] = self.rect;
+        if let (Some((x, w)), Some((y, h))) =
+            (axis(x, w, old.0, source.0), axis(y, h, old.1, source.1))
+        {
+            self.rect = [x, y, w, h];
+        } else {
+            // A selection near the edge may lie wholly in a new letterbox.
+            self.change(Update::Reset, view);
+        }
+    }
+
     fn scale(&self, view: (f64, f64)) -> f64 {
         (view.0 / self.source.0 as f64)
             .min(view.1 / self.source.1 as f64)
@@ -391,6 +424,30 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crop_navigation_projects_the_frame_and_discards_a_drag_on_the_old_image() {
+        let mut crop = Crop {
+            source: (640, 320),
+            rect: [89, 45, 461, 230],
+            drag: None,
+            zoom: Zoom::Pixels(2.),
+            pan: (1., 1.),
+        };
+        let view = (960., 640.);
+        crop.change(Update::Start((1, 1), (0., 0.)), view);
+        crop.change_source((384, 96), view);
+        assert_eq!(crop.rect, [53, 0, 277, 96]);
+        assert_eq!(crop.zoom, Zoom::Fit);
+        assert_eq!(crop.pan, (0., 0.));
+        crop.change(Update::Move((100., 100.)), view);
+        assert_eq!(crop.rect, [53, 0, 277, 96]);
+        crop.rect = [0, 0, 2, 10];
+        crop.change_source((1, 1000), view);
+        let [x, y, w, h] = crop.rect;
+        assert_eq!((x, w), (0, 1));
+        assert!(h > 0 && y + h <= 1000);
+    }
+
     #[test]
     fn small_frames_have_separate_edge_and_corner_handles() {
         for size in [3., 6.5, 32., 45., 64., 100., 4096.] {

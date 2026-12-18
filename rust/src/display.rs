@@ -12,6 +12,7 @@ use windows::{
         },
         UI::{
             HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::IsWindowEnabled,
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::*,
         },
@@ -202,6 +203,7 @@ fn active_target(device: &[u16; 32]) -> Option<(u32, Option<DISPLAYCONFIG_PATH_T
 }
 
 pub enum WindowEvent {
+    OpenFiles(Vec<std::path::PathBuf>),
     CloseDialog,
     Output,
     HostFocus,
@@ -222,6 +224,7 @@ struct Watch {
 /// subscription until WM_NCDESTROY on this same thread.
 pub fn observe(
     window: isize,
+    startup: crate::activation::Startup,
     modal: std::rc::Rc<std::cell::Cell<bool>>,
     notify: impl Fn(WindowEvent) + 'static,
 ) {
@@ -232,9 +235,12 @@ pub fn observe(
             monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).into(),
             notify: Box::new(notify),
         }));
-        if !SetWindowSubclass(hwnd, Some(watch_proc), state as usize, state as usize).as_bool() {
+        let subscribed =
+            SetWindowSubclass(hwnd, Some(watch_proc), state as usize, state as usize).as_bool();
+        if !subscribed {
             drop(Box::from_raw(state));
         }
+        startup.ready(hwnd, subscribed);
     }
 }
 
@@ -257,10 +263,23 @@ unsafe extern "system" fn watch_proc(
     unsafe {
         let ptr = data as *mut Watch;
         if msg == WM_NCDESTROY {
+            crate::activation::unpublish(hwnd);
             let _ = RemoveWindowSubclass(hwnd, Some(watch_proc), id);
             drop(Box::from_raw(ptr));
         } else {
             let watch = &*ptr;
+            if msg == WM_COPYDATA {
+                // A native file picker runs its own message loop with its
+                // owner disabled. Leave that operation and its source alone.
+                if !watch.modal.get()
+                    && IsWindowEnabled(hwnd).as_bool()
+                    && let Some(paths) = crate::activation::receive(l)
+                {
+                    (watch.notify)(WindowEvent::OpenFiles(paths));
+                    return LRESULT(1);
+                }
+                return LRESULT(0);
+            }
             // The viewer removes WS_THICKFRAME while in borderless full screen.
             if matches!(msg, WM_GETMINMAXINFO | WM_WINDOWPOSCHANGING)
                 && l.0 != 0

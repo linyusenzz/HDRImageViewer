@@ -2,7 +2,8 @@
 # Exercise source recovery on a fixed local drive using a Chinese Windows desktop.
 param(
     [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
-    [switch]$Photo
+    [switch]$Photo,
+    [switch]$ZoomTiming
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Get-Item -LiteralPath $Viewer).FullName
@@ -64,6 +65,38 @@ function Test-FullResolutionExport([string]$Path) {
 
 try {
     $env:HDR_VIEWER_SETTINGS_DIR = Join-Path $root 'prefs'
+    if ($ZoomTiming) {
+        Start-TestViewer $source
+        Assert-ViewerText 'ViewerFileName Text "1.png"'
+        Assert-ViewerText '16 bit · PQ'
+        Wait-IdleViewer
+        Invoke-ViewerInput focus '图片查看区'
+        $locked = [IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+        try {
+            $rounds = 12
+            $dwell = 300
+            $samples = [ViewerProbe]::ZoomTimings($process,$rounds,$dwell)
+            Assert-ViewerText '缩放 100%' -Absent
+            Assert-ViewerText '正在打开图片' -Absent
+            Assert-ViewerText '文件已更改，请刷新后重试' -Absent
+        } finally { $locked.Dispose() }
+        Close-TestViewer
+        if (Compare-Object $before (Get-FileHash -LiteralPath $source,$next).Hash) { throw 'Source pixels changed' }
+        $results = for ($i=0; $i -lt $rounds; $i++) {
+            [PSCustomObject]@{
+                Round = $i + 1
+                Width = [ViewerProbe]::Width
+                Height = [ViewerProbe]::Height
+                DwellMs = $dwell
+                ActualMs = $samples[2*$i]
+                FitMs = $samples[2*$i+1]
+            }
+        }
+        $results | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'timings.json') -Encoding utf8
+        Write-Host "Raw samples in $root"
+        $results
+        return
+    }
     # Leave the striped image immediately, before the normal idle trim.
     # Its name and stamp remain visible, but the decoder cannot reopen it.
     # Both the fit and centred 100% frames must still be available.
@@ -81,7 +114,37 @@ try {
         Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
         Assert-ViewerText '缩放 100%'
         if (![ViewerProbe]::HasDetail($process)) { throw 'No 100% stripe detail without disk access' }
+        Assert-ViewerText '文件已更改，请刷新后重试' -Absent
+        Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+0'
+        Assert-ViewerText '缩放 100%' -Absent
+        if ([ViewerProbe]::FitPixel($process) -ne $fit -or [ViewerProbe]::HasDetail($process)) {
+            throw 'Fit frame changed on return from 100%'
+        }
+        Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
+        Assert-ViewerText '缩放 100%'
+        Assert-ViewerText '文件已更改，请刷新后重试' -Absent
+        if (![ViewerProbe]::HasDetail($process)) { throw 'Lost 100% detail after returning to fit' }
         Write-Output 'Verified immediate return and centred 100% detail without reopening the original'
+    } finally { $locked.Dispose() }
+    Close-TestViewer
+
+    # Enter crop on the second picture, then navigate to a cached picture
+    # that cannot be decoded. The Cancel button must not request its pixels.
+    Start-TestViewer $source
+    Assert-ViewerText 'ViewerFileName Text "1.png"'
+    Invoke-ViewerInput invoke NextImageButton
+    Assert-ViewerText 'ViewerFileName Text "2.png"'
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-ViewerText 'CropFrame'
+    $locked = [IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+    try {
+        Invoke-ViewerInput invoke PreviousImageButton
+        Assert-ViewerText 'ViewerFileName Text "1.png"'
+        Assert-ViewerText 'CropFrame'
+        Invoke-ViewerInput invoke CancelCropButton
+        Assert-ViewerText 'CropFrame' -Absent
+        Assert-ViewerText 'ImageFilmstrip'
+        Write-Output 'Verified cancellation after navigating to a locked crop source'
     } finally { $locked.Dispose() }
     Close-TestViewer
 
@@ -134,12 +197,13 @@ try {
     Assert-ViewerText '16 bit · PQ'
     Assert-ViewerText '正在打开图片' -Absent
     Wait-IdleViewer
-    # Start recovery and switch to another original before it finishes.
-    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1 right'
+    # Centred 100% is cached. Zoom to 125% to trigger recovery before switching.
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1 vk=0xbb right'
     Assert-ViewerText 'ViewerFileName Text "2.png"'
     Start-Sleep -Milliseconds 850
     Assert-ViewerText 'ViewerFileName Text "2.png"'
     Assert-ViewerText '缩放 100%' -Absent
+    Assert-ViewerText '缩放 125%' -Absent
     Assert-ViewerText '正在打开图片' -Absent
     $tree = winapp ui inspect -a $process.Id --depth 12 | Out-String -Width 500
     if ($LASTEXITCODE -or $tree -notmatch 'Group "图片查看区" \((-?\d+),(-?\d+) (\d+)x(\d+)\)') {

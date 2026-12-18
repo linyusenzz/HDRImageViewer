@@ -407,7 +407,6 @@ impl Viewer {
             format!("{} / {n}", self.strip.album.index + 1)
         };
         let arrows = self.chrome.width >= 480.;
-        let browsing = self.crop.is_none();
         let mut tools = vec![
             ToggleButton::new()
                 .automation_id("FilmstripToggleButton")
@@ -429,7 +428,7 @@ impl Viewer {
         if arrows {
             tools.push(
                 icon("\u{e76b}", tr!(PrevShortcut), "PreviousImageButton")
-                    .is_enabled(browsing && self.navigation.available[0])
+                    .is_enabled(self.navigation.available[0])
                     .on_click(action(Action::Step(-1)))
                     .tooltip(tr!(PrevShortcut)),
             );
@@ -447,7 +446,7 @@ impl Viewer {
         if arrows {
             tools.push(
                 icon("\u{e76c}", tr!(NextShortcut), "NextImageButton")
-                    .is_enabled(browsing && self.navigation.available[1])
+                    .is_enabled(self.navigation.available[1])
                     .on_click(action(Action::Step(1)))
                     .tooltip(tr!(NextShortcut)),
             );

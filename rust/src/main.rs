@@ -2,6 +2,7 @@
 
 #[macro_use]
 mod i18n;
+mod activation;
 mod apple;
 mod batch;
 #[cfg(test)]
@@ -28,12 +29,18 @@ use windows_reactor::{App, WindowPolicy, WindowTheme};
 fn main() {
     let preferences = settings::Preferences::load();
     i18n::init(preferences.language);
-    let paths = files::selection(std::env::args_os().skip(1).map(std::path::PathBuf::from));
+    let mut args = std::env::args_os().skip(1).peekable();
+    let new_window = args.next_if(|arg| arg == "--new-window").is_some();
+    let paths = files::selection(args.map(std::path::PathBuf::from));
+    let Some(startup) = activation::start(&paths, new_window) else {
+        return;
+    };
     let policy = WindowPolicy::new()
         .title(tr!(RustTitle))
         .theme(WindowTheme::System)
         .client_size(1305.0, 832.0);
-    let result = App::run_component_with_policy::<viewer::Viewer>((paths, preferences), policy);
+    let result =
+        App::run_component_with_policy::<viewer::Viewer>((paths, preferences, startup), policy);
     batch::shutdown();
     if let Err(error) = result {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};

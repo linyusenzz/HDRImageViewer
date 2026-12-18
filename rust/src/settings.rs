@@ -140,7 +140,7 @@ impl Default for Preferences {
 }
 
 impl Preferences {
-    fn path() -> Option<PathBuf> {
+    pub(crate) fn path() -> Option<PathBuf> {
         let dir = std::env::var_os("HDR_VIEWER_SETTINGS_DIR")
             .map(PathBuf::from)
             .or_else(|| {
