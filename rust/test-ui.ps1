@@ -151,9 +151,9 @@ try {
     Assert-ViewerText 'ViewerFileName Text "b.png"'
     Invoke-ViewerInput invoke TopCropButton
     Assert-ViewerText 'CropTopLeftThumb'
-    Assert-ViewerText 'CropSize Text "461 × 230 px"'
+    Assert-ViewerText 'CropSize Text "460 × 230 px"'
     Invoke-ViewerInput drag CropTopLeftThumb CropFrame
-    Assert-ViewerText 'CropSize Text "461 × 230 px"' -Absent
+    Assert-ViewerText 'CropSize Text "460 × 230 px"' -Absent
     Assert-ViewerText 'CropHdrTransferSelector' -Absent
     Assert-ViewerText 'CropExportModeSelector ComboBox "裁切导出模式"'
     Assert-ViewerText 'ApplyCropButton Button "完成"'
@@ -178,7 +178,7 @@ try {
     Invoke-ViewerInput invoke CropAll
     Assert-ViewerText 'CropSize Text "640 × 320 px"'
     Invoke-ViewerInput invoke CropReset
-    Assert-ViewerText 'CropSize Text "461 × 230 px"'
+    Assert-ViewerText 'CropSize Text "460 × 230 px"'
     Invoke-ViewerInput invoke CancelCropButton
     Assert-ViewerText 'CropFrame' -Absent
     Assert-ViewerText 'ImageStatusText Text "PNG PQ'

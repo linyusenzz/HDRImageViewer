@@ -214,7 +214,14 @@ impl Action {
     fn allowed_while_cropping(self) -> bool {
         matches!(
             self,
-            Self::Escape | Self::Step(_) | Self::Open | Self::File(_) | Self::Filmstrip(None)
+            Self::Escape
+                | Self::Step(_)
+                | Self::Open
+                | Self::File(_)
+                | Self::Filmstrip(None)
+                | Self::Fullscreen
+                | Self::Zoom(_)
+                | Self::Scale(_)
         )
     }
 }
@@ -265,6 +272,7 @@ impl Viewer {
         let zoom = self.zoom();
         if let Some(renderer) = &mut self.renderer {
             renderer.controls = self.controls;
+            renderer.cropping = self.crop.is_some();
             renderer.set_heatmap(self.tools.heatmap && self.crop.is_none());
             renderer.split = if self.crop.is_none() {
                 self.tools.split
@@ -272,6 +280,11 @@ impl Viewer {
                 None
             };
             renderer.draw(zoom)?;
+            if let Some(crop) = &mut self.crop
+                && let Some(layout) = renderer.image_layout(zoom)
+            {
+                crop.present(layout, self.viewport, self.viewport_scale);
+            }
             self.last_draw = Some(std::time::Instant::now());
             self.tools.dirty = true;
         }
@@ -483,7 +496,7 @@ impl Viewer {
             .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
         let last = renderer.select(texture);
         if let Some(crop) = &mut self.crop {
-            crop.change_source((width, height), self.viewport);
+            crop.change_source((width, height));
         }
         let path = key.path.clone();
         let compact = self.can_cache_current();
@@ -592,8 +605,7 @@ impl Viewer {
             Message::ZoomFrame => self.zoom_frame(ctx)?,
             Message::PanelFrame => self.panel_tick(),
             Message::ZoomSlider(_) | Message::ZoomSliderStep(_)
-                if self.crop.is_some() || self.page != Page::Image || self.file_actions.modal() => {
-            }
+                if self.page != Page::Image || self.file_actions.modal() => {}
             Message::ZoomSlider(value) => self.slide_zoom(value)?,
             // Read the current value on dispatch so key repeats accumulate.
             Message::ZoomSliderStep(delta) => {
@@ -616,6 +628,7 @@ impl Viewer {
                 }
             }
             Message::Restored(id, key, result) => self.finish_restore(ctx, id, key, result)?,
+            // Escape closes crop tools first. A second press leaves fullscreen.
             Message::Action(Action::Crop | Action::Escape) if self.crop.is_some() => {
                 // Cancel stays available even when the next file has only a
                 // cached frame. Never open a deferred save after cancellation.
@@ -638,7 +651,7 @@ impl Viewer {
             Message::Live(generation, update) => self.update_live(ctx, generation, update)?,
             Message::Crop(update) => {
                 if let Some(crop) = &mut self.crop {
-                    crop.change(update, self.viewport);
+                    crop.change(update);
                 }
             }
             Message::Action(Action::Crop) if !self.loading && !self.chrome.fullscreen() => {
@@ -853,6 +866,10 @@ impl Viewer {
                 self.chrome
                     .toggle(self.window)
                     .map_err(|e| format!("{} · {e}", tr!(ToolbarFullScreen)))?;
+                if self.crop.is_some() && matches!(self.magnification, Zoom::Pixels(_)) {
+                    self.finish_zoom();
+                    self.magnification = Zoom::Relative(self.zoom());
+                }
                 self.navigation.immersive = self.chrome.fullscreen();
                 self.navigation.hover = false;
                 self.navigation.focused = false;
@@ -1307,13 +1324,33 @@ fn crop_shortcuts_preserve_file_actions_and_control_editing_keys() {
     assert!(!FocusKind::Adjust.allows(Action::Step(1), true));
     for action in [
         Action::Inspector,
-        Action::Fullscreen,
-        Action::Zoom(1),
         Action::PlayMotion,
         Action::Filmstrip(Some(false)),
     ] {
         assert!(!action.allowed_while_cropping());
     }
+}
+
+#[test]
+fn crop_zoom_keys_yield_to_sliders_but_fullscreen_and_escape_still_work() {
+    for action in [
+        Action::Zoom(1),
+        Action::Zoom(-1),
+        Action::Scale(Zoom::Fit),
+        Action::Scale(Zoom::Fill),
+        Action::Scale(Zoom::Pixels(1.)),
+    ] {
+        assert!(action.allowed_while_cropping());
+        assert!(FocusKind::Ordinary.allows(action, true));
+        assert!(!FocusKind::Adjust.allows(action, true));
+        assert!(!FocusKind::Text.allows(action, true));
+    }
+    for action in [Action::Fullscreen, Action::Escape] {
+        assert!(action.allowed_while_cropping());
+        assert!(FocusKind::Ordinary.allows(action, true));
+        assert!(FocusKind::Adjust.allows(action, true));
+    }
+    assert!(!FocusKind::Text.allows(Action::Fullscreen, true));
 }
 
 #[test]

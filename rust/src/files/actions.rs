@@ -4,6 +4,7 @@
 mod clipboard_tests;
 mod jxr;
 mod preserve;
+mod sdr_crop;
 mod tiff;
 use super::*;
 use crate::{
@@ -522,35 +523,37 @@ fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
             Codec::Heic => crate::heif::heic(output, image, transfer),
         };
     }
-    // The WinRT encoder owns the compressed stream. Drain it in bounded
-    // chunks instead of allocating two additional whole-file buffers.
-    fn write_sdr(output: &mut impl Write, image: Bitmap) -> WinResult<()> {
-        let _apt = Apartment::enter()?;
-        let stream = encode(image)?;
-        let mut remaining = stream.Size()?;
-        if remaining == 0 {
+    let _apt = Apartment::enter().map_err(|e| e.to_string())?;
+    encode(image)
+        .and_then(|stream| write_stream(output, &stream))
+        .map_err(|e| e.to_string())
+}
+
+// The WinRT encoder owns the compressed stream. Drain it in bounded
+// chunks instead of allocating two additional whole-file buffers.
+fn write_stream(output: &mut impl Write, stream: &InMemoryRandomAccessStream) -> WinResult<()> {
+    let mut remaining = stream.Size()?;
+    if remaining == 0 {
+        return Err(windows::Win32::Foundation::E_FAIL.into());
+    }
+    let capacity = remaining.min(256 * 1024) as u32;
+    let buffer = Buffer::Create(capacity)?;
+    let mut scratch = vec![0; capacity as usize];
+    while remaining > 0 {
+        let count = remaining.min(u64::from(capacity)) as u32;
+        let bytes = stream
+            .ReadAsync(&buffer, count, InputStreamOptions::None)?
+            .join()?;
+        let n = bytes.Length()?;
+        if n == 0 || n > count {
             return Err(windows::Win32::Foundation::E_FAIL.into());
         }
-        let capacity = remaining.min(256 * 1024) as u32;
-        let buffer = Buffer::Create(capacity)?;
-        let mut scratch = vec![0; capacity as usize];
-        while remaining > 0 {
-            let count = remaining.min(u64::from(capacity)) as u32;
-            let bytes = stream
-                .ReadAsync(&buffer, count, InputStreamOptions::None)?
-                .join()?;
-            let n = bytes.Length()?;
-            if n == 0 || n > count {
-                return Err(windows::Win32::Foundation::E_FAIL.into());
-            }
-            let chunk = &mut scratch[..n as usize];
-            DataReader::FromBuffer(&bytes)?.ReadBytes(chunk)?;
-            output.write_all(chunk)?;
-            remaining -= u64::from(n);
-        }
-        Ok(())
+        let chunk = &mut scratch[..n as usize];
+        DataReader::FromBuffer(&bytes)?.ReadBytes(chunk)?;
+        output.write_all(chunk)?;
+        remaining -= u64::from(n);
     }
-    write_sdr(output, image).map_err(|e| e.to_string())
+    Ok(())
 }
 
 // A failed encode leaves the destination and source untouched. The save
@@ -560,6 +563,11 @@ pub enum SaveData {
     OriginalGainJpeg,
     Rendered(Bitmap),
     Crop(JpegCrop),
+    SdrCrop {
+        format: ExportFormat,
+        rect: [u32; 4],
+        source: (u32, u32),
+    },
 }
 
 impl From<Option<Bitmap>> for SaveData {
@@ -635,6 +643,7 @@ fn save_inner(
         SaveData::OriginalGainJpeg if is_jpeg(&key.path) => Some(ExportFormat::Preserve),
         SaveData::Rendered(b) if b.format != ExportFormat::Preserve => Some(b.format),
         SaveData::Crop(_) => Some(ExportFormat::Preserve),
+        SaveData::SdrCrop { format, .. } if !format.hdr() => Some(*format),
         _ => return Err(tr!(NeedsPlanes).into()),
     };
     if dest.format != actual {
@@ -682,6 +691,14 @@ fn save_inner(
         output.mode.check().map_err(|e| e.to_string())?;
         match image {
             SaveData::Crop(crop) => preserve::write(&mut output, &key.path, crop)?,
+            SaveData::SdrCrop {
+                format,
+                rect,
+                source,
+            } => {
+                sdr_crop::write(&mut output, &key.path, source, rect, format)
+                    .map_err(|e| e.to_string())?;
+            }
             SaveData::Rendered(data) => {
                 if data.format == ExportFormat::Exr {
                     crate::exr::encode(&temp, data.width, data.height, &data.pixels)?;

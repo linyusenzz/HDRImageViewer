@@ -43,6 +43,9 @@ pub enum Zoom {
     Fit,
     Fill,
     Pixels(f32),
+    // In fullscreen crop mode the release preserves the ratio to Fit.
+    // The new viewport can take the displayed percentage beyond slider limits.
+    Relative(f32),
 }
 
 impl Zoom {
@@ -51,6 +54,7 @@ impl Zoom {
             Self::Fit => fit,
             Self::Fill => fill,
             Self::Pixels(scale) => scale.clamp(MIN_SCALE, MAX_SCALE),
+            Self::Relative(ratio) => fit * ratio,
         }
     }
 
@@ -218,7 +222,7 @@ impl Viewer {
                 scale,
                 pan: (0., 0.),
             },
-            Zoom::Pixels(_) => from.anchored(scale, anchor),
+            Zoom::Pixels(_) | Zoom::Relative(_) => from.anchored(scale, anchor),
         };
         if ctx.is_some() && self.zoom_motion.as_ref().is_some_and(|m| m.path.to == to) {
             self.magnification = next;
@@ -360,7 +364,6 @@ impl Viewer {
     pub(super) fn zoom_controls(&self, ctx: &ViewContext<Self>) -> StackPanel {
         let percentage = self.zoom_percent();
         let loaded = self.current.is_some();
-        let interactive = loaded && self.crop.is_none();
         let label = if !loaded {
             "—".into()
         } else {
@@ -370,7 +373,11 @@ impl Viewer {
             [
                 MenuItem::item("fit", tr!(FitShortcut)),
                 MenuItem::item("actual", tr!(ActualShortcut)),
-                MenuItem::item("fill", tr!(FillCanvas)),
+                if self.magnification == Zoom::Fill {
+                    MenuItem::disabled("fill", tr!(FillCanvas))
+                } else {
+                    MenuItem::item("fill", tr!(FillCanvas))
+                },
                 MenuItem::separator("sep"),
                 MenuItem::item("25", "25%"),
                 MenuItem::item("50", "50%"),
@@ -390,7 +397,7 @@ impl Viewer {
         );
         let button = |glyph, label, id, action, enabled| {
             chrome::icon(glyph, label, id)
-                .is_enabled(interactive && enabled)
+                .is_enabled(loaded && enabled)
                 .on_click(ctx.callback(move |()| Message::Action(action)))
                 .tooltip(label)
         };
@@ -403,7 +410,7 @@ impl Viewer {
                 self.magnification != Zoom::Fit,
             ),
             DropDownButton::new()
-                .is_enabled(interactive)
+                .is_enabled(loaded)
                 .width(104.)
                 .height(32.)
                 .automation_name(format!("{} {label}", tr!(ViewerZoom)))
@@ -432,7 +439,7 @@ impl Viewer {
                     ctx,
                     Message::ZoomSliderStep,
                     Slider::new()
-                        .is_enabled(interactive)
+                        .is_enabled(loaded)
                         .width(140.)
                         .minimum(1.)
                         .maximum(800.)

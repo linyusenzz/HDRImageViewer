@@ -180,7 +180,7 @@ impl Viewer {
     }
 
     pub(super) fn toolbar_visible(&self) -> bool {
-        !self.chrome.fullscreen() || self.navigation.visible
+        !self.chrome.fullscreen() || self.crop.is_some() || self.navigation.visible
     }
 
     pub(super) fn toolbar_mounted(&self) -> bool {
@@ -203,6 +203,11 @@ impl Viewer {
     }
 
     pub(super) fn sync_panels(&mut self, old: Layout, ctx: &ComponentContext<Self>) {
+        // The navigation timer can expire behind the crop overlay. On exit,
+        // start a fresh idle interval before hiding the fullscreen controls.
+        if old.crop && self.crop.is_none() && self.chrome.fullscreen() && self.current.is_some() {
+            self.navigation.show(ctx);
+        }
         let new = self.panel_layout();
         if new == old && !self.panels.moving() {
             return;
@@ -434,6 +439,33 @@ mod tests {
         panels.sync(WIDE, HIDDEN, true, start);
         panels.sync(HIDDEN, HIDDEN, false, start + Duration::from_millis(50));
         assert!(!panels.moving());
+    }
+
+    #[test]
+    fn fullscreen_crop_keeps_the_toolbar_at_rest_until_browsing_goes_idle() {
+        let shown = Layout {
+            fullscreen: true,
+            ..HIDDEN
+        };
+        let idle = Layout {
+            toolbar: false,
+            ..shown
+        };
+        let crop = Layout {
+            crop: true,
+            ..shown
+        };
+        let mut panels = Panels::default();
+        let start = Instant::now();
+        panels.sync(shown, idle, true, start);
+        assert!(panels.toolbar.is_some());
+        panels.sync(idle, crop, true, start + Duration::from_millis(50));
+        assert!(panels.toolbar.is_none());
+        assert_eq!(panels.toolbar_level(), 1.);
+        panels.sync(crop, shown, true, start + Duration::from_secs(3));
+        assert!(panels.toolbar.is_none());
+        panels.sync(shown, idle, true, start + Duration::from_secs(6));
+        assert!(panels.toolbar.is_some());
     }
 
     #[test]

@@ -110,6 +110,33 @@ function Test-CropShortcuts([string]$Canvas) {
     Assert-CropNavigation 'hidden' 1 -Browsing -Hidden
 }
 
+function Test-TinyCrop {
+    # At 1% the 96 px image height is under 2 DIPs. Neither build should
+    # interpret an empty selection as permission to export the entire image.
+    Invoke-ViewerInput set-value ZoomSlider 1
+    Start-Sleep -Milliseconds 550
+    $tree = winapp ui inspect -a $process.Id --depth 15 | Out-String -Width 900
+    if ($LASTEXITCODE -or $tree -notmatch 'ZoomLevelText Text "1%"') {
+        throw "$build failed to reach 1% before the invalid crop check"
+    }
+    Invoke-ViewerInput invoke ApplyCropButton
+    $deadline = [datetime]::UtcNow.AddSeconds(6)
+    do {
+        Start-Sleep -Milliseconds 240
+        $tree = winapp ui inspect -a $process.Id --depth 15 | Out-String -Width 900
+        $shown = !$LASTEXITCODE -and $tree.Contains('无法保存裁切图片') -and
+            $tree.Contains('裁切框没有覆盖有效图片区域') -and $tree.Contains('CloseButton')
+    } while (!$shown -and [datetime]::UtcNow -lt $deadline)
+    $tree | Set-Content -LiteralPath (Join-Path $dir 'invalid.txt')
+    if (!$shown) { throw "$build did not warn about the tiny selection" }
+    Invoke-ViewerInput invoke CloseButton
+    Start-Sleep -Milliseconds 420
+    Invoke-ViewerInput invoke ZoomFitButton
+    Start-Sleep -Milliseconds 380
+    Assert-CropNavigation 'after-invalid' 2
+    Write-Output "Verified $build invalid crop warning and recovery"
+}
+
 function Assert-SdrCrop([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     try {
@@ -171,9 +198,10 @@ try {
                 Invoke-ViewerInput send-keys --target $canvas --via send-input "vk=0x$vk"
                 Assert-CropNavigation $stage $index
             }
+            Invoke-ViewerInput click NextImageButton
+            Assert-CropNavigation 'before-save' 2
+            Test-TinyCrop
             if ($build -eq 'rust') {
-                Invoke-ViewerInput click NextImageButton
-                Assert-CropNavigation 'before-save' 2
                 Invoke-ViewerInput invoke CropAll
                 Assert-ViewerText 'CropSize Text "384 × 96 px"'
                 $out = (New-Item -ItemType Directory -Path (Join-Path $dir '输出')).FullName

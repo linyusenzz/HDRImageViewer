@@ -390,6 +390,7 @@ pub struct Renderer {
     pub controls: Controls,
     pub split: Option<f32>,
     pub heatmap: bool,
+    pub(crate) cropping: bool,
     heat: std::cell::RefCell<Option<analysis::Heatmap>>,
     probe: std::cell::RefCell<Option<analysis::ProbeTarget>>,
     size: (u32, u32),
@@ -509,6 +510,7 @@ impl Renderer {
                 batch_targets: None,
                 split: None,
                 heatmap: false,
+                cropping: false,
                 heat: Default::default(),
                 probe: Default::default(),
                 controls: Controls::default(),
@@ -1011,7 +1013,17 @@ impl Renderer {
 
     fn layout(&self, texture: &Texture, zoom: f32) -> [f32; 4] {
         if zoom == 1. {
-            return fit_rect(self.size, self.panel_pixels, texture.dimensions());
+            let [w, h, x, y] = fit_rect(self.size, self.panel_pixels, texture.dimensions());
+            if self.cropping {
+                // Match ImageSurface's centered XAML layout. With an odd
+                // remainder the extra pixel precedes the crop surface.
+                let center = |size: u32, extent: f32| {
+                    let gap = size - (extent * size as f32).round() as u32;
+                    gap.div_ceil(2) as f32 / size as f32
+                };
+                return [w, h, center(self.size.0, w), center(self.size.1, h)];
+            }
+            return [w, h, x, y];
         }
         let (w, h) = self.extents(texture, zoom);
         let layout = [w, h, offset(w, self.pan.0), offset(h, self.pan.1)];
@@ -1039,10 +1051,14 @@ impl Renderer {
         layout
     }
 
+    // Include the off-screen part of a zoomed image. Mapping a crop back to
+    // source pixels needs the same uncut quad as the drawing pass.
+    pub(crate) fn image_layout(&self, zoom: f32) -> Option<[f32; 4]> {
+        Some(self.layout(self.still()?, zoom))
+    }
+
     pub(crate) fn comparison_rect(&self, zoom: f32) -> Option<ComparisonRect> {
-        Some(ComparisonRect::from_layout(
-            self.layout(self.still()?, zoom),
-        ))
+        Some(ComparisonRect::from_layout(self.image_layout(zoom)?))
     }
 
     fn draw_scene(&self, zoom: f32, target: &ID3D11RenderTargetView, clean: bool) {

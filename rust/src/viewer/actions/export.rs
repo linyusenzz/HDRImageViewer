@@ -67,7 +67,7 @@ impl Viewer {
     ) -> Result<file::SaveData, String> {
         if self.current.as_ref() != Some(key)
             || self.loading
-            || (rect.is_some() && self.crop.as_ref().map(|crop| crop.rect) != rect)
+            || (rect.is_some() && self.crop.as_ref().and_then(|crop| crop.pixels()) != rect)
         {
             return Err(tr!(FileChanged).into());
         }
@@ -86,6 +86,19 @@ impl Viewer {
                     .map(file::SaveData::Crop)
                     .map_err(|e| e.to_string()),
             };
+        }
+        if let Some(rect) = rect
+            && matches!(
+                format,
+                ExportFormat::Png | ExportFormat::Jpeg | ExportFormat::Tiff
+            )
+            && common_wic_image(&key.path)
+        {
+            return Ok(file::SaveData::SdrCrop {
+                format,
+                rect,
+                source: r.image_size().ok_or_else(|| tr!(FileChanged).to_string())?,
+            });
         }
         let strength = if rect.is_none() {
             r.save_reconstruction(

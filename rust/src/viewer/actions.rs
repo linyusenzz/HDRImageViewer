@@ -7,6 +7,14 @@ use crate::{
 use std::time::Duration;
 use windows::Storage::Streams::InMemoryRandomAccessStream;
 
+fn common_wic_image(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|s| {
+        ["png", "jpg", "jpeg", "bmp", "gif"]
+            .iter()
+            .any(|v| s.eq_ignore_ascii_case(v))
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Save,
@@ -545,7 +553,16 @@ impl Viewer {
             return dialog;
         };
         let name = key.path.file_name().unwrap_or_default().to_string_lossy();
-        if *command == Command::Delete {
+        if *command == Command::ApplyCrop {
+            dialog
+                .title(tr!(DialogCannotSaveCropTitle))
+                .close_button_text(tr!(DialogOk))
+                .content(
+                    TextBlock::new()
+                        .text(tr!(ErrorCropBoundsInvalid))
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+        } else if *command == Command::Delete {
             dialog
                 .title(tr!(DeleteDialogTitleFormat, name))
                 .primary_button_text(tr!(ContextMenuDelete))
@@ -581,8 +598,17 @@ impl Viewer {
         self.error = None;
         match command {
             Command::ApplyCrop => {
+                if self.zoom_motion.is_some() {
+                    self.finish_zoom();
+                    self.draw()?;
+                }
                 if let Some(crop) = &self.crop {
-                    self.choose_output(ctx, key, self.file_actions.crop.format(), Some(crop.rect));
+                    if let Some(rect) = crop.pixels() {
+                        self.choose_output(ctx, key, self.file_actions.crop.format(), Some(rect));
+                    } else {
+                        self.file_actions.dialog = Some((key, command));
+                        self.file_actions.modal_guard.set(true);
+                    }
                 }
             }
             Command::Save if !self.hdr => {
@@ -620,12 +646,7 @@ impl Viewer {
                 let write = self.file_actions.begin_copy();
                 // Ordinary SDR photos convert to an oriented sRGB PNG on the
                 // worker. HDR and native codecs use the full GPU source.
-                let wic = !self.hdr
-                    && key.path.extension().is_some_and(|s| {
-                        ["png", "jpg", "jpeg", "bmp", "gif"]
-                            .iter()
-                            .any(|v| s.eq_ignore_ascii_case(v))
-                    });
+                let wic = !self.hdr && common_wic_image(&key.path);
                 let bitmap = if wic {
                     None
                 } else {

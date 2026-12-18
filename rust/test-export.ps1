@@ -151,16 +151,16 @@ try {
     if ((Get-FileHash -LiteralPath "$out\副本.jpg").Hash -ne $hash) { throw 'Copy changed' }
     Write-Output 'Verified byte-identical JPEG'
     Invoke-ViewerInput invoke TopCropButton
-    Assert-ViewerText '461 × 230 px'
+    Assert-ViewerText '460 × 230 px'
     # Whole-image preserve must not overwrite the crop's default SDR mode.
     Save-TestImage ApplyCropButton '裁剪-SDR.tif' '样片.原图-crop-sdr-preview.png' -Types @(
         'PNG SDR 预览','TIFF 16-bit SDR 预览','JPEG SDR 预览'
     ) -TypeIndex 1
     Assert-ViewerText 'CropSize' -Absent
     $frame = Read-TestFrame "$out\裁剪-SDR.tif"
-    if ($frame.Decoder -isnot [Windows.Media.Imaging.TiffBitmapDecoder] -or $frame.PixelWidth -ne 461 -or
+    if ($frame.Decoder -isnot [Windows.Media.Imaging.TiffBitmapDecoder] -or $frame.PixelWidth -ne 460 -or
         $frame.PixelHeight -ne 230 -or $frame.Format -notin [Windows.Media.PixelFormats]::Rgba64,[Windows.Media.PixelFormats]::Rgb48) {
-        throw "Expected a 461 x 230 16-bit SDR TIFF, got $($frame.Decoder) $($frame.PixelWidth) x $($frame.PixelHeight) $($frame.Format)"
+        throw "Expected a 460 x 230 16-bit SDR TIFF, got $($frame.Decoder) $($frame.PixelWidth) x $($frame.PixelHeight) $($frame.Format)"
     }
     Write-Output 'Verified 16-bit SDR TIFF crop'
     Invoke-ViewerInput invoke TopCropButton
@@ -172,7 +172,7 @@ try {
     Save-TestImage ApplyCropButton '裁剪.jpg' '样片.原图-crop-gainmap-preserve.jpg'
     Assert-ViewerText 'CropSize' -Absent
     & $decoder -m 1 -j "$out\裁剪.jpg" -o 0 -O 4 -z "$out\linear.raw"
-    if ($LASTEXITCODE -or (Get-Item -LiteralPath "$out\linear.raw").Length -ne 461*230*8) {
+    if ($LASTEXITCODE -or (Get-Item -LiteralPath "$out\linear.raw").Length -ne 460*230*8) {
         throw 'Failed to reconstruct the Ultra HDR crop'
     }
     Write-Output 'Verified Ultra HDR crop with libultrahdr'
@@ -195,9 +195,9 @@ try {
     $png = [IO.File]::ReadAllBytes("$out\裁剪-HLG.png")
     $w = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($png,16))
     $h = [Net.IPAddress]::NetworkToHostOrder([BitConverter]::ToInt32($png,20))
-    if ($w -ne 461 -or $h -ne 230 -or $png[24] -ne 16 -or $png[25] -ne 2 -or
+    if ($w -ne 460 -or $h -ne 230 -or $png[24] -ne 16 -or $png[25] -ne 2 -or
         [Text.Encoding]::ASCII.GetString($png,37,4) -ne 'cICP' -or ($png[41..44] -join ',') -ne '9,18,0,1') {
-        throw 'Expected a 461 x 230 RGB48 BT.2020 HLG PNG'
+        throw 'Expected a 460 x 230 RGB48 BT.2020 HLG PNG'
     }
     Write-Output 'Verified RGB48 HLG crop and cICP'
     Invoke-ViewerInput invoke TopCropButton
@@ -215,7 +215,7 @@ try {
     )
     Assert-ViewerText 'CropSize' -Absent
     & $decoder -m 1 -j "$out\裁剪-RGB.jpg" -o 0 -O 4 -z "$out\rgb.raw"
-    if ($LASTEXITCODE -or (Get-Item -LiteralPath "$out\rgb.raw").Length -ne 461*230*8) {
+    if ($LASTEXITCODE -or (Get-Item -LiteralPath "$out\rgb.raw").Length -ne 460*230*8) {
         throw 'Failed to reconstruct the regenerated HDR crop'
     }
     # Inspect the auxiliary JPEG's actual SOF component count.
@@ -232,7 +232,7 @@ try {
     Assert-ViewerText 'ExportHlgPeakBox' -Absent
     Save-TestImage PrimaryButton '浮点.exr' '样片.原图-single-layer-hdr.png' -Types $singleTypes -TypeIndex 3
     Assert-ExrFrame "$out\浮点.exr"
-    Assert-ViewerText 'CropSize Text "461 × 230 px"'
+    Assert-ViewerText 'CropSize Text "460 × 230 px"'
     Invoke-ViewerInput invoke CancelCropButton
     Assert-ViewerText 'CropFrame' -Absent
     foreach ($case in @(@('0',79.2),@('37.5',106.4),@('100',175.7))) {
