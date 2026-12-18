@@ -72,7 +72,7 @@ $preview = .\rust\package-msix.ps1
 8. 文件夹索引监听变化通知，在不支持通知的目录中短暂缓存结果。胶片栏只创建可见范围附近的控件，用解码缓冲生成小预览，按需加载其他本地文件。WIC 支持先缩放再取像素，部分原生格式仍需整图解码。启用默认保护时，对云端占位文件只查询系统缩略图缓存，主动打开图片可能触发下载。
 9. 单张、裁剪和批量导出共用 GPU 转换。JPEG XL 在进程内送入 libjxl。AVIF 和 HEIC 在着色器里将 BT.2020 转为 10 位全范围 YUV，计算场景亮度统计，分别交给 libavif 和 libheif。JPEG XR 使用系统 WIC 编码器。增益图导出则将线性 BT.2100 半精度数据送入 libultrahdr。以上路径均不需要外部编码程序或临时 PNG。
 10. WIC 高位深和 JPEG XL 路径可在同一窗口内复用一块 16 位 CPU 缓冲，最大 128 MiB。只有纹理上传成功后才归还缓冲，空闲约 2 秒后释放。
-11. 固定磁盘上的大图在适应窗口时可以[回收原始纹理](PARITY.md#大图空闲缓存与原图恢复)。超过 128 MiB 的单层纹理可以改为保留适应窗口和居中 100% 的两份 FP16 画面，只有合计至少节省一半时才启用。当前图在空闲时回收，启用预加载时还会在翻到下一张后回收上一张。放大、分析、裁剪、导出或改变窗口后，后台重新读取原图。恢复期间可能短暂显示缩放后的缓存画面。如果文件已改变，按 F5 重新加载。
+11. 固定磁盘上的大图在适应窗口时可以[回收原始纹理](PARITY.md#大图空闲缓存与原图恢复)。超过 64 MiB 的单层纹理进入相邻缓存后，可改存适应窗口和居中 100% 的两份 FP16 画面。合计至少节省一半时才启用。直接打开的当前图只在纹理超过 128 MiB 且窗口空闲时回收。放大、分析、裁剪、导出或改变窗口后，后台重新读取原图。恢复期间可能短暂显示缩放后的缓存画面。如果文件已改变，按 F5 重新加载。
 
 **超宽和超高图片**仍需整层解码。单独获取胶片栏缩略图时，EXR 可直接请求长边 240 像素的预览，JPEG XL 仍需整图解码。超出单张纹理尺寸时，PNG、TIFF、EXR 和单层 HDR JPEG XL 支持分块回读再拼接，仍须为完整输出分配内存。普通 JPEG 单边最多 65,535 像素，具体取决于编码器。HEIC、AVIF、JPEG XR 和增益图导出单边最多 16,384 像素，可以先裁剪到支持的尺寸。详见[分块与裁剪验证](PARITY.md#超宽和超高图片)。
 
@@ -93,6 +93,7 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 .\rust\test-ui.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-panorama.ps1
 .\rust\test-fit.ps1
+.\rust\test-fit.ps1 -Photo
 .\rust\measure-zoom.ps1
 .\rust\test-languages.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-export.ps1 -Integration .\artifacts\integration-1.0.50
@@ -102,12 +103,13 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 .\rust\test-hdr-motion.ps1
 ```
 
-[窗口对照测试](test-layout.ps1)和[详情与分析对照测试](test-inspector.ps1)需要已解压的正式版 1.0.50.0 x64 便携包。在没有运行正式版的情况下执行下列命令，脚本使用各自独立的设置和样片副本。对照测试会移动两个测试窗口，逐点核对 PQ PNG 和 EXIF 旋转增益图 JPEG 的取样坐标。测试期间需让两个程序轮流处于前台。
+[窗口对照测试](test-layout.ps1)、[设置页对照测试](test-settings.ps1)和[详情与分析对照测试](test-inspector.ps1)需要已解压的正式版 1.0.50.0 x64 便携包。在没有运行正式版的情况下执行下列命令，脚本使用各自独立的设置和样片副本。对照测试会移动两个测试窗口，逐点核对 PQ PNG 和 EXIF 旋转增益图 JPEG 的取样坐标。设置页检查 11 种窗宽下的控件位置，检查器还验证分组折叠状态与滑块方向键步长。测试期间需让两个程序轮流处于前台。
 
 ```powershell
 $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Hash
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
+.\rust\test-settings.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-inspector.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 # 以下两项在 4K 桌面、150% 缩放下验证。测试窗口为 3650 × 2030 物理像素。
 .\rust\test-inspector.ps1 -Official $official -Integration .\artifacts\integration-1.0.50 -LargeCanvas
@@ -159,7 +161,7 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 
 ### 本机对照结果
 
-[连续翻图测试](PARITY.md#连续翻图和大图缓存)对照默认窗口下的耗时、进程内存与专用显存。[大图空闲内存和放大测试](PARITY.md#大图空闲缓存复测)包含恢复原图前后的对照。[桌面性能对照](PARITY.md#窄窗口和裁剪界面更新后)记录了 PNG、HEIC、AVIF 和 JPEG XL 从启动或按键到桌面出现目标图片的耗时。下面保留最初的 HEIF 预览对照。含 JPEG XL、PNG、EXR 以及复用缓冲后的两轮全尺寸对照见[最新测试结果](PARITY.md#解码和上传性能)。
+[相邻纹理回收后的实测](PARITY.md#相邻纹理回收后的实测)记录预览包 fe700eec 的结果。[连续翻图测试](PARITY.md#连续翻图和大图缓存)对照默认窗口下的耗时、进程内存与专用显存。[大图空闲内存和放大测试](PARITY.md#大图空闲缓存复测)包含恢复原图前后的对照。[桌面性能对照](PARITY.md#窄窗口和裁剪界面更新后)记录了 PNG、HEIC、AVIF 和 JPEG XL 从启动或按键到桌面出现目标图片的耗时。下面保留最初的 HEIF 预览对照。含 JPEG XL、PNG、EXR 以及复用缓冲后的两轮全尺寸对照见[最新测试结果](PARITY.md#解码和上传性能)。
 
 Ryzen 7 9850X3D、RTX 5080，两张 4000 × 3000 合成测试图，每种预热 3 次后交替测量 15 次。下表是从开始解码到 D3D11 纹理及视图创建完成的 CPU 端耗时中位数。C# 基准调用 1.0.50 发布程序集的 `DecodeDocumentAsync`，使用预先探测的文档，再通过 Vortice 创建同格式不可变纹理。两端使用相同的 libheif。未计入启动、UI 排队、实际绘制、GPU 完成或屏幕刷新。
 
