@@ -87,6 +87,30 @@ impl Preview {
         let transfer = meta.map_or(transfer, |m| u8::from(m.rec709) as f32);
         let to_byte = output_table(transfer >= 2.);
         let color = |rgb| map_color(rgb, transfer, gamut, white, to_byte);
+        if use_codes && encoding.bytes_per_pixel() == 4 && narrow == 0. && transfer <= 1. {
+            // The SDR base of a gain map takes the same four-tap path as an
+            // ordinary 8-bit still. Average encoded values before conversion.
+            let read = |x, y| {
+                // SAFETY: plane_data validated these RGBA8 rows, including
+                // the final pixel. raster never requests row padding.
+                unsafe {
+                    data.pSysMem
+                        .cast::<u8>()
+                        .add(y * data.SysMemPitch as usize)
+                        .cast::<[u8; 4]>()
+                        .add(x)
+                        .read_unaligned()
+                        .map(|v| v as f32 / 255.)
+                }
+            };
+            return match (transfer, gamut) {
+                (0., 0.) => Self::raster::<true>(width, height, read, |rgb| rgb.map(byte)),
+                (0., 1.) => Self::raster::<true>(width, height, read, |rgb| {
+                    map_color(rgb, 0., 1., 1., to_byte)
+                }),
+                _ => Self::raster::<true>(width, height, read, color),
+            };
+        }
         if use_codes
             && meta.is_none()
             && let Some(lut) = samples::CodeSampling::Filmstrip.codes(encoding)
@@ -424,6 +448,38 @@ mod tests {
             let plane = Uploader::plane_data(base, false).unwrap();
             let expected = Preview::render(plane, meta, false);
             assert!(actual.bmp == expected.bmp, "{path}");
+        }
+    }
+
+    #[test]
+    fn byte_previews_keep_fractional_alpha_padded_rows_and_gain_base_colors() {
+        for (width, height) in [(101, 59), (643, 323)] {
+            let pitch = width * 4 + 3;
+            let mut bytes = Vec::new();
+            for y in 0..height {
+                bytes.resize((pitch * y) as usize, std::mem::MaybeUninit::uninit());
+                for x in 0..width {
+                    let i = x + y * width;
+                    let alpha = if x < width / 2 { 255 } else { i as u8 };
+                    let pixel = [i as u8, (i * 17) as u8, (i * 79) as u8, alpha];
+                    bytes.extend(pixel.map(std::mem::MaybeUninit::new));
+                }
+            }
+            let plane = super::super::PixelPlane {
+                width,
+                height,
+                pitch,
+                bytes: &bytes,
+                encoding: Encoding::Srgb,
+            };
+            let mut p3 = crate::apple::metadata(4.);
+            p3.base_gamut = 1.;
+            let bt709 = crate::gain::Metadata { rec709: true, ..p3 };
+            for meta in [None, Some(p3), Some(bt709)] {
+                let preview = Preview::from_plane(plane, meta);
+                let reference = Preview::render(plane, meta, false);
+                assert!(preview.bmp == reference.bmp, "{width}x{height} {meta:?}");
+            }
         }
     }
 

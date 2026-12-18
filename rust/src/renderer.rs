@@ -646,13 +646,41 @@ impl Uploader {
     }
 
     pub fn prepare(&self, image: &Image) -> Result<Prepared, String> {
+        if let Pixels::Gain(pair) = &image.pixels
+            && self.controls.prefs.filmstrip
+        {
+            let plane = Self::plane_data(&pair.base, false)?;
+            let meta = pair.meta;
+            let preview = move || thumbnail::Preview::from_plane(plane, Some(meta));
+            // Sampling the SDR filmstrip only borrows pixels from the base.
+            // The loader can upload both planes and meter the pair in parallel.
+            return std::thread::scope(|scope| {
+                let job = if plane.width >= 448 && plane.height >= 200 {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, preview)
+                        .ok()
+                } else {
+                    None
+                };
+                let mut prepared = self.prepare_texture(image)?;
+                prepared.texture.thumbnail = Some(match job {
+                    Some(job) => job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                    None => preview(),
+                });
+                Ok(prepared)
+            });
+        }
+        self.prepare_texture(image)
+    }
+
+    fn prepare_texture(&self, image: &Image) -> Result<Prepared, String> {
         let mut deferred = None;
-        let mut texture = if let Pixels::Gain(pair) = &image.pixels {
+        let texture = if let Pixels::Gain(pair) = &image.pixels {
             let size = Some((pair.base.width, pair.base.height));
             let mut base = self.plane(&pair.base, false, &mut deferred, size)?;
             let aux = self.plane(&pair.map, true, &mut deferred, size)?;
             if let (Some(grid), Some(aux_grid)) = (&mut base.samples, aux.samples) {
-                grid.decode(base.encoding, Some((pair.meta, *aux_grid)));
+                grid.decode(base.encoding, Some((pair.meta, aux.encoding, *aux_grid)));
             }
             base.bytes += aux.bytes;
             base.gain = Some(Recovery {
@@ -669,10 +697,6 @@ impl Uploader {
         // Prime the first frame on the loader, including prefetched neighbours.
         if texture.samples.is_some() {
             let _ = texture.constants(self.controls, [1., 1., 0., 0.]);
-        }
-        // Gain-map thumbnails also need the pair's metadata.
-        if self.controls.prefs.filmstrip && texture.has_gain() {
-            texture.thumbnail = thumbnail::Preview::from_image(image).ok();
         }
         let commands = deferred
             .map(|ctx: ID3D11DeviceContext| unsafe {

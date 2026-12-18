@@ -204,25 +204,48 @@ impl Grid {
         grid
     }
 
-    pub(super) fn decode(&mut self, encoding: Encoding, gain: Option<(Metadata, Grid)>) {
-        if let Some((meta, aux)) = gain {
+    pub(super) fn decode(&mut self, encoding: Encoding, gain: Option<(Metadata, Encoding, Grid)>) {
+        if let Some((meta, aux_encoding, aux)) = gain {
             debug_assert_eq!(self.size, aux.size);
             self.map = aux.primary;
-            for (base, map) in self.primary.iter_mut().zip(&mut self.map) {
-                *base = base.map(|v| match encoding {
-                    Encoding::Srgb => srgb(v),
-                    Encoding::Unorm { .. } if meta.base_gamut > 3.5 => v.powf(563. / 256.),
-                    Encoding::Unorm { .. } if meta.base_gamut > 2.5 => {
-                        if v < 0.03125 {
-                            v / 16.
-                        } else {
-                            v.powf(1.8)
-                        }
+            let decode_base = |v: f32| match encoding {
+                Encoding::Srgb => srgb(v),
+                Encoding::Unorm { .. } if meta.base_gamut > 3.5 => v.powf(563. / 256.),
+                Encoding::Unorm { .. } if meta.base_gamut > 2.5 => {
+                    if v < 0.03125 {
+                        v / 16.
+                    } else {
+                        v.powf(1.8)
                     }
-                    Encoding::Unorm { .. } if meta.rec709 => rec709(v),
-                    Encoding::Unorm { .. } => srgb(v),
-                    _ => v,
-                });
+                }
+                Encoding::Unorm { .. } if meta.rec709 => rec709(v),
+                Encoding::Unorm { .. } => srgb(v),
+                _ => v,
+            };
+            let [min, max, gamma, ..] = meta.params;
+            let decode_gain = |v: f32, i: usize| {
+                let v = v.clamp(0., 1.);
+                if meta.apple {
+                    rec709(v)
+                } else {
+                    min[i] + (max[i] - min[i]) * v.powf(1. / gamma[i].max(0.0001))
+                }
+            };
+            // capture() stores byte codes divided by 255. For a large grid,
+            // evaluate each curve once per distinct input instead of per sample.
+            // The base and auxiliary can have different bit depths.
+            let use_table = |e: Encoding| e.bytes_per_pixel() == 4 && self.primary.len() >= 512;
+            let primary: Option<[f32; 256]> =
+                use_table(encoding).then(|| std::array::from_fn(|v| decode_base(v as f32 / 255.)));
+            let gains: Option<[Rgb; 256]> = use_table(aux_encoding).then(|| {
+                std::array::from_fn(|v| std::array::from_fn(|i| decode_gain(v as f32 / 255., i)))
+            });
+            let index = |v: f32| (v * 255. + 0.5) as usize;
+            for (base, map) in self.primary.iter_mut().zip(&mut self.map) {
+                *base = match &primary {
+                    Some(table) => base.map(|v| table[index(v)]),
+                    None => base.map(decode_base),
+                };
                 if !meta.use_base && !meta.apple && meta.headroom[0] <= meta.headroom[1] {
                     *base = convert(
                         convert(*base, meta.base_gamut, false),
@@ -230,15 +253,10 @@ impl Grid {
                         true,
                     );
                 }
-                for (i, value) in map.iter_mut().enumerate() {
-                    let v = value.clamp(0., 1.);
-                    let [min, max, gamma, ..] = meta.params;
-                    *value = if meta.apple {
-                        rec709(v)
-                    } else {
-                        min[i] + (max[i] - min[i]) * v.powf(1. / gamma[i].max(0.0001))
-                    };
-                }
+                *map = match &gains {
+                    Some(table) => std::array::from_fn(|i| table[index(map[i])][i]),
+                    None => std::array::from_fn(|i| decode_gain(map[i], i)),
+                };
             }
         } else if let Encoding::Unorm { transfer, .. } = encoding {
             let scale = encoding.narrow_scale();
@@ -294,9 +312,13 @@ impl Grid {
                 _ => [0.2627, 0.678, 0.0593],
             };
             let gamma = hlg_gamma(parameter);
+            let weight = match meta {
+                Some(m) if m.apple => m.params[1][0].max(1.).powf(parameter) - 1.,
+                _ => parameter,
+            };
             for (i, &base) in self.primary.iter().enumerate() {
                 let mut rgb = if let Some(m) = meta {
-                    reconstruct(base, self.map[i], m, parameter)
+                    reconstruct(base, self.map[i], m, weight)
                 } else {
                     let value = if parameter > 0. {
                         let scale = dot(base, weights).max(1e-6).powf(gamma - 1.) * parameter;
@@ -379,9 +401,8 @@ fn reconstruct(base: Rgb, boost: Rgb, m: Metadata, weight: f32) -> Rgb {
         return convert(base, m.base_gamut, false);
     }
     if m.apple {
-        let headroom = m.params[1][0].max(1.).powf(weight);
         return convert(
-            std::array::from_fn(|i| base[i] * (1. + (headroom - 1.) * boost[i])),
+            std::array::from_fn(|i| base[i] * (1. + weight * boost[i])),
             m.base_gamut,
             false,
         );
@@ -482,6 +503,59 @@ pub(super) fn convert([r, g, b]: Rgb, gamut: f32, from_709: bool) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gain_meter_tables_match_scalar_curves_at_every_byte_and_preserve_wider_planes() {
+        let apple = crate::apple::metadata(7.37);
+        let mut rgb = apple;
+        rgb.apple = false;
+        rgb.params[0] = [-0.4, 0., -1., 0.];
+        rgb.params[1] = [1., 1.5, 2.25, 0.];
+        rgb.params[2] = [0.5, 1., 1.8, 0.];
+        let grid = |bits: u32, count: usize| Grid {
+            size: (count, 1),
+            primary: (0..count)
+                .map(|i| {
+                    [i, i + 77, 255 - i % 256].map(|code| {
+                        let v = (code % 256) as f32;
+                        if bits == 8 {
+                            v / 255.
+                        } else {
+                            (v * 4. + 1.) / 1023.
+                        }
+                    })
+                })
+                .collect(),
+            map: Vec::new(),
+            measured: RefCell::default(),
+        };
+        let encoding = |bits| Encoding::Unorm {
+            bits,
+            transfer: 0.,
+            gamut: 1.,
+            narrow: false,
+        };
+        for mut meta in [apple, rgb] {
+            for (bits, aux) in [(8, 8), (10, 8), (8, 10)] {
+                for (gamut, rec709) in [(1., false), (2., true), (3., false), (4., false)] {
+                    meta.base_gamut = gamut;
+                    meta.rec709 = rec709;
+                    let decode = |count| {
+                        let mut primary = grid(bits, count);
+                        primary.decode(
+                            encoding(bits),
+                            Some((meta, encoding(aux), grid(aux, count))),
+                        );
+                        primary
+                    };
+                    let scalar = decode(256);
+                    let fast = decode(512);
+                    assert_eq!(&fast.primary[..256], scalar.primary);
+                    assert_eq!(&fast.map[..256], scalar.map);
+                }
+            }
+        }
+    }
 
     #[test]
     fn word_tables_match_every_code_and_ignore_other_encodings() {
