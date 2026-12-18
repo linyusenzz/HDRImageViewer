@@ -1,0 +1,89 @@
+[
+  {
+    "build": "1.0.50.0",
+    "samples": [
+      {
+        "Round": 1,
+        "IdlePrivateMiB": 254.73828125,
+        "DetailVisibleMs": 1391.0819,
+        "ZoomPrivateMiB": 818.17578125
+      },
+      {
+        "Round": 2,
+        "IdlePrivateMiB": 260.90625,
+        "DetailVisibleMs": 1416.9477,
+        "ZoomPrivateMiB": 815.49609375
+      },
+      {
+        "Round": 3,
+        "IdlePrivateMiB": 261.65625,
+        "DetailVisibleMs": 1379.247,
+        "ZoomPrivateMiB": 820.8828125
+      },
+      {
+        "Round": 4,
+        "IdlePrivateMiB": 255.83984375,
+        "DetailVisibleMs": 1354.4473,
+        "ZoomPrivateMiB": 820.23046875
+      }
+    ]
+  },
+  {
+    "build": "Rust `ad60185`",
+    "samples": [
+      {
+        "Round": 1,
+        "IdlePrivateMiB": 348.8671875,
+        "DetailVisibleMs": 6.9197,
+        "ZoomPrivateMiB": 349.06640625
+      },
+      {
+        "Round": 2,
+        "IdlePrivateMiB": 348.73046875,
+        "DetailVisibleMs": 4.3694,
+        "ZoomPrivateMiB": 348.9453125
+      },
+      {
+        "Round": 3,
+        "IdlePrivateMiB": 348.2890625,
+        "DetailVisibleMs": 4.1921,
+        "ZoomPrivateMiB": 348.53515625
+      },
+      {
+        "Round": 4,
+        "IdlePrivateMiB": 348.91015625,
+        "DetailVisibleMs": 4.0448,
+        "ZoomPrivateMiB": 348.97265625
+      }
+    ]
+  },
+  {
+    "build": "Rust `148d1df`",
+    "samples": [
+      {
+        "Round": 1,
+        "IdlePrivateMiB": 149.8515625,
+        "DetailVisibleMs": 7.4468,
+        "ZoomPrivateMiB": 413.87109375
+      },
+      {
+        "Round": 2,
+        "IdlePrivateMiB": 149.55859375,
+        "DetailVisibleMs": 4.5369,
+        "ZoomPrivateMiB": 411.78515625
+      },
+      {
+        "Round": 3,
+        "IdlePrivateMiB": 147.95703125,
+        "DetailVisibleMs": 4.1141,
+        "ZoomPrivateMiB": 412.21875
+      },
+      {
+        "Round": 4,
+        "IdlePrivateMiB": 149.05859375,
+        "DetailVisibleMs": 4.2725,
+        "ZoomPrivateMiB": 413.20703125
+      }
+    ]
+  }
+]

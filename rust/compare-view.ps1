@@ -10,7 +10,8 @@ param(
     [ValidateRange(25, 10000)][int]$DwellMs = 300,
     [ValidateRange(1, 20)][int]$Rounds = 4,
     [ValidateRange(2, 100)][int]$Steps = 12,
-    [ValidateSet('png', 'avif', 'heic', 'jxl')][string]$Codec = 'png'
+    [ValidateSet('png', 'avif', 'heic', 'jxl')][string]$Codec = 'png',
+    [ValidateRange(25, 60000)][int]$InitialDwellMs = 1100
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,7 +73,11 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
     $process = Start-Process -FilePath $Exe -ArgumentList ('"' + $red + '"') -WindowStyle Hidden -PassThru
     try {
         $first = [ViewerProbe]::Wait($process, $false, $begin)
-        Start-Sleep -Milliseconds 1100
+        Start-Sleep -Milliseconds $InitialDwellMs
+        # A longer dwell can exercise the compacted fit views on the first
+        # visit. Sample the process outside the timed navigation loop.
+        $process.Refresh()
+        $initialPrivate = $process.PrivateMemorySize64 / 1MB
         $times = for ($i=0; $i -lt ($Steps+2); $i++) {
             try {
                 $ms = [ViewerProbe]::Step($process, $i % 2 -eq 0, $Edges.IsPresent)
@@ -101,6 +106,8 @@ function Measure-VisibleViewer([string]$Build, [string]$Exe) {
             ImageHeight = [ViewerProbe]::Height
             Edges = $Edges.IsPresent
             PictureCount = if ($Edges) { $EdgeCount } else { 2 }
+            InitialDwellMs = $InitialDwellMs
+            InitialPrivateMiB = $initialPrivate
             DwellMs = $DwellMs
             StartMs = $first
             FirstVisitMs = $firstVisit
