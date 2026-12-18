@@ -96,6 +96,9 @@ if ($CompileShader) {
     $shader = Join-Path $PSScriptRoot 'shaders\Wide.CS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T cs_5_0 /E WideCS /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Wide reduction shader compilation failed.' }
+    $shader = Join-Path $PSScriptRoot 'shaders\Wide.Reduce.PS.cso'
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E WideReducePS /D REDUCE_PIXEL=1 /Fo $shader $source | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Wide pixel reduction shader compilation failed.' }
     $shader = Join-Path $PSScriptRoot 'shaders\Wide.PS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E WideDisplay /D DISPLAY=1 /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Wide display shader compilation failed.' }

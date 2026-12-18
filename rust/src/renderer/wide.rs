@@ -1,5 +1,5 @@
-//! Fit panoramas and heavily reduced HDR sources in scene light. A group
-//! integrates an entire pixel footprint, including both sides of a strip seam.
+//! Fit panoramas and heavily reduced HDR sources in scene light. Integrate
+//! each pixel footprint, including both sides of a strip seam.
 use super::*;
 use std::{
     cell::{OnceCell, RefCell},
@@ -16,8 +16,15 @@ pub(super) struct Wide {
 }
 
 struct Shaders {
-    compute: ID3D11ComputeShader,
+    compute: Option<ID3D11ComputeShader>,
+    pixel: OnceCell<Option<ID3D11PixelShader>>,
     display: ID3D11PixelShader,
+}
+
+#[derive(Clone, Copy)]
+enum Reduction<'a> {
+    Compute(&'a ID3D11ComputeShader),
+    Pixel(&'a ID3D11PixelShader),
 }
 
 struct Entry {
@@ -48,7 +55,7 @@ pub(super) struct Preview<'a> {
 
 impl Preview<'_> {
     pub(super) fn configure(&self, constants: &mut Constants) {
-        constants.orientation[1] = 1.; // WideCS already decoded the transfer function.
+        constants.orientation[1] = 1.; // The reduction decoded the transfer function.
         constants.viewer_tools[3] = 1.;
         constants.gain_map[0] = self.bounds;
         constants.gain_map[1] = self.gather;
@@ -67,9 +74,9 @@ fn allocation(mut size: [u32; 2], axis: usize, count: u32) -> Option<([u32; 2], 
     (bytes <= LIMIT).then_some((size, bytes))
 }
 
-// Avoid serializing millions of source reads in one 8x8 group for tiny
+// Avoid serializing millions of source reads in one invocation for tiny
 // previews. Subdivide each output footprint into equal-area cells, so the
-// second pass sums complete cells even at odd source dimensions.
+// final pass sums complete cells even at odd source dimensions.
 fn intermediate_size(src: [u32; 2], dst: [u32; 2], bytes: u64) -> Option<([u32; 2], u64)> {
     if (0..2).all(|i| src[i] <= 64 * dst[i]) {
         return None;
@@ -150,98 +157,66 @@ impl Wide {
             });
         }
 
-        // If the overlap cannot cover an entire footprint, store independent
-        // contributions from each core and sum them before unpremultiplying.
-        let (s, d) = (src[axis], dst[axis]);
-        let separate = strips.filter(|strips| {
-            strips.parts.iter().any(|(part, _)| {
-                let lo = edge(part.start, s, d);
-                let hi = edge(part.end, s, d);
-                lo < hi && (lo * s < part.origin * d || hi * s > (part.origin + part.extent) * d)
+        // Even a single compact destination must fit. Do not initialize the
+        // fallback shader when neither backend could allocate its output.
+        let (_, final_bytes) = allocation(dst, axis, 1)?;
+        let mut render = |pass: Reduction<'_>| {
+            let constants = Constants {
+                source_encoding: [transfer, gamut, texture.encoding.narrow_scale(), 0.],
+                orientation: [1., 0., 1., 0.], // Premultiply before reducing coverage.
+                viewer_tools: [0., 1., 0., texture.encoding.multiplier()],
+                ..Default::default()
+            };
+            pass.render(r, texture, dst, final_bytes, constants, |peak| {
+                // Count neighbour compaction against the same surface budget.
+                if active || cache.as_ref().is_some_and(|old| old.bytes + peak > LIMIT) {
+                    cache.take();
+                }
             })
-        });
-        let count = separate.map_or(1, |s| s.parts.len() as u32);
-        let (extent, bytes) = allocation(dst, axis, count)?;
-        let mut gather = [0., 0., count as f32, 0.];
-        gather[axis] = d as f32;
-        // Compaction can draw previous or preloaded images on this device.
-        // Count their temporary surface against the same budget.
-        let intermediate = if strips.is_none() {
-            intermediate_size(src, dst, bytes)
-        } else {
-            None
         };
-        let peak = bytes + intermediate.map_or(0, |(_, n)| n);
-        if active || cache.as_ref().is_some_and(|old| old.bytes + peak > LIMIT) {
-            cache.take();
-        }
-        let mut c = Constants {
-            source_encoding: [transfer, gamut, texture.encoding.narrow_scale(), 0.],
-            orientation: [1., 0., 1., 0.], // Premultiply before reducing coverage.
-            viewer_tools: [0., 1., 0., texture.encoding.multiplier()],
-            ..Default::default()
-        };
-        c.gain_map[1] = [src[0] as f32, src[1] as f32, dst[0] as f32, dst[1] as f32];
-        c.gain_map[2] = [0., 0., src[0] as f32, src[1] as f32];
-        let input = match strips {
-            Some(strips) => Input::Strips {
-                strips,
-                dst: d,
-                separate: separate.is_some(),
-            },
-            None => Input::Whole(&texture.view),
-        };
-        let temp;
-        let input = if let Some(([mw, mh], _)) = intermediate {
-            c.gain_map[1][2..].copy_from_slice(&[mw as f32, mh as f32]);
-            temp = shaders.reduce(r, input, [mw, mh], &mut c).ok()?;
-            // The first pass already linearized and premultiplied each tap.
-            c.source_encoding = [4., 0., 0., 0.];
-            c.orientation[2] = 0.;
-            c.gain_map[1] = [mw as f32, mh as f32, dst[0] as f32, dst[1] as f32];
-            c.gain_map[2] = [0., 0., mw as f32, mh as f32];
-            Input::Whole(&temp)
-        } else {
-            input
-        };
-        let view = shaders.reduce(r, input, extent, &mut c).ok()?;
-        if active {
-            *cache = Some(Entry {
-                source: strips.map(|s| s.identity.clone()),
-                size: dst,
-                view: view.clone(),
-                gather,
-                bytes,
-            });
-        }
-        Some(Preview {
+        let entry = shaders
+            .compute
+            .as_ref()
+            .and_then(|shader| render(Reduction::Compute(shader)))
+            .or_else(|| render(Reduction::Pixel(shaders.pixel(&r.device)?)))?;
+        let preview = Preview {
             shader: &shaders.display,
-            view,
+            view: entry.view.clone(),
             bounds,
-            gather,
-        })
+            gather: entry.gather,
+        };
+        if active {
+            *cache = Some(entry);
+        }
+        Some(preview)
     }
 }
 
 impl Shaders {
     fn new(device: &ID3D11Device) -> Option<Self> {
         unsafe {
-            let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0
-                | D3D11_FORMAT_SUPPORT_SHADER_LOAD.0
-                | D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW.0)
-                as u32;
-            if device.CheckFormatSupport(FORMAT).ok()? & required != required {
+            let support = device.CheckFormatSupport(FORMAT).ok()?;
+            let required =
+                (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_LOAD.0) as u32;
+            if support & required != required {
                 return None;
             }
+            let compute =
+                if support & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW.0 as u32 != 0 {
+                    created(|out| {
+                        device.CreateComputeShader(
+                            include_bytes!("../../shaders/Wide.CS.cso"),
+                            None,
+                            Some(out),
+                        )
+                    })
+                    .ok()
+                } else {
+                    None
+                };
             Some(Self {
-                compute: created(|out| {
-                    device.CreateComputeShader(
-                        include_bytes!("../../shaders/Wide.CS.cso"),
-                        None,
-                        Some(out),
-                    )
-                })
-                .ok()?,
+                compute,
+                pixel: OnceCell::new(),
                 display: created(|out| {
                     device.CreatePixelShader(
                         include_bytes!("../../shaders/Wide.PS.cso"),
@@ -254,8 +229,114 @@ impl Shaders {
         }
     }
 
+    fn pixel(&self, device: &ID3D11Device) -> Option<&ID3D11PixelShader> {
+        self.pixel
+            .get_or_init(|| unsafe {
+                if device.CheckFormatSupport(FORMAT).ok()?
+                    & D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 as u32
+                    == 0
+                {
+                    return None;
+                }
+                created(|out| {
+                    device.CreatePixelShader(
+                        include_bytes!("../../shaders/Wide.Reduce.PS.cso"),
+                        None,
+                        Some(out),
+                    )
+                })
+                .ok()
+            })
+            .as_ref()
+    }
+}
+
+impl Reduction<'_> {
+    fn render(
+        self,
+        r: &Renderer,
+        texture: &Texture,
+        dst: [u32; 2],
+        final_bytes: u64,
+        mut c: Constants,
+        mut reserve: impl FnMut(u64),
+    ) -> Option<Entry> {
+        let strips = texture.strips.as_deref();
+        let axis = strips.map_or(0, |s| s.axis);
+        let mut src = [texture.width as u32, texture.height as u32];
+        let mut previous = None;
+        let mut previous_bytes = 0;
+        loop {
+            // One compute group can share a large footprint between 64
+            // threads. A pixel shader works alone. Split severe reductions
+            // (including strips) until every pass spans at most 64:1. The
+            // resulting cells also fit within each strip's overlap.
+            let out = match self {
+                Self::Compute(_) if strips.is_none() && previous.is_none() => {
+                    intermediate_size(src, dst, final_bytes).map_or(dst, |(size, _)| size)
+                }
+                Self::Pixel(_) if (0..2).any(|i| src[i] > 64 * dst[i]) => {
+                    intermediate_size(src, dst, previous_bytes)?.0
+                }
+                _ => dst,
+            };
+            let (s, d) = (src[axis], out[axis]);
+            // If the overlap cannot cover the footprint, compute independent
+            // contributions from each core and sum before unpremultiplying.
+            let separate = strips.filter(|strips| {
+                previous.is_none()
+                    && strips.parts.iter().any(|(part, _)| {
+                        let lo = edge(part.start, s, d);
+                        let hi = edge(part.end, s, d);
+                        lo < hi
+                            && (lo * s < part.origin * d
+                                || hi * s > (part.origin + part.extent) * d)
+                    })
+            });
+            let count = separate.map_or(1, |s| s.parts.len() as u32);
+            if separate.is_some() && matches!(self, Self::Pixel(_)) {
+                return None;
+            }
+            let (extent, bytes) = allocation(out, axis, count)?;
+            if previous_bytes + bytes > LIMIT {
+                return None;
+            }
+            reserve(previous_bytes + bytes);
+            c.gain_map[1] = [src[0] as f32, src[1] as f32, out[0] as f32, out[1] as f32];
+            c.gain_map[2] = [0., 0., src[0] as f32, src[1] as f32];
+            let input = match (&previous, strips) {
+                (Some(view), _) => Input::Whole(view),
+                (_, Some(strips)) => Input::Strips {
+                    strips,
+                    dst: d,
+                    separate: separate.is_some(),
+                },
+                _ => Input::Whole(&texture.view),
+            };
+            let view = self.reduce(r, input, extent, &mut c).ok()?;
+            if out == dst {
+                let mut gather = [0., 0., count as f32, 0.];
+                gather[axis] = d as f32;
+                return Some(Entry {
+                    source: strips.map(|s| s.identity.clone()),
+                    size: dst,
+                    view,
+                    gather,
+                    bytes,
+                });
+            }
+            // Further passes read one contiguous premultiplied FP32 surface.
+            c.gain_map[0] = [0.; 4];
+            c.source_encoding = [4., 0., 0., 0.];
+            c.orientation[2] = 0.;
+            previous = Some(view);
+            previous_bytes = bytes;
+            src = out;
+        }
+    }
+
     fn reduce(
-        &self,
+        self,
         r: &Renderer,
         input: Input<'_>,
         extent: [u32; 2],
@@ -268,7 +349,10 @@ impl Shaders {
             MipLevels: 1,
             Format: FORMAT,
             SampleDesc: SAMPLE,
-            BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            BindFlags: (match self {
+                Self::Compute(_) => D3D11_BIND_UNORDERED_ACCESS.0,
+                Self::Pixel(_) => D3D11_BIND_RENDER_TARGET.0,
+            } | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             ..Default::default()
         };
         let ctx = &r.context;
@@ -276,17 +360,45 @@ impl Shaders {
         unsafe {
             let tex = created(|out| r.device.CreateTexture2D(&desc, None, Some(out)))?;
             let view = created(|out| r.device.CreateShaderResourceView(&tex, None, Some(out)))?;
-            let uav = created(|out| r.device.CreateUnorderedAccessView(&tex, None, Some(out)))?;
-            if matches!(input, Input::Strips { separate: true, .. }) {
-                ctx.ClearUnorderedAccessViewFloat(&uav, &[0.; 4]);
+            let separate = matches!(input, Input::Strips { separate: true, .. });
+            match self {
+                Self::Compute(shader) => {
+                    let uav =
+                        created(|out| r.device.CreateUnorderedAccessView(&tex, None, Some(out)))?;
+                    if separate {
+                        ctx.ClearUnorderedAccessViewFloat(&uav, &[0.; 4]);
+                    }
+                    ctx.CSSetShader(shader, None);
+                    ctx.CSSetConstantBuffers(0, Some(&[Some(r.constants.clone())]));
+                    ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav)), None);
+                }
+                Self::Pixel(shader) => {
+                    let target =
+                        created(|out| r.device.CreateRenderTargetView(&tex, None, Some(out)))?;
+                    ctx.PSSetShader(shader, None);
+                    ctx.OMSetRenderTargets(Some(&[Some(target)]), None);
+                }
             }
-            ctx.CSSetShader(&self.compute, None);
-            ctx.CSSetConstantBuffers(0, Some(&[Some(r.constants.clone())]));
-            ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav)), None);
             let dispatch = |part: &ID3D11ShaderResourceView, c: &Constants, groups: [u32; 2]| {
                 ctx.UpdateSubresource(&r.constants, 0, None, std::ptr::from_ref(c).cast(), 0, 0);
-                ctx.CSSetShaderResources(0, Some(&[Some(part.clone())]));
-                ctx.Dispatch(groups[0], groups[1], 1);
+                match self {
+                    Self::Compute(_) => {
+                        ctx.CSSetShaderResources(0, Some(&[Some(part.clone())]));
+                        ctx.Dispatch(groups[0], groups[1], 1);
+                    }
+                    Self::Pixel(_) => {
+                        ctx.PSSetShaderResources(0, Some(&[Some(part.clone())]));
+                        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                            TopLeftX: c.gain_map[0][0],
+                            TopLeftY: c.gain_map[0][1],
+                            Width: groups[0] as f32,
+                            Height: groups[1] as f32,
+                            MaxDepth: 1.,
+                            ..Default::default()
+                        }]));
+                        ctx.Draw(3, 0);
+                    }
+                }
             };
             match input {
                 Input::Whole(view) => dispatch(view, c, extent),
@@ -317,10 +429,18 @@ impl Shaders {
                     }
                 }
             }
-            ctx.CSSetShaderResources(0, Some(&[None]));
-            ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
-            ctx.CSSetConstantBuffers(0, Some(&[None]));
-            ctx.CSSetShader(None, None);
+            match self {
+                Self::Compute(_) => {
+                    ctx.CSSetShaderResources(0, Some(&[None]));
+                    ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+                    ctx.CSSetConstantBuffers(0, Some(&[None]));
+                    ctx.CSSetShader(None, None);
+                }
+                Self::Pixel(_) => {
+                    ctx.PSSetShaderResources(0, Some(&[None]));
+                    ctx.OMSetRenderTargets(None, None);
+                }
+            }
             Ok(view)
         }
     }
@@ -337,12 +457,30 @@ mod tests {
 
     const LONG: u32 = 20_003;
 
+    fn force_pixel_reduction(r: &Renderer) {
+        let mut shaders = Shaders::new(&r.device).unwrap();
+        shaders.compute = None;
+        assert!(r.wide.shaders.set(Some(shaders)).is_ok());
+    }
+
     #[test]
     fn over_budget_reduction_preserves_last_texel_and_matches_pixel_probe() {
+        check_last_texel(false);
+    }
+
+    #[test]
+    fn pixel_reduction_preserves_last_texel_and_matches_pixel_probe() {
+        check_last_texel(true);
+    }
+
+    fn check_last_texel(pixel: bool) {
         // An odd width prevents the 2:1 linear conversion. A full FP16 mip
         // chain for this image alone exceeds the transient budget.
         let (width, height) = (3073, 2064);
         let mut r = Renderer::new(96, 79).unwrap();
+        if pixel {
+            force_pixel_reduction(&r);
+        }
         r.controls.prefs.mode = Mode::Alternate;
         let mut pixels = [0, 0x7bff, 0, 0].repeat(width * height);
         pixels[(width * height - 1) * 4..].copy_from_slice(&[0x5100, 0, 0, 0x3c00]);
@@ -451,12 +589,37 @@ mod tests {
         assert_eq!(mid, [196, 130]);
         assert!(intermediate_size([3073, 2064], [7, 5], LIMIT - bytes + 1).is_none());
         assert!(intermediate_size([3073, 2064], [96, 64], 96 * 64 * 16).is_none());
+        // A maximum-length half-float panorama can require more than two
+        // pixel passes. Each output and its input must fit simultaneously.
+        let mut size = [crate::decode::MAX_SOURCE_SIDE, 1024];
+        let mut bytes = 0;
+        for expected in [[8192, 64], [512, 4], [32, 1]] {
+            let (next, next_bytes) = intermediate_size(size, [1, 1], bytes).unwrap();
+            assert_eq!(next, expected);
+            assert!(next_bytes + bytes <= LIMIT);
+            size = next;
+            bytes = next_bytes;
+        }
+        assert!(intermediate_size(size, [1, 1], bytes).is_none());
     }
 
     #[test]
     fn narrow_pq_uses_the_same_light_across_strip_boundaries() {
-        for (width, height, w, h) in [(LONG, 1, 625, 1), (1, LONG, 1, 625)] {
+        check_narrow_pq(625, false);
+    }
+
+    #[test]
+    fn pixel_reduction_linearizes_narrow_pq_only_once() {
+        // Exercise three passes and a non-integral strip boundary.
+        check_narrow_pq(7, true);
+    }
+
+    fn check_narrow_pq(short: u32, pixel: bool) {
+        for (width, height, w, h) in [(LONG, 1, short, 1), (1, LONG, 1, short)] {
             let mut r = Renderer::new(w, h).unwrap();
+            if pixel {
+                force_pixel_reduction(&r);
+            }
             r.controls.prefs.mode = Mode::Alternate;
             let mut render = |red, black, range| {
                 r.load(&Image {
@@ -485,8 +648,20 @@ mod tests {
 
     #[test]
     fn pq_stripes_average_in_linear_light_and_reuse_the_same_surface() {
+        check_pq_stripes(false);
+    }
+
+    #[test]
+    fn pixel_reduction_averages_pq_stripes_and_reuses_the_same_surface() {
+        check_pq_stripes(true);
+    }
+
+    fn check_pq_stripes(pixel: bool) {
         for (width, height, w, h) in [(LONG, 1, 625, 1), (1, LONG, 1, 625)] {
             let mut r = Renderer::new(w, h).unwrap();
+            if pixel {
+                force_pixel_reduction(&r);
+            }
             r.controls.prefs.mode = Mode::Alternate;
             let pixels = (0..LONG)
                 .flat_map(|i| [(i % 2) as u16 * 32768, 0, 0, 65535])
@@ -500,8 +675,15 @@ mod tests {
             // Each footprint covers 32 complete texels plus 0.0048 of a texel.
             let expected = samples::pq_table()[2048] / 2.;
             let frame = readback(&r).unwrap();
+            let shaders = r.wide.shaders.get().unwrap().as_ref().unwrap();
+            if pixel {
+                assert!(matches!(shaders.pixel.get(), Some(Some(_))));
+            } else if shaders.compute.is_some() {
+                assert!(shaders.pixel.get().is_none());
+            }
             for pixel in frame {
-                assert!((samples::half(pixel[0]) - expected).abs() < 0.002);
+                let red = samples::half(pixel[0]);
+                assert!((red - expected).abs() < 0.002, "{red} {expected}");
             }
             let surface = r.wide.cached.borrow().as_ref().unwrap().view.clone();
             r.split = Some(0.31);
@@ -514,7 +696,19 @@ mod tests {
 
     #[test]
     fn tiny_alpha_preserves_one_bright_texel_on_the_seam() {
+        check_alpha_seam(false);
+    }
+
+    #[test]
+    fn pixel_reduction_preserves_tiny_alpha_at_strip_seams() {
+        check_alpha_seam(true);
+    }
+
+    fn check_alpha_seam(pixel: bool) {
         let mut r = Renderer::new(1, 1).unwrap();
+        if pixel {
+            force_pixel_reduction(&r);
+        }
         r.controls.prefs.mode = Mode::Alternate;
         let seam = crate::decode::strips(LONG).nth(1).unwrap().start;
         for (width, height, x, y) in [(LONG, 13, seam, 6), (13, LONG, 6, seam)] {
@@ -537,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_compute_support_keeps_the_strip_renderer() {
+    fn missing_both_reductions_keeps_the_strip_renderer() {
         let mut r = Renderer::new(41, 1).unwrap();
         assert!(r.wide.shaders.set(None).is_ok());
         r.controls.prefs.mode = Mode::Alternate;
