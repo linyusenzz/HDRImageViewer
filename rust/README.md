@@ -132,6 +132,8 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Hash
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-zoom-motion.ps1 -Official $official
+.\rust\test-inspector-motion.ps1 -Official $official
+.\rust\test-pan-anchor.ps1 -Official $official
 .\rust\test-gamut-refresh.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-activation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -189,7 +191,11 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 
 ### 本机对照结果
 
-预览包 d94b678a 增加了 [JPEG XL 备用 ICC 的单通道和三通道对照](PARITY.md#独立压缩的备用-icc)。190 项 Release 测试通过，独立桌面验证覆盖 24 张 JPEG XL 图片。下面的首帧和翻图计时来自增加这项支持前的版本。
+[预览包 8fcccded 的桌面实测](PARITY.md#详情栏和视口修复后的桌面实测)包含四图组和全景图的首帧、连续翻图中位数与 P95、工作集和显存占用。本轮还验证 24 种窗宽，完成 221 项界面检查和 194 项 Release 测试。
+
+[详情栏过渡与开关状态](PARITY.md#详情栏过渡与开关状态)对照窄屏叠加、宽屏停靠、键盘焦点和背景颜色。[手动缩放下的画面中心](PARITY.md#手动缩放下的画面中心)记录放大、平移后切换侧栏及改变窗口尺寸时的偏移。
+
+预览包 d94b678a 增加了 [JPEG XL 备用 ICC 的单通道和三通道对照](PARITY.md#独立压缩的备用-icc)。190 项 Release 测试通过，独立桌面验证覆盖 24 张 JPEG XL 图片。
 
 [预览包 55cc87f9 的桌面实测](PARITY.md#缩放过渡和高光修复后的桌面实测)记录四图组与全景图的首帧、翻图和内存。[五种格式解码计时](PARITY.md#高光和增益图修复后的解码复测)包含两种测试顺序。[缩放过渡与桌面回读](PARITY.md#缩放过渡与桌面回读)列出中间位置与到达目标倍率的时间。
 

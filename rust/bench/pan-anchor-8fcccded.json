@@ -1,0 +1,226 @@
+[
+  {
+    "Build": "official",
+    "Stage": "initial",
+    "Inspector": true,
+    "Canvas": {
+      "X": 353,
+      "Y": 415,
+      "Width": 1430,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 0.0,
+    "OffsetY": 0.0,
+    "DriftX": 0,
+    "DriftY": 0
+  },
+  {
+    "Build": "official",
+    "Stage": "panned",
+    "Inspector": true,
+    "Canvas": {
+      "X": 353,
+      "Y": 415,
+      "Width": 1430,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 100.0,
+    "OffsetY": 60.0,
+    "DriftX": 0,
+    "DriftY": 0
+  },
+  {
+    "Build": "official",
+    "Stage": "closed",
+    "Inspector": false,
+    "Canvas": {
+      "X": 353,
+      "Y": 415,
+      "Width": 1958,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": -164.0,
+    "OffsetY": 60.0,
+    "DriftX": -264.0,
+    "DriftY": 0.0
+  },
+  {
+    "Build": "official",
+    "Stage": "reopened",
+    "Inspector": true,
+    "Canvas": {
+      "X": 353,
+      "Y": 415,
+      "Width": 1430,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 100.0,
+    "OffsetY": 60.0,
+    "DriftX": 0.0,
+    "DriftY": 0.0
+  },
+  {
+    "Build": "official",
+    "Stage": "width",
+    "Inspector": true,
+    "Canvas": {
+      "X": 353,
+      "Y": 415,
+      "Width": 1220,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 205.0,
+    "OffsetY": 60.0,
+    "DriftX": 105.0,
+    "DriftY": 0.0
+  },
+  {
+    "Build": "official",
+    "Stage": "height",
+    "Inspector": true,
+    "Canvas": {
+      "X": 353,
+      "Y": 415,
+      "Width": 1220,
+      "Height": 675,
+      "ZoomPercent": 77.6
+    },
+    "OffsetX": 160.0,
+    "OffsetY": 122.5,
+    "DriftX": 60.0,
+    "DriftY": 62.5
+  },
+  {
+    "Build": "official",
+    "Stage": "restored",
+    "Inspector": true,
+    "Canvas": {
+      "X": 353,
+      "Y": 415,
+      "Width": 1430,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 70.0,
+    "OffsetY": 32.0,
+    "DriftX": -30.0,
+    "DriftY": -28.0
+  },
+  {
+    "Build": "rust",
+    "Stage": "initial",
+    "Inspector": true,
+    "Canvas": {
+      "X": 391,
+      "Y": 453,
+      "Width": 1430,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 0.0,
+    "OffsetY": 0.0,
+    "DriftX": 0,
+    "DriftY": 0
+  },
+  {
+    "Build": "rust",
+    "Stage": "panned",
+    "Inspector": true,
+    "Canvas": {
+      "X": 391,
+      "Y": 453,
+      "Width": 1430,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 100.0,
+    "OffsetY": 60.0,
+    "DriftX": 0,
+    "DriftY": 0
+  },
+  {
+    "Build": "rust",
+    "Stage": "closed",
+    "Inspector": false,
+    "Canvas": {
+      "X": 391,
+      "Y": 453,
+      "Width": 1958,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 100.0,
+    "OffsetY": 60.0,
+    "DriftX": 0.0,
+    "DriftY": 0.0
+  },
+  {
+    "Build": "rust",
+    "Stage": "reopened",
+    "Inspector": true,
+    "Canvas": {
+      "X": 391,
+      "Y": 453,
+      "Width": 1430,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 100.0,
+    "OffsetY": 60.0,
+    "DriftX": 0.0,
+    "DriftY": 0.0
+  },
+  {
+    "Build": "rust",
+    "Stage": "width",
+    "Inspector": true,
+    "Canvas": {
+      "X": 391,
+      "Y": 453,
+      "Width": 1220,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 100.0,
+    "OffsetY": 60.0,
+    "DriftX": 0.0,
+    "DriftY": 0.0
+  },
+  {
+    "Build": "rust",
+    "Stage": "height",
+    "Inspector": true,
+    "Canvas": {
+      "X": 391,
+      "Y": 453,
+      "Width": 1220,
+      "Height": 675,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 100.0,
+    "OffsetY": 60.5,
+    "DriftX": 0.0,
+    "DriftY": 0.5
+  },
+  {
+    "Build": "rust",
+    "Stage": "restored",
+    "Inspector": true,
+    "Canvas": {
+      "X": 391,
+      "Y": 453,
+      "Width": 1430,
+      "Height": 870,
+      "ZoomPercent": 100.0
+    },
+    "OffsetX": 100.0,
+    "OffsetY": 60.0,
+    "DriftX": 0.0,
+    "DriftY": 0.0
+  }
+]

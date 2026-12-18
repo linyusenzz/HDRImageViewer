@@ -1,0 +1,237 @@
+[
+  {
+    "Build": "official",
+    "Direction": "open",
+    "Scale": 1.5,
+    "EdgeX": 1041,
+    "Y": 774,
+    "IntermediateCount": 6,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": null,
+        "RedLoss": 4
+      },
+      {
+        "TimeMs": 28.8561,
+        "OffsetPx": null,
+        "RedLoss": 18
+      },
+      {
+        "TimeMs": 41.1722,
+        "OffsetPx": 25,
+        "RedLoss": 37
+      },
+      {
+        "TimeMs": 57.6407,
+        "OffsetPx": 19,
+        "RedLoss": 59
+      },
+      {
+        "TimeMs": 74.77,
+        "OffsetPx": 13,
+        "RedLoss": 76
+      },
+      {
+        "TimeMs": 86.995,
+        "OffsetPx": 10,
+        "RedLoss": 86
+      },
+      {
+        "TimeMs": 103.4732,
+        "OffsetPx": 6,
+        "RedLoss": 97
+      },
+      {
+        "TimeMs": 120.9032,
+        "OffsetPx": 4,
+        "RedLoss": 105
+      },
+      {
+        "TimeMs": 136.7913,
+        "OffsetPx": 2,
+        "RedLoss": 110
+      },
+      {
+        "TimeMs": 149.3175,
+        "OffsetPx": 1,
+        "RedLoss": 113
+      },
+      {
+        "TimeMs": 165.9802,
+        "OffsetPx": 0,
+        "RedLoss": 115
+      },
+      {
+        "TimeMs": 416.1802,
+        "OffsetPx": 0,
+        "RedLoss": 130
+      }
+    ]
+  },
+  {
+    "Build": "official",
+    "Direction": "close",
+    "Scale": 1.5,
+    "EdgeX": 1041,
+    "Y": 774,
+    "IntermediateCount": 5,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": 0,
+        "RedLoss": 130
+      },
+      {
+        "TimeMs": 45.8579,
+        "OffsetPx": 1,
+        "RedLoss": 125
+      },
+      {
+        "TimeMs": 74.9594,
+        "OffsetPx": 3,
+        "RedLoss": 119
+      },
+      {
+        "TimeMs": 91.6464,
+        "OffsetPx": 5,
+        "RedLoss": 109
+      },
+      {
+        "TimeMs": 108.1778,
+        "OffsetPx": 10,
+        "RedLoss": 96
+      },
+      {
+        "TimeMs": 120.598,
+        "OffsetPx": 14,
+        "RedLoss": 83
+      },
+      {
+        "TimeMs": 137.7268,
+        "OffsetPx": 21,
+        "RedLoss": 56
+      },
+      {
+        "TimeMs": 154.066,
+        "OffsetPx": 31,
+        "RedLoss": 22
+      },
+      {
+        "TimeMs": 166.415,
+        "OffsetPx": null,
+        "RedLoss": 4
+      }
+    ]
+  },
+  {
+    "Build": "rust",
+    "Direction": "open",
+    "Scale": 1.5,
+    "EdgeX": 1079,
+    "Y": 812,
+    "IntermediateCount": 5,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": null,
+        "RedLoss": 4
+      },
+      {
+        "TimeMs": 45.7267,
+        "OffsetPx": 21,
+        "RedLoss": 52
+      },
+      {
+        "TimeMs": 62.3054,
+        "OffsetPx": 16,
+        "RedLoss": 66
+      },
+      {
+        "TimeMs": 74.7423,
+        "OffsetPx": 12,
+        "RedLoss": 80
+      },
+      {
+        "TimeMs": 91.478,
+        "OffsetPx": 8,
+        "RedLoss": 92
+      },
+      {
+        "TimeMs": 108.0494,
+        "OffsetPx": 5,
+        "RedLoss": 101
+      },
+      {
+        "TimeMs": 124.7937,
+        "OffsetPx": 3,
+        "RedLoss": 108
+      },
+      {
+        "TimeMs": 137.2824,
+        "OffsetPx": 1,
+        "RedLoss": 111
+      },
+      {
+        "TimeMs": 170.7107,
+        "OffsetPx": 0,
+        "RedLoss": 129
+      }
+    ]
+  },
+  {
+    "Build": "rust",
+    "Direction": "close",
+    "Scale": 1.5,
+    "EdgeX": 1079,
+    "Y": 812,
+    "IntermediateCount": 5,
+    "Samples": [
+      {
+        "TimeMs": 0.0,
+        "OffsetPx": 0,
+        "RedLoss": 127
+      },
+      {
+        "TimeMs": 63.8847,
+        "OffsetPx": 1,
+        "RedLoss": 124
+      },
+      {
+        "TimeMs": 79.658,
+        "OffsetPx": 2,
+        "RedLoss": 119
+      },
+      {
+        "TimeMs": 91.9135,
+        "OffsetPx": 5,
+        "RedLoss": 113
+      },
+      {
+        "TimeMs": 109.0219,
+        "OffsetPx": 8,
+        "RedLoss": 102
+      },
+      {
+        "TimeMs": 122.4847,
+        "OffsetPx": 13,
+        "RedLoss": 85
+      },
+      {
+        "TimeMs": 138.4801,
+        "OffsetPx": 20,
+        "RedLoss": 59
+      },
+      {
+        "TimeMs": 154.4712,
+        "OffsetPx": 28,
+        "RedLoss": 30
+      },
+      {
+        "TimeMs": 170.9898,
+        "OffsetPx": null,
+        "RedLoss": 4
+      }
+    ]
+  }
+]
