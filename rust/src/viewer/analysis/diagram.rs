@@ -159,37 +159,18 @@ impl Viewer {
     }
 
     pub(super) fn histogram_about(&self) -> View {
-        let mut children = vec![View::from(
-            TextBlock::new()
-                .text(tr!(AnalysisAboutValuesDescription_Text))
-                .automation_id("AnalysisAboutValuesText")
-                .text_wrapping(TextWrapping::Wrap),
-        )];
-        if let Some(s) = &self.tools.snapshot {
-            children.push(
-                Image::new()
-                    .source_data(EncodedImage::new(s.luminance.clone()))
-                    .stretch(Stretch::Uniform)
-                    .automation_name(tr!(LumaChart))
-                    .into(),
-            );
-            children.push(caption(tr!(LumaScale)).into());
-        }
         Button::new()
             .automation_id("AnalysisAboutValuesButton")
             .content(tr!(AnalysisAboutValuesButton_Content))
             .style(ButtonStyle::TextLink)
             .padding(0.)
+            .horizontal_alignment(HorizontalAlignment::Left)
             .flyout_with(Flyout::rich(
-                ScrollViewer::new()
-                    .max_height(350.)
-                    .max_width(300.)
-                    .content(
-                        StackPanel::new()
-                            .max_width(280.)
-                            .spacing(8.)
-                            .children(children),
-                    ),
+                TextBlock::new()
+                    .text(tr!(AnalysisAboutValuesDescription_Text))
+                    .automation_id("AnalysisAboutValuesText")
+                    .max_width(280.)
+                    .text_wrapping(TextWrapping::Wrap),
             ))
     }
 

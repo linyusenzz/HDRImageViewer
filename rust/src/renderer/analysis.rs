@@ -430,9 +430,7 @@ pub struct Snapshot {
     pub mean: f64,
     pub count: u32,
     pub histogram: Arc<[u8]>,
-    pub luminance: Arc<[u8]>,
     channels: Box<[[u32; 256]; 3]>,
-    luma: [u32; 64],
     pub gamut: Arc<[u8]>,
     pub distribution: gamut::Distribution,
     layers: gamut::Layers,
@@ -452,7 +450,6 @@ pub struct Accumulator {
 struct Statistics {
     peak: f32,
     sum: f64,
-    histogram: [u32; 64],
     channels: [[u32; 256]; 3],
     bins: Vec<u8>,
 }
@@ -476,7 +473,6 @@ impl Statistics {
         Self {
             peak: 0.,
             sum: 0.,
-            histogram: [0; 64],
             channels: [[0; 256]; 3],
             bins,
         }
@@ -549,8 +545,6 @@ impl Frame {
                 if let Some(ref mut stats) = totals.stats {
                     stats.peak = stats.peak.max(value);
                     stats.sum += value as f64;
-                    stats.histogram
-                        [(((1. + value).log2() * (64. / 10001f32.log2())) as usize).min(63)] += 1;
                     for (channel, v) in stats.channels.iter_mut().zip([r, g, b]) {
                         channel[stats.bins[v as usize] as usize] += 1;
                     }
@@ -582,8 +576,6 @@ impl Frame {
             peak: stats.peak,
             count,
             histogram: histogram_plot(&stats.channels, layers.light),
-            luminance: luminance_plot(&stats.histogram, layers.light),
-            luma: stats.histogram,
             channels: Box::new(stats.channels),
             gamut: distribution.draw(layers),
             layers,
@@ -601,7 +593,6 @@ impl Snapshot {
     pub fn set_layers(&mut self, layers: gamut::Layers) {
         if layers.light != self.layers.light {
             self.histogram = histogram_plot(&self.channels, layers.light);
-            self.luminance = luminance_plot(&self.luma, layers.light);
         }
         if layers != self.layers {
             self.gamut = self.distribution.draw(layers);
@@ -695,27 +686,6 @@ fn histogram_plot(channels: &[[u32; 256]; 3], light: bool) -> Arc<[u8]> {
     }
     pixels[(H - 2) * W..].fill(edge);
     plot(W, H, pixels)
-}
-
-fn luminance_plot(luma: &[u32; 64], light: bool) -> Arc<[u8]> {
-    let norm = |v: u32| (1. + v as f32).ln();
-    let peak = norm(*luma.iter().max().unwrap()).max(1.);
-    plot(
-        512,
-        112,
-        (0..512 * 112).map(|i| {
-            let (x, y) = (i % 512, i / 512);
-            match (
-                (112 - y) as f32 <= norm(luma[x / 8]) * 110. / peak && x % 8 != 7,
-                light,
-            ) {
-                (true, true) => [0, 105, 135],
-                (true, false) => [99, 201, 247],
-                (false, true) => [244, 246, 248],
-                (false, false) => [33, 35, 38],
-            }
-        }),
-    )
 }
 
 #[cfg(test)]
@@ -1063,7 +1033,7 @@ mod tests {
                             (full.count, full.mean, full.peak)
                         );
                         assert_eq!(s.channels, full.channels);
-                        assert_eq!(s.luma, full.luma);
+                        assert!(s.histogram == full.histogram);
                         assert!(s.gamut == full.gamut);
                         assert!(!s.has_samples());
                         assert!(s.sample_at((0.5, 256.5), (1., 1.)).is_none());
@@ -1198,6 +1168,29 @@ mod tests {
     }
 
     #[test]
+    fn rgb_histogram_keeps_separate_channels_and_weighted_nits() {
+        // scRGB primaries at the SDR white point, +1 EV and +2 EV.
+        let frame = Frame {
+            pixels: vec![
+                [0x4000, 0, 0, 0x3c00],
+                [0, 0x4400, 0, 0x3c00],
+                [0, 0, 0x4800, 0x3c00],
+            ],
+            region: Region::visible((3, 1), [1., 1., 0., 0.], (3, 1), 1),
+            white: 2.,
+        };
+        let result = frame.measure(Default::default(), || false).unwrap();
+        for (channel, bin) in result.channels.iter().zip([128, 149, 170]) {
+            assert_eq!(channel.iter().sum::<u32>(), 3);
+            assert_eq!((channel[0], channel[bin]), (2, 1));
+        }
+        let green = 320. * 0.7152;
+        let mean = (160. * 0.2126 + green + 640. * 0.0722) / 3.;
+        assert!((f64::from(result.peak) - green).abs() < 0.0001);
+        assert!((result.mean - mean).abs() < 0.0001);
+    }
+
+    #[test]
     fn probe_and_histograms_only_include_image_pixels() {
         let frame = Frame {
             pixels: vec![[0x4000; 4], [0; 4]],
@@ -1216,7 +1209,7 @@ mod tests {
             ..Default::default()
         });
         assert_ne!(before, result.histogram);
-        assert_eq!(&result.luminance[..2], b"BM");
+        assert!(result.histogram != empty_histogram(true));
         assert_eq!(result.distribution.counts(0).physical, 1);
         assert_eq!(result.mean, 80.);
         assert_eq!(result.peak, 160.);

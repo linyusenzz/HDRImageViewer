@@ -267,13 +267,12 @@ try {
         Invoke-ViewerInput invoke SdrWhiteOverrideToggle
         Confirm-Details @('绝对 203 nits','HdrGainSlider') @('SdrWhiteSlider')
         Invoke-ViewerInput invoke InspectorAnalysisTab
-        Confirm-Details @('AverageLuminanceText','PeakLuminanceText','SDR 白点','+2','+4','AnalysisSummary','ResetViewerToolsButton','AnalysisAboutValuesButton')
+        Confirm-Details @('LuminanceHistogram','RGB 直方图，左侧 SDR，右侧 HDR 高光','AverageLuminanceText','PeakLuminanceText',
+            'SDR 白点','+2','+4','AnalysisSummary Text "已分析','ResetViewerToolsButton','AnalysisAboutValuesButton')
         Invoke-ViewerInput click AnalysisAboutValuesButton
-        $help = @('AnalysisAboutValuesText','RGB 曲线来自显示映射后的 scRGB')
-        if ($build -eq 'rust') { $help += @('Image "亮度与 RGB 直方图"','亮度 (0–10,000 尼特)') }
-        Confirm-Details $help
+        Confirm-Details @('AnalysisAboutValuesText','RGB 曲线来自显示映射后的 scRGB') @('亮度与 RGB 直方图','亮度 (0–10,000 尼特)')
         Invoke-ViewerInput send-keys --via send-input 'ESC'
-        Confirm-Details @('AnalysisSummary') @('AnalysisAboutValuesText')
+        Confirm-Details @('LuminanceHistogram','AverageLuminanceText','PeakLuminanceText','AnalysisSummary') @('AnalysisAboutValuesText')
         Invoke-ViewerInput invoke LuminanceHeatmapToggle
         Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [on]','预览亮度（尼特）','1,000–<2,000')
         Invoke-ViewerInput invoke ComparisonToggle
