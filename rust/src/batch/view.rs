@@ -369,21 +369,22 @@ impl Batch {
     fn footer(&self, ctx: &ViewContext<Self>) -> Border {
         let total = self.queue.items.len();
         let counts = &self.queue.counts;
-        let mut summary = if self.scan.is_some() {
+        let summary = if self.scan.is_some() {
             tr!(Adding).into()
         } else if let Some(error) = &self.notice {
             error.clone()
         } else if total == 0 {
             tr!(BatchExportReady).into()
         } else {
-            tr!(BatchExportProgressFormat, counts.completed, total)
+            let mut progress = tr!(BatchExportProgressFormat, counts.completed, total);
+            if counts.failed > 0 {
+                progress += &tr!(BatchExportFailedSuffix, counts.failed);
+            }
+            if counts.canceled > 0 {
+                progress += &tr!(BatchExportCanceledSuffix, counts.canceled);
+            }
+            progress
         };
-        if counts.failed > 0 {
-            summary += &tr!(BatchExportFailedSuffix, counts.failed);
-        }
-        if counts.canceled > 0 {
-            summary += &tr!(BatchExportCanceledSuffix, counts.canceled);
-        }
         let mut buttons = Vec::<View>::new();
         let mut rows = Vec::<View>::new();
         if let Some(run) = &self.run {

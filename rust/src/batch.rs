@@ -211,14 +211,6 @@ impl Batch {
             self.anchor = Some(index);
         }
     }
-    fn add(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
-            self.notice = Some(tr!(NoInput).into());
-            return;
-        }
-        self.notice = None;
-        self.queue.add(paths);
-    }
     fn start(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
         let dir = self
             .directory
@@ -305,7 +297,8 @@ impl Batch {
             }
             Message::Scanned(paths) => {
                 if self.scan.take().is_some() {
-                    self.add(paths);
+                    self.queue.add_drop(paths)?;
+                    self.notice = None;
                 }
             }
             _ if self.busy() => {}
@@ -315,10 +308,8 @@ impl Batch {
                 }
             }
             Message::Added(paths) => {
-                let paths = paths?;
-                if !paths.is_empty() {
-                    self.add(paths);
-                }
+                self.queue.add(paths?);
+                self.notice = None;
             }
             Message::Folder => {
                 if !ctx.run_window(|window| {

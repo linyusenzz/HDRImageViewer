@@ -81,6 +81,87 @@ fn dropped_roots_keep_input_order_for_duplicate_output_names() {
 }
 
 #[test]
+fn dropped_siblings_and_descendants_keep_filesystem_order_within_each_root() {
+    let temp = Sandbox::new();
+    let root = temp.0.join("root");
+    for name in ["z", "a"] {
+        temp.put(&format!("root/{name}/图.png"), name.as_bytes());
+        temp.put(
+            &format!("root/{name}/sub/图.png"),
+            format!("{name}-sub").as_bytes(),
+        );
+    }
+    // The release uses Directory.EnumerateFiles, without sorting siblings.
+    let siblings: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .collect();
+    let direct = temp.put("direct/图.png", b"direct");
+    let last = temp.put("other/图.png", b"last");
+    let mut queue = Queue::default();
+    let dropped = vec![
+        root,
+        direct.clone(),
+        temp.0.join("other"),
+        siblings[0].clone(),
+    ];
+    queue.add_drop(collect(dropped, || false)).unwrap();
+    let expected = [
+        direct,
+        siblings[0].join("图.png"),
+        siblings[1].join("图.png"),
+        siblings[0].join("sub/图.png"),
+        siblings[1].join("sub/图.png"),
+        last,
+    ];
+    assert_eq!(
+        queue.jobs(),
+        expected.iter().cloned().enumerate().collect::<Vec<_>>()
+    );
+    temp.execute(&mut queue, None);
+    assert_eq!(queue.counts.completed, expected.len());
+    for (index, source) in expected.iter().enumerate() {
+        let suffix = if index == 0 {
+            String::new()
+        } else {
+            format!("-{}", index + 1)
+        };
+        let output = temp.out().join(format!("图-export{suffix}.png"));
+        assert_eq!(fs::read(output).unwrap(), fs::read(source).unwrap());
+    }
+}
+
+#[test]
+fn unsupported_drop_reports_release_message_and_keeps_queue() {
+    let temp = Sandbox::new();
+    let image = temp.put("existing.png", b"existing");
+    let mut queue = Queue::default();
+    queue.add(vec![image.clone()]);
+    temp.put("folder/nested/text.txt", b"text");
+    let dropped = vec![temp.0.join("folder"), temp.put("note.md", b"note")];
+    let error = queue.add_drop(collect(dropped, || false)).unwrap_err();
+    assert_eq!(error, tr!(StatusDragDropNoSupportedFiles));
+    queue.add(Vec::new()); // Canceled file picker.
+    queue.add_drop(vec![image.clone()]).unwrap(); // Supported duplicate.
+    assert_eq!(queue.jobs(), vec![(0, image)]);
+    assert_eq!(queue.counts.pending, 1);
+}
+
+#[test]
+fn canceling_a_folder_scan_discards_partial_results() {
+    let temp = Sandbox::new();
+    let direct = temp.put("direct.png", b"direct");
+    temp.put("images/nested/图.png", b"nested");
+    let checks = Cell::new(0);
+    let paths = collect(vec![direct, temp.0.join("images")], || {
+        checks.set(checks.get() + 1);
+        checks.get() == 4
+    });
+    assert_eq!(checks.get(), 4);
+    assert!(paths.is_empty());
+}
+
+#[test]
 fn nested_folders_dedup_and_reserve_names_in_input_order() {
     let temp = Sandbox::new();
     let a = temp.put("a/图.png", b"first");

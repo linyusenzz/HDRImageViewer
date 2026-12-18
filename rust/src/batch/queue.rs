@@ -9,7 +9,7 @@ use crate::{
     renderer::{Renderer, output::ExportFormat},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -81,7 +81,18 @@ pub struct Queue {
 }
 
 impl Queue {
+    pub fn add_drop(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err(tr!(StatusDragDropNoSupportedFiles).into());
+        }
+        self.add(paths);
+        Ok(())
+    }
+
     pub fn add(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
         let mut seen: HashSet<_> = self
             .items
             .iter()
@@ -163,22 +174,23 @@ pub fn collect(paths: Vec<PathBuf>, canceled: impl Fn() -> bool) -> Vec<PathBuf>
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
     };
     let mut found = Vec::new();
-    let mut dirs = Vec::new();
+    let mut roots = Vec::new();
     for path in paths {
         if canceled() {
             return Vec::new();
         }
         if path.is_dir() {
-            dirs.push(path);
+            roots.push(path);
         } else if files::supported(&path) {
             found.push(path);
         }
     }
-    // The stack must drain each dropped root in input order. That order also
-    // decides which source gets the unsuffixed name when file names collide.
-    dirs.reverse();
+    // Match Directory.EnumerateFiles: breadth first in filesystem order,
+    // finishing each root before the next. This also determines name suffixes.
+    let mut roots = roots.into_iter();
+    let mut dirs = VecDeque::new();
     let mut seen = HashSet::new();
-    while let Some(dir) = dirs.pop() {
+    while let Some(dir) = dirs.pop_front().or_else(|| roots.next()) {
         if canceled() {
             return Vec::new();
         }
@@ -201,10 +213,13 @@ pub fn collect(paths: Vec<PathBuf>, canceled: impl Fn() -> bool) -> Vec<PathBuf>
             }
             if meta.is_dir() {
                 if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
-                    dirs.push(entry.path());
+                    dirs.push_back(entry.path());
                 }
-            } else if meta.is_file() && files::supported(&entry.path()) {
-                found.push(entry.path());
+            } else if meta.is_file() {
+                let path = entry.path();
+                if files::supported(&path) {
+                    found.push(path);
+                }
             }
         }
     }
