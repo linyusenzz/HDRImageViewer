@@ -54,6 +54,47 @@ fn jpeg_declared_movie_range_must_be_valid() {
 }
 
 #[test]
+fn jpeg_falls_back_to_signaled_microvideo_in_the_same_packet() {
+    let ftyp = atom_bytes(b"ftyp", b"isom0000");
+    // A stale container length starts one byte before the real ftyp header.
+    for (signal, offset) in [
+        ("MotionPhoto", "MicroVideoOffset"),
+        ("MicroVideo", "MotionPhotoVideoOffset"),
+    ] {
+        let attrs = format!(
+            "Camera:{signal}='1' Camera:{offset}='16'><Item:Item Item:Semantic='MotionPhoto' Item:Length='17'/></rdf:Description>"
+        );
+        let data = photo(&attrs, &ftyp);
+        let size = data.len() as u64;
+        assert_eq!(
+            jpeg(&mut Cursor::new(data), size),
+            Span::from_tail(size, 16, 0)
+        );
+    }
+    for (signal, offset) in [(0, 16), (1, 19)] {
+        let attrs = format!(
+            "Camera:MotionPhoto='{signal}' Camera:MicroVideoOffset='{offset}'><Item:Item Item:Mime='video/mp4' Item:Length='17'/></rdf:Description>"
+        );
+        let data = photo(&attrs, &ftyp);
+        assert_eq!(jpeg(&mut Cursor::new(&data), data.len() as u64), None);
+    }
+}
+
+#[test]
+fn jpeg_valid_container_precedes_a_valid_microvideo_offset() {
+    let ftyp = atom_bytes(b"ftyp", b"isom0000");
+    let data = photo(
+        "Camera:MotionPhoto='1' Camera:MicroVideoOffset='16'><Item:Item Item:Mime='video/mp4' Item:Length='16' Item:Padding='16'/></rdf:Description>",
+        &[ftyp.as_slice(), ftyp.as_slice()].concat(),
+    );
+    let size = data.len() as u64;
+    assert_eq!(
+        jpeg(&mut Cursor::new(data), size),
+        Span::from_tail(size, 16, 16)
+    );
+}
+
+#[test]
 fn heif_requires_terminal_top_level_movie() {
     let ftyp = atom_bytes(b"ftyp", b"avif0000");
     let movie = atom_bytes(b"ftyp", b"isom0000");

@@ -42,7 +42,9 @@ fn heif(input: &mut (impl Read + Seek), end: u64) -> Option<Span> {
     None
 }
 
-fn packet(data: &[u8], size: u64) -> Option<Span> {
+// LivePhotoProbe tries the container item first, then the signaled camera
+// offset from the same XMP packet if the container doesn't point at a movie.
+fn packet_ranges(data: &[u8], size: u64) -> Option<[Option<Span>; 2]> {
     let text = std::str::from_utf8(data).ok()?;
     let (begin, close) = if let Some(start) = text.find("<x:xmpmeta") {
         (start, "</x:xmpmeta>")
@@ -54,6 +56,7 @@ fn packet(data: &[u8], size: u64) -> Option<Span> {
         .find(close)
         .map_or_else(|| xml.trim_end_matches('\0'), |i| &xml[..i + close.len()]);
     let doc = roxmltree::Document::parse(xml).ok()?;
+    let mut container = None;
     let mut signaled = false;
     let mut offset = None;
     for element in doc.descendants().filter(|e| e.is_element()) {
@@ -63,7 +66,8 @@ fn packet(data: &[u8], size: u64) -> Option<Span> {
                 .find(|attr| attr.name() == name)
                 .map(|attr| attr.value().trim())
         };
-        if element.tag_name().name() == "Item"
+        if container.is_none()
+            && element.tag_name().name() == "Item"
             && (attribute("Semantic").is_some_and(|v| {
                 v.eq_ignore_ascii_case("MotionPhoto") || v.eq_ignore_ascii_case("MotionPhotoVideo")
             }) || attribute("Mime")
@@ -74,7 +78,7 @@ fn packet(data: &[u8], size: u64) -> Option<Span> {
             && let Ok(pad) = attribute("Padding").unwrap_or("0").parse::<u64>()
             && let Some(span) = Span::from_tail(size, len, pad)
         {
-            return Some(span);
+            container = Some(span);
         }
         for a in element.attributes() {
             match a.name() {
@@ -88,11 +92,10 @@ fn packet(data: &[u8], size: u64) -> Option<Span> {
             }
         }
     }
-    if signaled {
-        Span::from_tail(size, offset?, 0)
-    } else {
-        None
-    }
+    let camera = offset
+        .filter(|_| signaled)
+        .and_then(|len| Span::from_tail(size, len, 0));
+    (container.is_some() || camera.is_some()).then_some([container, camera])
 }
 
 fn jpeg(input: &mut (impl Read + Seek), size: u64) -> Option<Span> {
@@ -129,10 +132,12 @@ fn jpeg(input: &mut (impl Read + Seek), size: u64) -> Option<Span> {
         }
         data.resize(n as usize, 0);
         input.read_exact(&mut data).ok()?;
-        if let Some(span) = packet(&data, size) {
+        if let Some(ranges) = packet_ranges(&data, size) {
             let resume = input.stream_position().ok()?;
-            if span.start >= resume && looks_like_movie(input, span) {
-                return Some(span);
+            for span in ranges.into_iter().flatten() {
+                if span.start >= resume && looks_like_movie(input, span) {
+                    return Some(span);
+                }
             }
             input.seek(SeekFrom::Start(resume)).ok()?;
         }

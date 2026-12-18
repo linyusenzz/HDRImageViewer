@@ -17,14 +17,28 @@ function Write-MotionSamples([string]$dir) {
     if ($LASTEXITCODE) { throw 'Cannot synthesize green motion clip' }
     $movie=[IO.File]::ReadAllBytes((Join-Path $dir '01.mp4'))
     $photo=[IO.File]::ReadAllBytes((Join-Path $dir '01.jpg'))
-    $xmp=[Text.Encoding]::UTF8.GetBytes("http://ns.adobe.com/xap/1.0/`0<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:Camera='http://ns.google.com/photos/1.0/camera/'><rdf:Description Camera:MotionPhoto='1' Camera:MicroVideoOffset='$($movie.Length)'/></rdf:RDF></x:xmpmeta>")
-    $size=$xmp.Length+2
-    $jpeg=[byte[]](255,216,255,225,($size -shr 8),($size -band 255))+$xmp+$photo[2..($photo.Length-1)]+$movie
-    [IO.File]::WriteAllBytes((Join-Path $dir '02.jpg'),$jpeg)
+    # In 05.jpg the stale item points one byte before the MP4 ftyp box.
+    # Both JPEGs carry a valid camera offset in that same APP1 packet.
+    $staleDirectory = @"
+<Container:Directory xmlns:Container="http://ns.google.com/photos/1.0/container/"
+                     xmlns:Item="http://ns.google.com/photos/1.0/container/item/">
+  <rdf:Seq>
+    <rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/></rdf:li>
+    <rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="MotionPhoto" Item:Mime="video/mp4" Item:Length="$($movie.Length + 1)"/></rdf:li>
+  </rdf:Seq>
+</Container:Directory>
+"@
+    foreach ($name in '02.jpg','05.jpg') {
+        $directory = if ($name -eq '05.jpg') { $staleDirectory } else { '' }
+        $xmp=[Text.Encoding]::UTF8.GetBytes("http://ns.adobe.com/xap/1.0/`0<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' xmlns:Camera='http://ns.google.com/photos/1.0/camera/'><rdf:Description Camera:MotionPhoto='1' Camera:MicroVideoOffset='$($movie.Length)'>$directory</rdf:Description></rdf:RDF></x:xmpmeta>")
+        $size=$xmp.Length+2
+        $jpeg=[byte[]](255,216,255,225,($size -shr 8),($size -band 255))+$xmp+$photo[2..($photo.Length-1)]+$movie
+        [IO.File]::WriteAllBytes((Join-Path $dir $name),$jpeg)
+    }
     [IO.File]::WriteAllBytes((Join-Path $dir '03.jpg'),$photo)
     [IO.File]::WriteAllBytes((Join-Path $dir '04.jpg'),$photo)
     [IO.File]::WriteAllText((Join-Path $dir '04.mov'),'invalid movie')
-    $heif=Join-Path $dir '05.avif'
+    $heif=Join-Path $dir '06.avif'
     & ffmpeg -nostdin -v error -n -f lavfi -i 'color=c=red:s=640x320,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc' -frames:v 1 -c:v libaom-av1 -still-picture 1 -cpu-used 8 -pix_fmt yuv420p10le -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc $heif
     if ($LASTEXITCODE) { throw 'Cannot synthesize HDR AVIF' }
     $size=[BitConverter]::GetBytes([int]($movie.Length+8))
@@ -86,6 +100,16 @@ try {
     Assert-VisibleFrame $false
 
     Send-CanvasKey '27'
+    Assert-ViewerText 'ViewerFileName Text "05.jpg"'
+    Assert-ViewerText 'Motion Photo · JPEG'
+    $length = (Get-Item -LiteralPath (Join-Path $root '01.mp4')).Length
+    Assert-ViewerText "内嵌视频，$length 字节"
+    Assert-VisibleFrame $false
+    Send-CanvasKey '20'
+    Assert-VisibleFrame $true
+    Write-Output 'Verified same-packet camera offset fallback after invalid container range'
+
+    Send-CanvasKey '27'
     Assert-ViewerText 'Motion Photo · mpvd'
     Assert-ViewerText 'PQ'
     Assert-VisibleFrame $false
@@ -104,7 +128,7 @@ try {
 } finally {
     $env:HDR_VIEWER_SETTINGS_DIR = $oldSettings
     Close-TestViewer
-    foreach ($name in '01.jpg','01.mp4','02.jpg','03.jpg','04.jpg','04.mov','05.avif','viewer.ini') {
+    foreach ($name in '01.jpg','01.mp4','02.jpg','03.jpg','04.jpg','04.mov','05.jpg','06.avif','viewer.ini') {
         $file = Join-Path $root $name
         if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
     }
