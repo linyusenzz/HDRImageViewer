@@ -62,7 +62,9 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 
 选择「裁剪」后，拖动选区或八个手柄调整裁剪框。输出选项按原图支持的能力提供 SDR 预览、保留原增益图、转为 Ultra HDR 和单层 HDR 转换。单层 HDR 默认使用 PQ，选择 HLG 后可以调峰值。EXR、浮点 TIFF 和 JPEG XR 使用线性输出。选择「完成」后指定另存位置，按 Esc 取消，原图不变。
 
-窄窗口下裁剪控件显示在图片下方。可以在面板内滚动查看选区尺寸、坐标、重置和全选。调整窗口时保留原图像素坐标。裁剪期间底栏显示文件位置和适应窗口的缩放比例，可继续翻图，暂时停用缩放和全屏。裁剪中按 Ctrl+O 或 Delete 可以打开文件选择器或删除确认框，取消后保留选区。B 和 Alt+Enter 会改变退出裁剪后胶片栏和信息栏的显示偏好。
+窄窗口下裁剪控件显示在图片下方。可以在面板内滚动查看选区尺寸、坐标、重置和全选。裁剪时可继续翻图、调整缩放或按 F11 切换全屏。框在预览区的位置保持不变，尺寸和坐标按当前画面换算为原图像素。「重置」根据可见图像重新居中，「全选」包含画面以外的像素。全屏裁剪时底栏保持可用，按一次 Esc 退出裁剪，再按一次退出全屏。裁剪中按 Ctrl+O 或 Delete 可以打开文件选择器或删除确认框，取消后保留选区。B 和 Alt+Enter 会改变退出裁剪后胶片栏和信息栏的显示偏好。
+
+选择「SDR 预览」裁剪 JPEG、PNG、GIF 或 BMP 时，后台通过 Windows 图像解码器按原图方向和色彩配置读取选区，保留 DPI。这与正式版的保存行为一致。HDR 图片的 SDR 裁剪与屏幕显示可能有色调差异。详见[裁剪与导出对照](PARITY.md#裁剪时的缩放全屏和导出)。
 
 按 **I** 显示或隐藏信息栏，打开图片后也可以用 **Alt+Enter**。选择「详情」可查文件、解码器、HDR 信号、拍摄参数及显示设置。拍摄参数按需读取，受系统安装的元数据组件影响。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
 
@@ -90,7 +92,7 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息，保留 16 位样本，浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
 5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
 6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。[备用色域字段省略时](PARITY.md#jpeg-xl-增益图的备用色域)保留增益图并沿用正式版的 Display P3 默认值。同时支持[独立压缩的备用 ICC](PARITY.md#独立压缩的备用-icc)，按文件声明的色域重建。Radiance RGBE / XYZE 由 Rust 解码。
-7. 优先预加载翻图方向的近邻。若在同一相册内跳出预加载范围，仍可在缓存预算内复用上一张图的纹理（最大 128 MiB）。这张图不会加入后台读取队列。跨过多张图片时先显示目标图，停留 500 毫秒后再补周围的图与缺失的缩略图。普通相邻翻图不等待。默认前后各 5 张，可关闭或设为每侧 1 至 12 张。缓存按路径、文件大小和修改时间校验。默认跳过脱机和标有按需下载属性的条目，关闭「避免下载云端文件」后，后台预加载和胶片栏可能触发文件下载。相邻和最近查看的纹理预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
+7. 优先预加载翻图方向的近邻。若在同一相册内跳出预加载范围，仍可在缓存预算内复用上一张图的纹理（最大 128 MiB）。这张图不会加入后台读取队列。跨过多张图片时先显示目标图，停留 500 毫秒后再补周围的图与缺失的缩略图。普通相邻翻图不等待。默认前后各 5 张，可关闭或设为每侧 1 至 12 张。缓存按路径、文件大小和修改时间校验。普通文件还会在文件系统支持时核对卷标识、文件 ID 和更改时间，防止原图被同长度、同修改时间的文件替换后仍然导出。占位文件和重解析点跳过这项额外检查。默认跳过脱机和标有按需下载属性的条目，关闭「避免下载云端文件」后，后台预加载和胶片栏可能触发文件下载。相邻和最近查看的纹理预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
 8. 文件夹索引监听变化通知，在不支持通知的目录中短暂缓存结果。胶片栏只创建可见范围附近的控件，用解码缓冲生成小预览，按需加载其他本地文件。WIC 支持先缩放再取像素，部分原生格式仍需整图解码。启用默认保护时，对云端占位文件只查询系统缩略图缓存，主动打开图片可能触发下载。
 9. 单张、裁剪和批量导出共用 GPU 转换。JPEG XL 在进程内送入 libjxl。AVIF 和 HEIC 在着色器里将 BT.2020 转为 10 位全范围 YUV，计算场景亮度统计，分别交给 libavif 和 libheif。JPEG XR 使用系统 WIC 编码器。增益图导出则将线性 BT.2100 半精度数据送入 libultrahdr。以上路径均不需要外部编码程序或临时 PNG。
 10. WIC 高位深和 JPEG XL 路径可在同一窗口内复用一块 16 位 CPU 缓冲，最大 128 MiB。只有纹理上传成功后才归还缓冲，空闲约 2 秒后释放。
@@ -139,6 +141,7 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 .\rust\test-activation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50 -Shortcuts
+.\rust\test-crop-zoom.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-settings.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-save-dialog.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -196,6 +199,8 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 [复制图片对照](bench/ClipboardReference.cs.txt)直接调用正式版的 WIC 编码方法，将返回的 PNG 和 Rust 复制数据包中的位图逐字节比较。使用普通 SDR 图片，例如 `.\rust\compare.ps1 -ClipboardImages @('.\a.jpg','.\b.png')`。样本副本和参考输出写入 `rust/target/clipboard-*`，不会写入系统剪贴板。
 
 ### 本机对照结果
+
+[预览包 ccf13a10 的桌面实测](PARITY.md#裁剪缩放更新后的桌面实测)记录 211 项 Release 测试、[裁剪缩放和全屏对照](PARITY.md#裁剪时的缩放全屏和导出)，以及四图组和全景图的可见延迟、内存和显存。
 
 [预览包 93a68c19 的桌面实测](PARITY.md#复制和裁剪快捷键更新后的桌面实测)包含 202 项 Release 测试、223 项界面检查、[复制图片和裁剪快捷键对照](PARITY.md#复制图片和裁剪快捷键)、两组 PQ PNG 的性能与内存。
 
