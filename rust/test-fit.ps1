@@ -52,6 +52,27 @@ function Test-FullResolutionExport([string]$Path) {
 
 try {
     $env:HDR_VIEWER_SETTINGS_DIR = Join-Path $root 'prefs'
+    # Leave the striped image immediately, before the normal idle trim.
+    # Its name and stamp remain visible, but the decoder cannot reopen it.
+    # Both the fit and centred 100% frames must still be available.
+    Start-TestViewer $source
+    Assert-ViewerText 'ViewerFileName Text "1.png"'
+    $fit = [ViewerProbe]::FitPixel($process)
+    Invoke-ViewerInput invoke NextImageButton
+    $null = [ViewerProbe]::Wait($process,$true,[Diagnostics.Stopwatch]::GetTimestamp())
+    $locked = [IO.File]::Open($source,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+    try {
+        Invoke-ViewerInput invoke PreviousImageButton
+        Assert-ViewerText 'ViewerFileName Text "1.png"'
+        if ([ViewerProbe]::FitPixel($process) -ne $fit) { throw 'Cached fit pixel changed' }
+        if ([ViewerProbe]::HasDetail($process)) { throw 'Expected downsampled stripes at fit' }
+        Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
+        Assert-ViewerText '缩放 100%'
+        if (![ViewerProbe]::HasDetail($process)) { throw 'No 100% stripe detail without disk access' }
+        Write-Output 'Verified immediate return and centred 100% detail without reopening the original'
+    } finally { $locked.Dispose() }
+    Close-TestViewer
+
     Start-TestViewer $source
     Assert-ViewerText 'FolderPositionText Text "1 / 2"'
     Assert-ViewerText '16 bit · PQ'

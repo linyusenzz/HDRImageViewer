@@ -53,6 +53,25 @@ public static class ViewerProbe
     public static double WaitDetail(Process process, long start)
         => Wait(process, false, start, true);
 
+    public static uint FitPixel(Process process)
+    {
+        var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
+        var dc = GetDC(IntPtr.Zero);
+        try
+        {
+            if (process.HasExited || !GetWindowRect(process.MainWindowHandle, out Rect r))
+                throw new Exception("Cannot locate test viewer");
+            int x = r.Left + (r.Right - r.Left) * 3 / 8;
+            int y = (r.Top + r.Bottom) / 2 - (r.Bottom - r.Top) / 40;
+            GetWindowThreadProcessId(WindowFromPoint(((long)y << 32) | (uint)x), out int owner);
+            if (owner != process.Id) throw new Exception("Fit sample obscured");
+            uint color = GetPixel(dc, x, y);
+            if (color == uint.MaxValue) throw new Exception("Cannot read fit sample");
+            return color;
+        }
+        finally { ReleaseDC(IntPtr.Zero, dc); SetThreadDpiAwarenessContext(old); }
+    }
+
     public static void CheckGreen(Process process, int x, int y)
     {
         var old = SetThreadDpiAwarenessContext((IntPtr)(-4));
