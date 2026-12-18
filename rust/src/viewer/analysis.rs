@@ -81,6 +81,10 @@ pub enum Update {
 }
 
 impl Tools {
+    fn analyzing(&self) -> bool {
+        self.timer.is_some() || self.job.is_some()
+    }
+
     fn set_layers(&mut self, layers: Layers) {
         if layers == self.layers {
             return;
@@ -319,6 +323,7 @@ impl Viewer {
                 t.dirty = true;
             }
             Update::Capture(v) if t.version == v => {
+                t.timer = None;
                 t.opening = false;
                 let Some(r) = self.renderer.as_ref() else {
                     return Ok(());
@@ -347,6 +352,7 @@ impl Viewer {
                 }
             }
             Update::Poll(v) if t.version == v => {
+                t.timer = None;
                 let (Some(r), Some(request)) = (&self.renderer, &t.pending) else {
                     return Ok(());
                 };
@@ -564,7 +570,7 @@ impl Viewer {
                 .automation_id("GamutComparisonToggle")
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .automation_name(tr!(GamutComparisonLabel_Text))
-                .is_enabled(self.has_gain)
+                .is_enabled(self.has_gain && !self.tools.analyzing())
                 .is_checked(self.tools.comparing)
                 .content(
                     TextBlock::new()
@@ -581,6 +587,7 @@ impl Viewer {
                 FocusKind::Adjust,
                 ComboBox::new()
                     .automation_id("GamutDarkFilter")
+                    .is_enabled(!self.tools.analyzing())
                     .header(tr!(GamutDarkFilter_Header))
                     .automation_name(format!(
                         "{} · {}",
@@ -630,19 +637,18 @@ impl Viewer {
         );
     }
 
-    fn comparison_view(&self, ctx: &ViewContext<Self>, pair: &GamutPair, items: &mut Vec<View>) {
+    fn comparison_legend(&self, ctx: &ViewContext<Self>) -> View {
         let layers = self.tools.layers;
-        items.push(self.xy_plot(pair.bitmap.clone(), true));
         let [sdr, hdr, overlap] = layers.colors();
-        let label = |[r, g, b]: [u8; 3], name: &'static str| {
+        let label = |[r, g, b]: [u8; 3], name: &'static str, spacing| {
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
-                .spacing(5.)
+                .spacing(spacing)
                 .vertical_alignment(VerticalAlignment::Center)
                 .children((
                     Ellipse::new()
-                        .width(9.)
-                        .height(9.)
+                        .width(8.)
+                        .height(8.)
                         .fill(Color::argb(255, r, g, b)),
                     TextBlock::new()
                         .text(name)
@@ -651,36 +657,36 @@ impl Viewer {
                 ))
         };
         let source = |i: usize, id: &'static str, name: &'static str, color| {
+            let (description, tip) = if i == 0 {
+                ("SDR Base", "SDR Base")
+            } else {
+                ("HDR Alternate Image", "HDR · Alternate Image")
+            };
             ToggleButton::new()
                 .grid_column(i as i32)
                 .min_width(0.)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .automation_id(id)
-                .automation_name(name)
+                .automation_name(description)
                 .is_checked(layers.sources[i])
-                .content(label(color, name))
+                .content(label(color, name, 8.))
                 .on_is_checked_changed(ctx.callback(move |v: Option<bool>| {
                     let mut changed = layers;
                     changed.sources[i] = v.unwrap_or(false);
                     Message::Tools(Update::Layers(changed))
                 }))
+                .tooltip(tip)
         };
-        items.push(
-            Grid::new()
-                .columns([GridLength::STAR; 3])
-                .column_spacing(6.)
-                .children((
-                    source(0, "GamutSdrLayerToggle", "SDR", sdr),
-                    source(1, "GamutAlternateLayerToggle", "HDR", hdr),
-                    label(overlap, tr!(GamutComparisonOverlap_Text)).grid_column(2),
-                ))
-                .into(),
-        );
-        self.gamut_boundaries(ctx, items);
-        let sdr = pair.sdr.counts(layers.filter);
-        let hdr = pair.hdr.counts(layers.filter);
-        let summary = format!("SDR: {}\nHDR: {}", classification(sdr), classification(hdr));
-        items.push(caption(summary).automation_id("GamutSummaryText").into());
+        Grid::new()
+            .automation_id("GamutComparisonLegend")
+            .columns([GridLength::STAR, GridLength::STAR, GridLength::Auto])
+            .column_spacing(8.)
+            .children((
+                source(0, "GamutSdrLayerToggle", "SDR", sdr),
+                source(1, "GamutAlternateLayerToggle", "HDR", hdr),
+                label(overlap, tr!(GamutComparisonOverlap_Text), 4.).grid_column(2),
+            ))
+            .into()
     }
     fn gamut_boundaries(&self, ctx: &ViewContext<Self>, items: &mut Vec<View>) {
         let layers = self.tools.layers;
@@ -733,18 +739,33 @@ impl Viewer {
     fn gamut_view(&self, ctx: &ViewContext<Self>, items: &mut Vec<View>) {
         let t = &self.tools;
         let layers = t.layers;
-        let (bitmap, summary) = if let Some(snapshot) = &t.snapshot {
-            (
-                snapshot.gamut.clone(),
-                classification(snapshot.distribution.counts(layers.filter)),
-            )
+        let (bitmap, summary) = if t.comparing {
+            t.pair.as_ref().map(|pair| {
+                let sdr = classification(pair.sdr.counts(layers.filter));
+                let hdr = classification(pair.hdr.counts(layers.filter));
+                (pair.bitmap.clone(), format!("SDR: {sdr}\nHDR: {hdr}"))
+            })
         } else {
+            t.snapshot.as_ref().map(|snapshot| {
+                (
+                    snapshot.gamut.clone(),
+                    classification(snapshot.distribution.counts(layers.filter)),
+                )
+            })
+        }
+        .unwrap_or_else(|| {
             (
                 t.empty_gamut.get_or_init(|| layers.empty_plot()).clone(),
                 self.analysis_status().into(),
             )
-        };
-        items.push(self.xy_plot(bitmap, false));
+        });
+        items.push(self.xy_plot(bitmap, t.comparing));
+        // Show the legend as soon as comparison is selected, including while
+        // the two captures are in flight. Inserting it only after readback
+        // would replace the following positional controls and their flyouts.
+        if t.comparing {
+            items.push(self.comparison_legend(ctx));
+        }
         self.gamut_boundaries(ctx, items);
         items.push(caption(summary).automation_id("GamutSummaryText").into());
         if t.comparing {
@@ -845,6 +866,7 @@ impl Viewer {
                         },
                     )
                     .grid_column(1)
+                    .is_enabled(!t.analyzing())
                     .on_click(ctx.callback(|()| Message::Tools(Update::Refresh)))
                     .tooltip(if gamut {
                         tr!(GamutRefreshToolTip)
@@ -855,11 +877,7 @@ impl Viewer {
         )];
         if gamut {
             self.gamut_options(ctx, &mut items);
-            if let Some(pair) = &t.pair {
-                self.comparison_view(ctx, pair, &mut items);
-            } else {
-                self.gamut_view(ctx, &mut items);
-            }
+            self.gamut_view(ctx, &mut items);
             items.push(self.gamut_about());
             return items;
         }

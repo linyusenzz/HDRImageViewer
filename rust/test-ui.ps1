@@ -123,10 +123,10 @@ try {
     Invoke-ViewerInput send-keys --via send-input 'ESC'
     Assert-ViewerText 'GamutAboutDescriptionText' -Absent
     Invoke-ViewerInput invoke GamutSdrLayerToggle
-    Assert-ViewerText 'GamutSdrLayerToggle Button "SDR" [off]'
+    Assert-ViewerText 'GamutSdrLayerToggle Button "SDR Base" [off]'
     Invoke-ViewerInput invoke GamutSdrLayerToggle
     Invoke-ViewerInput invoke GamutAlternateLayerToggle
-    Assert-ViewerText 'GamutAlternateLayerToggle Button "HDR" [off]'
+    Assert-ViewerText 'GamutAlternateLayerToggle Button "HDR Alternate Image" [off]'
     Invoke-ViewerInput invoke GamutAlternateLayerToggle
     Invoke-ViewerInput invoke GamutComparisonToggle
     Assert-ViewerText 'ChromaticitySampleText'
