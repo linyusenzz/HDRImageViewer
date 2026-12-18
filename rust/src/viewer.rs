@@ -93,6 +93,8 @@ pub enum Action {
 
 pub enum Message {
     Shortcut(Action, Arc<AtomicBool>),
+    ZoomSliderStep(i32),
+    PeakSliderStep(i32),
     Live(u64, live::Update),
     Preference(pages::Change),
     Restart,
@@ -104,6 +106,7 @@ pub enum Message {
     WindowEvent(display::WindowEvent),
     DiagnosticsExpanded(bool),
     ExifExpanded(bool),
+    DetailExpanded(&'static str, bool),
     Exif(Key, String),
     Wheel(i32, bool, windows::Foundation::Point),
     Display(Option<Display>),
@@ -173,6 +176,7 @@ pub struct Viewer {
     hdr: bool,
     apple: bool,
     diagnostics_open: bool,
+    detail_expanded: std::collections::BTreeMap<&'static str, bool>,
     status: String,
     format: String,
     decoder: String,
@@ -206,6 +210,33 @@ impl Viewer {
                 false // let the focused control handle its own editing keys
             }))
             .content(control)
+    }
+
+    // Reactor exposes Slider.StepFrequency (pointer snapping), but not
+    // RangeBase.SmallChange. Keep the release's ten-unit arrow increments
+    // independent of snapping, and let WinUI handle Home/End and paging.
+    fn stepped_slider(
+        &self,
+        ctx: &ViewContext<Self>,
+        step: fn(i32) -> Message,
+        slider: Slider,
+    ) -> Border {
+        let sender = ctx.sender();
+        self.shortcut_scope(
+            FocusKind::Adjust,
+            Border::new()
+                .on_preview_key_down(RoutedCallback::new(move |key: KeyEventInfo| {
+                    if key.modifiers.contains(InputModifiers::ALT) {
+                        return false;
+                    }
+                    match key.key {
+                        VirtualKey::LEFT | VirtualKey::DOWN => sender.send(step(-10)),
+                        VirtualKey::RIGHT | VirtualKey::UP => sender.send(step(10)),
+                        _ => false,
+                    }
+                }))
+                .content(slider),
+        )
     }
 
     fn draw(&mut self) -> Result<(), String> {
@@ -512,6 +543,21 @@ impl Viewer {
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match message {
+            // Read the current value on dispatch so key repeats accumulate.
+            Message::ZoomSliderStep(delta) => {
+                let percent = self.zoom_percent().clamp(1., 800.);
+                let next = (percent + delta as f64).clamp(1., 800.);
+                if next != percent {
+                    self.change_zoom(Action::Scale(Zoom::Pixels(next as f32 / 100.)))?;
+                }
+            }
+            Message::PeakSliderStep(delta) => {
+                let peak = self.controls.target();
+                let next = (peak + delta as f32).clamp(100., 4000.);
+                if next != peak {
+                    return self.handle(Message::Action(Action::Target(Some(next))), ctx);
+                }
+            }
             Message::Shortcut(action, allowed) => {
                 if allowed.load(Ordering::Relaxed) && !self.file_actions.modal() {
                     return self.handle(Message::Action(action), ctx);
@@ -644,6 +690,9 @@ impl Viewer {
             }
             Message::DiagnosticsExpanded(open) => self.diagnostics_open = open,
             Message::ExifExpanded(open) => self.exif_open = open,
+            Message::DetailExpanded(id, open) => {
+                self.detail_expanded.insert(id, open);
+            }
             Message::Exif(key, text) => {
                 if self.current.as_ref() == Some(&key) {
                     self.exif = Some(text);
@@ -1340,6 +1389,7 @@ impl Component for Viewer {
             }))
             .element_ref(&self.canvas)
             .is_tab_stop(viewing)
+            .opacity(if viewing { 1. } else { 0. })
             .is_hit_test_visible(viewing)
             .focus_on_pointer_release(true)
             .automation_name(tr!(ViewerArea))

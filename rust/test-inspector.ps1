@@ -139,6 +139,64 @@ function Compare-EmptyAnalysis {
     Close-TestViewer
 }
 
+function Compare-DetailGroups {
+    # Switch tabs with different combinations so a single shared flag cannot pass.
+    $file = 'FileExpander Button "文件"'
+    $hdr = 'HdrInfoExpander Button "HDR 信息"'
+    $display = 'DisplayModeExpander Button "显示模式"'
+    $initial = @("$file [expanded]", "$hdr [expanded]", "$display [expanded]", 'SdrWhiteOverrideToggle')
+    Confirm-Details $initial
+    Invoke-ViewerInput send-keys --target FileExpander --via send-input 'SPACE'
+    Invoke-ViewerInput send-keys --target DisplayModeExpander --via send-input 'SPACE'
+    $collapsed = @("$file [collapsed]", "$hdr [expanded]", "$display [collapsed]")
+    Confirm-Details $collapsed
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    Confirm-Details @('AnalysisSummary')
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Confirm-Details $collapsed
+
+    Invoke-ViewerInput send-keys --target HdrInfoExpander --via send-input 'SPACE'
+    Invoke-ViewerInput send-keys --target FileExpander --via send-input 'SPACE'
+    Invoke-ViewerInput send-keys --target DisplayModeExpander --via send-input 'SPACE'
+    $hdrOnly = @("$file [expanded]", "$hdr [collapsed]", "$display [expanded]", 'SdrWhiteOverrideToggle')
+    Confirm-Details $hdrOnly
+    Invoke-ViewerInput invoke InspectorGamutTab
+    Confirm-Details @('GamutSummaryText')
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Confirm-Details $hdrOnly
+    Invoke-ViewerInput send-keys --target HdrInfoExpander --via send-input 'SPACE'
+    Confirm-Details $initial
+}
+
+function Compare-SliderSteps {
+    # WinApp's text dump omits slider values. Read the live RangeValue after
+    # each key rather than relying on toolkit-reported SmallChange metadata.
+    Add-Type -AssemblyName UIAutomationClient
+    $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+    foreach ($id in 'ZoomSlider','SdrWhiteSlider','HdrGainSlider') {
+        $start = @{ ZoomSlider = 100; SdrWhiteSlider = 203; HdrGainSlider = 1000 }[$id]
+        $step = if ($id -eq 'SdrWhiteSlider') { 1 } else { 10 }
+        Invoke-ViewerInput set-value $id $start
+        $condition = [Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::AutomationIdProperty, $id)
+        foreach ($key in 'initial','RIGHT','LEFT','UP','DOWN') {
+            if ($key -ne 'initial') {
+                Invoke-ViewerInput send-keys --target $id --via send-input $key
+            }
+            $expected = if ($key -in 'RIGHT','UP') { $start + $step } else { $start }
+            $deadline = [datetime]::UtcNow.AddSeconds(3)
+            do {
+                Start-Sleep -Milliseconds 80
+                $slider = $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
+                $value = $slider.GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern).Current.Value
+                if ([math]::Abs($value - $expected) -lt 0.001) { break }
+                if ([datetime]::UtcNow -ge $deadline) { throw "$build $id $key expected $expected, got $value" }
+            } while ($true)
+        }
+        Write-Output "Verified $build $id horizontal and vertical arrow step $step"
+    }
+}
+
 function Compare-FitAnalysis {
     Invoke-ViewerInput invoke InspectorAnalysisTab
     foreach ($width in 1024,1026,1028,1030,1032,1034,1036,1038,1040,1042,1044,1046) {
@@ -185,6 +243,7 @@ try {
         $process.Refresh()
         if (![ProbeSize]::Resize($process.MainWindowHandle,1030,912)) { throw 'Failed to resize viewer' }
         Start-Sleep -Milliseconds 500
+        Compare-DetailGroups
         if ($Official) {
             Compare-PixelSamples
             Compare-FitAnalysis
@@ -203,6 +262,7 @@ try {
         Start-Sleep -Milliseconds 300
         Invoke-ViewerInput invoke '手动覆盖' --type ListItem
         Confirm-Details @('HdrGainSlider','HdrGainValueText','档)','ResetHdrGainToDisplayPeakButton')
+        Compare-SliderSteps
         Invoke-ViewerInput invoke ResetHdrGainToDisplayPeakButton
         Invoke-ViewerInput invoke SdrWhiteOverrideToggle
         Confirm-Details @('绝对 203 nits','HdrGainSlider') @('SdrWhiteSlider')

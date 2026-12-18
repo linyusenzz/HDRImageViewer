@@ -100,7 +100,10 @@ pub(super) fn icon(glyph: &'static str, label: &'static str, id: &'static str) -
                 .font_size(
                     if matches!(
                         id,
-                        "PreviousImageButton" | "NextImageButton" | "CloseInspectorButton"
+                        "PreviousImageButton"
+                            | "NextImageButton"
+                            | "CloseInspectorButton"
+                            | "SettingsBackButton"
                     ) {
                         12.
                     } else {

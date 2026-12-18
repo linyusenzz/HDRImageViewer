@@ -300,7 +300,9 @@ impl Viewer {
                         Color::argb(255, 145, 231, 255)
                     }),
             ));
-        let group = |label: &'static str, id: &'static str, expanded, children: Vec<View>| {
+        // The release hides the details panel when changing tabs. We rebuild
+        // it, so restore each group's state by its stable, untranslated ID.
+        let group = |label: &'static str, id: &'static str, children: Vec<View>| {
             View::from(
                 Expander::new()
                     .header(label)
@@ -317,7 +319,10 @@ impl Viewer {
                             HorizontalAlignment::Stretch
                         },
                     )
-                    .is_expanded(expanded)
+                    .is_expanded(self.detail_expanded.get(id).copied().unwrap_or(true))
+                    .on_is_expanded_changed(
+                        ctx.callback(move |open| Message::DetailExpanded(id, open)),
+                    )
                     .content(
                         StackPanel::new()
                             .spacing(if id == "DisplayModeExpander" { 12. } else { 8. })
@@ -330,7 +335,6 @@ impl Viewer {
             group(
                 tr!(InspectorSectionFile_Header),
                 "FileExpander",
-                true,
                 vec![
                     self.selectable_text(
                         TextBlock::new()
@@ -364,14 +368,11 @@ impl Viewer {
             group(
                 tr!(InspectorSectionHdrInfoHeader),
                 "HdrInfoExpander",
-                true,
-                {
-                    vec![
-                        self.field(tr!(InspectorLabelType_Text), kind),
-                        self.field(tr!(InspectorLabelCurve_Text), &curve),
-                        self.field(tr!(InspectorLabelColor_Text), &color),
-                    ]
-                },
+                vec![
+                    self.field(tr!(InspectorLabelType_Text), kind),
+                    self.field(tr!(InspectorLabelCurve_Text), &curve),
+                    self.field(tr!(InspectorLabelColor_Text), &color),
+                ],
             ),
         ];
         if let Some(clip) = &self.live.clip {
@@ -390,7 +391,7 @@ impl Viewer {
             if let Some(path) = self.renderer.as_ref().and_then(Renderer::video_surface) {
                 info.push(caption(path).automation_id("CompanionVideoOutput").into());
             }
-            details.push(group(tr!(Photo), "CompanionVideoExpander", true, info));
+            details.push(group(tr!(Photo), "CompanionVideoExpander", info));
         }
         let mut items = vec![View::from(
             self.shortcut_scope(
@@ -526,8 +527,9 @@ impl Viewer {
                             Grid::new()
                                 .columns([GridLength::STAR, GridLength::Auto])
                                 .children((
-                                    self.shortcut_scope(
-                                        FocusKind::Adjust,
+                                    self.stepped_slider(
+                                        ctx,
+                                        Message::PeakSliderStep,
                                         Slider::new()
                                             .automation_id("HdrGainSlider")
                                             .min_width(90.)
@@ -572,7 +574,6 @@ impl Viewer {
         details.push(group(
             tr!(InspectorSectionDisplayMode_Header),
             "DisplayModeExpander",
-            true,
             std::mem::take(&mut items),
         ));
         details.push(self.diagnostics(ctx));
@@ -656,7 +657,6 @@ impl Viewer {
         details.push(group(
             tr!(DisplaySettings),
             "DisplaySettingsExpander",
-            true,
             items,
         ));
         details

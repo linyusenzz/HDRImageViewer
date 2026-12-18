@@ -139,9 +139,9 @@ impl Viewer {
         self.draw()
     }
 
-    pub(super) fn zoom_controls(&self, ctx: &ViewContext<Self>) -> StackPanel {
+    pub(super) fn zoom_percent(&self) -> f64 {
         let scale = self.magnification.scale(self.scales());
-        let percentage = if self.magnification == Zoom::Fit {
+        if self.magnification == Zoom::Fit {
             self.renderer
                 .as_ref()
                 .and_then(Renderer::fit_scale)
@@ -149,7 +149,11 @@ impl Viewer {
                 * 100.
         } else {
             (scale * 100.) as f64
-        };
+        }
+    }
+
+    pub(super) fn zoom_controls(&self, ctx: &ViewContext<Self>) -> StackPanel {
+        let percentage = self.zoom_percent();
         let loaded = self.current.is_some();
         let interactive = loaded && self.crop.is_none();
         let label = if !loaded {
@@ -219,8 +223,9 @@ impl Viewer {
         }
         if width >= 760. {
             tools.push(
-                self.shortcut_scope(
-                    FocusKind::Adjust,
+                self.stepped_slider(
+                    ctx,
+                    Message::ZoomSliderStep,
                     Slider::new()
                         .is_enabled(interactive)
                         .width(140.)

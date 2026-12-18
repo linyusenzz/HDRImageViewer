@@ -145,14 +145,19 @@ impl Viewer {
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
-                    .spacing(12.)
+                    .margin(Thickness::new(-8., 0., 0., 0.))
+                    .spacing(8.)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         chrome::icon("\u{e72b}", tr!(Back), "SettingsBackButton")
                             .on_click(ctx.callback(|()| Message::Action(Action::Page(Page::Image))))
                             .tooltip(tr!(BackShortcut)),
                         TextBlock::new()
-                            .text(tr!(AppTitle))
+                            .text(if self.chrome.width >= 480. {
+                                tr!(AppTitle)
+                            } else {
+                                ""
+                            })
                             .font_size(12.)
                             .vertical_alignment(VerticalAlignment::Center),
                     )),
@@ -161,6 +166,9 @@ impl Viewer {
 
     pub(super) fn page_view(&self, ctx: &ViewContext<Self>) -> View {
         let wide = self.chrome.width >= 720.;
+        // SettingsCard places controls beside the description before the
+        // page itself switches to the wider 32 DIP margins.
+        let inline = self.chrome.width >= 508.;
         let padding = if self.page == Page::About {
             Thickness::xy(24., 16.)
         } else if wide {
@@ -223,15 +231,15 @@ impl Viewer {
                 let mut children = vec![
                     View::from(
                         FontIcon::new()
-                            .glyph(glyph)
+                            .foreground(ThemeBrush::PrimaryText)
                             .font_size(20.)
                             .width(24.)
+                            .glyph(glyph)
                             .vertical_alignment(VerticalAlignment::Center),
                     ),
                     StackPanel::new()
                         .grid_column(1)
-                        .spacing(3.)
-                        .margin(Thickness::xy(14., 0.))
+                        .margin(Thickness::new(18., 0., if inline { 24. } else { 18. }, 0.))
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
                             TextBlock::new()
@@ -245,13 +253,16 @@ impl Viewer {
                     .vertical_alignment(VerticalAlignment::Center)
                     .content(control);
                 children.push(
-                    if wide {
-                        holder.grid_column(2)
+                    if inline {
+                        holder
+                            .grid_column(2)
+                            .horizontal_alignment(HorizontalAlignment::Right)
                     } else {
                         holder
                             .grid_row(1)
                             .grid_column(1)
-                            .margin(Thickness::new(14., 10., 0., 0.))
+                            .horizontal_alignment(HorizontalAlignment::Left)
+                            .margin(Thickness::new(18., 8., 0., 0.))
                     }
                     .into(),
                 );
@@ -260,17 +271,14 @@ impl Viewer {
                         .min_height(72.)
                         .padding(Thickness::xy(16., 12.))
                         .corner_radius(5.)
-                        .border_brush(Color::argb(22, 0, 0, 0))
+                        .border_brush(ThemeBrush::CardStroke)
                         .border_thickness(1.)
-                        .background(if self.light() {
-                            Color::argb(200, 255, 255, 255)
-                        } else {
-                            Color::argb(12, 255, 255, 255)
-                        })
+                        .background(ThemeBrush::CardBackground)
                         .content(
                             Grid::new()
                                 .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
                                 .rows([GridLength::Auto, GridLength::Auto])
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .children(children),
                         ),
                 )
@@ -293,7 +301,9 @@ impl Viewer {
                           change: fn(Option<usize>) -> Change| {
                 View::from(
                     ComboBox::new()
-                        .width(216.)
+                        .min_width(160.)
+                        .max_width(240.)
+                        .horizontal_alignment(HorizontalAlignment::Right)
                         .automation_id(id)
                         .automation_name(label)
                         .items_source(items.iter().copied())
@@ -306,6 +316,8 @@ impl Viewer {
             let toggle = |id: &'static str, label: &'static str, on, change: fn(bool) -> Change| {
                 View::from(
                     ToggleSwitch::new()
+                        .min_width(0.)
+                        .margin(Thickness::xy(0., -2.))
                         .automation_id(id)
                         .automation_name(label)
                         .is_on(on)
@@ -530,11 +542,6 @@ impl Viewer {
             groups.push(inspector::caption(e).into());
         }
         Border::new()
-            .background(if self.light() {
-                Color::argb(255, 243, 243, 243)
-            } else {
-                Color::argb(255, 32, 32, 32)
-            })
             .content(
                 ScrollViewer::new()
                     .automation_id("SettingsScrollViewer")
