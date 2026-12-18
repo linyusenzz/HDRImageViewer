@@ -5,7 +5,7 @@ use crate::renderer::analysis::gamut::{self, Layers, PRIMARIES, THRESHOLDS};
 use crate::renderer::analysis::{BANDS, Pending, Snapshot};
 use inspector::caption;
 use std::{
-    cell::Cell,
+    cell::{Cell, OnceCell},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -24,13 +24,35 @@ pub(super) struct Tools {
     snapshot: Option<Box<Snapshot>>,
     timer: Option<ComponentTimer>,
     job: Option<ComponentTask>,
-    last: Rc<Cell<Option<Instant>>>,
-    probe: String,
+    last: Option<Instant>,
+    pointer: Rc<Cell<Option<(f64, f64)>>>,
+    probe_timer: Option<ComponentTimer>,
+    probe: Probe,
+    empty_histogram: OnceCell<Arc<[u8]>>,
+    empty_gamut: OnceCell<Arc<[u8]>>,
     layers: Layers,
-    point: Option<([f32; 2], f32)>,
     error: Option<String>,
     version: u64,
 }
+#[derive(Default)]
+enum Probe {
+    #[default]
+    Idle,
+    Outside,
+    Pixel {
+        text: String,
+        point: Option<([f32; 2], f32)>,
+    },
+}
+impl Probe {
+    fn point(&self) -> Option<([f32; 2], f32)> {
+        match self {
+            Self::Pixel { point, .. } => *point,
+            _ => None,
+        }
+    }
+}
+
 struct GamutPair {
     sdr: Box<gamut::Distribution>,
     hdr: Box<gamut::Distribution>,
@@ -46,7 +68,7 @@ pub enum Update {
     Capture(u64),
     Poll(u64),
     Done(u64, Option<Box<Snapshot>>),
-    Probe(f64, f64),
+    Probe,
     Heat(bool),
     Compare(bool),
     Position(f32),
@@ -56,6 +78,15 @@ impl Tools {
     fn set_layers(&mut self, layers: Layers) {
         if layers == self.layers {
             return;
+        }
+        if layers.light != self.layers.light {
+            self.empty_histogram.take();
+        }
+        if layers.light != self.layers.light || layers.outlines != self.layers.outlines {
+            self.empty_gamut.take();
+        }
+        if layers.filter != self.layers.filter {
+            self.clear_probe();
         }
         if let Some(pair) = &mut self.pair {
             pair.bitmap = pair.sdr.plot(layers, Some(&pair.hdr));
@@ -76,8 +107,13 @@ impl Tools {
         self.pair = None;
         self.snapshot = None;
         self.error = None;
-        self.probe.clear();
-        self.point = None;
+        self.clear_probe();
+    }
+    fn clear_probe(&mut self) {
+        self.pointer.take();
+        self.last = None;
+        self.probe_timer = None;
+        self.probe = Probe::Idle;
     }
     pub fn sampler(
         &self,
@@ -87,15 +123,12 @@ impl Tools {
         if !visible || self.snapshot.is_none() {
             return None;
         }
-        let last = self.last.clone();
+        let pointer = self.pointer.clone();
         let sender = ctx.sender();
         Some(move |x, y| {
-            if last
-                .get()
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(32))
-            {
-                last.set(Some(Instant::now()));
-                _ = sender.send(Message::Tools(Update::Probe(x, y)));
+            // Keep the last point even if the mouse stops between updates.
+            if pointer.replace(Some((x, y))).is_none() {
+                _ = sender.send(Message::Tools(Update::Probe));
             }
         })
     }
@@ -162,6 +195,9 @@ impl Viewer {
                 t.heatmap = v;
                 self.draw()?;
             }
+            Update::Compare(true) if self.current.is_none() => {
+                t.error = Some(tr!(AnalysisSdrNotSupported).into());
+            }
             Update::Compare(v) if v != t.split.is_some() => {
                 t.split = v.then_some(0.5);
                 self.draw()?;
@@ -172,7 +208,10 @@ impl Viewer {
             }
             Update::Overlay(enabled) => t.compare_requested = enabled && self.has_gain,
             Update::Layers(layers) if layers.filter < THRESHOLDS.len() => t.set_layers(layers),
-            Update::Refresh => t.dirty = true,
+            Update::Refresh => {
+                t.error = None;
+                t.dirty = true;
+            }
             Update::Capture(v) if t.version == v => {
                 let Some(r) = self.renderer.as_ref() else {
                     return Ok(());
@@ -258,25 +297,37 @@ impl Viewer {
                     s.set_layers(t.layers);
                 }
             }
-            Update::Probe(x, y) => {
-                t.point = None;
-                t.probe = t
-                    .snapshot
-                    .as_ref()
-                    .and_then(|s| s.sample(x / self.viewport.0, y / self.viewport.1))
-                    .map(|([px, py], [r, g, b], lum)| {
-                        t.point = gamut::chromaticity([r, g, b]).map(|p| (p, lum));
-                        tr!(
-                            SampleValues,
+            Update::Probe => {
+                t.probe_timer = None;
+                let Some((x, y)) = t.pointer.get() else {
+                    return Ok(());
+                };
+                if let Some(last) = t.last
+                    && let Some(delay) = Duration::from_millis(32).checked_sub(last.elapsed())
+                {
+                    t.probe_timer = Some(ctx.set_timeout(delay, Message::Tools(Update::Probe)));
+                    return Ok(());
+                }
+                t.pointer.take();
+                let Some(snapshot) = &t.snapshot else {
+                    return Ok(());
+                };
+                t.last = Some(Instant::now());
+                t.probe = match snapshot.sample_at((x, y), self.viewport_scale) {
+                    None => Probe::Outside,
+                    Some(([px, py], [r, g, b], lum)) => Probe::Pixel {
+                        point: gamut::chromaticity([r, g, b]).map(|p| (p, lum)),
+                        text: tr!(
+                            PixelSampleFormat,
                             px,
                             py,
                             format_args!("{lum:.2}"),
                             format_args!("{r:.3}"),
                             format_args!("{g:.3}"),
                             format_args!("{b:.3}")
-                        )
-                    })
-                    .unwrap_or_default();
+                        ),
+                    },
+                };
             }
             _ => {}
         }
@@ -357,7 +408,7 @@ impl Viewer {
         items.push(
             CheckBox::new()
                 .automation_id("GamutComparisonToggle")
-                .margin(Thickness::new(0., 6., 0., 4.))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
                 .automation_name(tr!(GamutComparisonLabel_Text))
                 .is_enabled(self.has_gain)
                 .is_checked(self.tools.comparing)
@@ -369,7 +420,7 @@ impl Viewer {
                 .on_is_checked_changed(ctx.callback(|v: Option<bool>| {
                     Message::Tools(Update::Overlay(v.unwrap_or(false)))
                 }))
-                .into(),
+                .tooltip(tr!(GamutComparisonHelp)),
         );
         items.push(
             ComboBox::new()
@@ -394,18 +445,17 @@ impl Viewer {
         items.push(
             CheckBox::new()
                 .automation_id("GamutNonPhysicalToggle")
-                .margin(Thickness::new(0., 4., 0., 4.))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
                 .automation_name(tr!(GamutNonPhysicalLabel_Text))
                 .content(
                     Grid::new()
                         .columns([GridLength::Auto, GridLength::STAR])
                         .column_spacing(8.)
                         .children((
-                            TextBlock::new().text("×").foreground(if self.light() {
-                                Color::argb(255, 196, 43, 28)
-                            } else {
-                                Color::argb(255, 255, 125, 133)
-                            }),
+                            FontIcon::new()
+                                .glyph("\u{e711}")
+                                .font_size(12.)
+                                .foreground(ThemeBrush::SystemCritical),
                             TextBlock::new()
                                 .grid_column(1)
                                 .text(tr!(GamutNonPhysicalLabel_Text))
@@ -472,16 +522,8 @@ impl Viewer {
         self.gamut_boundaries(ctx, items);
         let sdr = pair.sdr.counts(layers.filter);
         let hdr = pair.hdr.counts(layers.filter);
-        let summary = tr!(
-            GamutComparisonCounts,
-            count(sdr.physical),
-            count(hdr.physical)
-        );
+        let summary = format!("SDR: {}\nHDR: {}", classification(sdr), classification(hdr));
         items.push(caption(summary).automation_id("GamutSummaryText").into());
-        for (name, c) in [("SDR", sdr), ("HDR", hdr)] {
-            items.push(caption(format!("{name} · {}", classification(c))).into());
-        }
-        items.push(caption(tr!(GamutComparisonHelp)).into());
     }
     fn gamut_boundaries(&self, ctx: &ViewContext<Self>, items: &mut Vec<View>) {
         let layers = self.tools.layers;
@@ -494,7 +536,7 @@ impl Viewer {
         .into_iter()
         .enumerate()
         {
-            toggles.push(View::from(
+            toggles.push(
                 CheckBox::new()
                     .grid_column(i as i32)
                     .min_width(0.)
@@ -506,21 +548,53 @@ impl Viewer {
                         let mut updated = layers;
                         updated.outlines[i] = v.unwrap_or(false);
                         Message::Tools(Update::Layers(updated))
-                    })),
-            ));
+                    }))
+                    .tooltip(tip),
+            );
         }
         items.push(
             Grid::new()
                 .columns([GridLength::STAR; 3])
+                .column_spacing(8.)
                 .children(toggles)
                 .into(),
         );
     }
-    fn gamut_view(&self, ctx: &ViewContext<Self>, snapshot: &Snapshot, items: &mut Vec<View>) {
+    fn analysis_status(&self) -> &str {
+        if self.tab == 2 && self.current.is_none() {
+            return tr!(AnalysisNotReady);
+        }
+        self.tools.error.as_deref().unwrap_or_else(|| {
+            if self.current.is_none() {
+                tr!(AnalysisNotReady)
+            } else {
+                tr!(AnalysisAnalyzingPreview)
+            }
+        })
+    }
+
+    fn gamut_view(&self, ctx: &ViewContext<Self>, items: &mut Vec<View>) {
         let t = &self.tools;
         let layers = t.layers;
-        let mut note = tr!(ChromaticitySampleText_Text).to_string();
-        if let Some((point @ [x, y], lum)) = t.point {
+        let (bitmap, summary) = if let Some(snapshot) = &t.snapshot {
+            (
+                snapshot.gamut.clone(),
+                classification(snapshot.distribution.counts(layers.filter)),
+            )
+        } else {
+            (
+                t.empty_gamut.get_or_init(|| layers.empty_plot()).clone(),
+                self.analysis_status().into(),
+            )
+        };
+        items.push(self.xy_plot(bitmap, false));
+        self.gamut_boundaries(ctx, items);
+        items.push(caption(summary).automation_id("GamutSummaryText").into());
+        if t.comparing {
+            return;
+        }
+        let mut membership = tr!(ChromaticityGamutText_Text).to_string();
+        let note = if let Some((point @ [x, y], lum)) = t.probe.point() {
             let gates = PRIMARIES.map(|p| {
                 if gamut::contains(point, &p) {
                     tr!(GamutInside)
@@ -528,47 +602,40 @@ impl Viewer {
                     tr!(GamutOutside)
                 }
             });
-            note = format!(
-                "x {x:.4}   y {y:.4}   ·   {lum:.2} {}\nsRGB {} · P3 {} · BT.2020 {}",
-                tr!(Nits),
-                gates[0],
-                gates[1],
-                gates[2]
-            );
-            if !gamut::in_plot(point) {
-                note.push_str(&format!("\n{}", tr!(GamutOutOfRange)));
+            membership = format!("sRGB {} · P3 {} · BT.2020 {}", gates[0], gates[1], gates[2]);
+            if !gamut::physical(point) {
+                membership = format!("{}\n{membership}", tr!(GamutNonPhysicalSample));
             }
             if lum < THRESHOLDS[layers.filter] {
-                note.push_str(&format!("\n{}", tr!(GamutDarkSample)));
-            } else if !gamut::physical(point) {
-                note.push_str(&format!("\n{}", tr!(GamutNonPhysicalSample)));
+                membership.push_str(&format!("\n{}", tr!(GamutDarkSample)));
             }
-        } else if !t.probe.is_empty() {
-            note = tr!(GamutNoValidColor).to_string();
-        }
-        items.push(self.xy_plot(snapshot.gamut.clone(), false));
-        self.gamut_boundaries(ctx, items);
-        let c = snapshot.distribution.counts(layers.filter);
-        let summary = classification(c);
-        items.push(caption(summary).automation_id("GamutSummaryText").into());
+            if !gamut::in_plot(point) {
+                membership.push_str(&format!(" · {}", tr!(GamutOutOfRange)));
+            }
+            format!("x {x:.4}    y {y:.4}")
+        } else {
+            match &t.probe {
+                Probe::Idle => tr!(ChromaticitySampleText_Text),
+                Probe::Outside => tr!(GamutPointerNotValidArea),
+                Probe::Pixel { .. } => tr!(GamutBlackOrInvalid),
+            }
+            .to_string()
+        };
         items.push(Border::new().height(1.).background(self.ink(25)).into());
         items.push(
-            TextBlock::new()
-                .text(tr!(GamutRecentSampleTitle_Text))
-                .font_weight(FontWeight::SEMI_BOLD)
-                .into(),
-        );
-        items.push(
-            TextBlock::new()
-                .text(note)
-                .text_wrapping(TextWrapping::Wrap)
-                .is_text_selection_enabled(true)
-                .automation_id("ChromaticitySampleText")
-                .into(),
-        );
-        items.push(
-            caption(tr!(ChromaticityGamutText_Text))
-                .automation_id("ChromaticityGamutText")
+            StackPanel::new()
+                .spacing(8.)
+                .children((
+                    TextBlock::new()
+                        .text(tr!(GamutRecentSampleTitle_Text))
+                        .font_weight(FontWeight::SEMI_BOLD),
+                    TextBlock::new()
+                        .text(note)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .is_text_selection_enabled(true)
+                        .automation_id("ChromaticitySampleText"),
+                    caption(membership).automation_id("ChromaticityGamutText"),
+                ))
                 .into(),
         );
     }
@@ -593,14 +660,18 @@ impl Viewer {
                 .columns([GridLength::STAR, GridLength::Auto])
                 .children((
                     StackPanel::new()
-                        .spacing(2.)
+                        .spacing(4.)
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((
                             TextBlock::new()
                                 .text(title)
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .text_wrapping(TextWrapping::Wrap),
-                            caption(subtitle),
+                            caption(subtitle).automation_id(if gamut {
+                                "GamutSubtitleText"
+                            } else {
+                                "HistogramSubtitleText"
+                            }),
                         )),
                     chrome::icon(
                         "\u{e72c}",
@@ -624,65 +695,25 @@ impl Viewer {
                     }),
                 )),
         )];
-        if self.current.is_none() {
-            if gamut {
-                items.push(
-                    caption(tr!(GamutSummaryText_Text))
-                        .automation_id("GamutSummaryText")
-                        .into(),
-                );
-                return items;
-            } else {
-                self.histogram_view(None, &mut items);
-            }
-        } else {
-            if gamut {
-                self.gamut_options(ctx, &mut items);
-            }
-            if let Some(pair) = &t.pair
-                && gamut
-            {
+        if gamut {
+            self.gamut_options(ctx, &mut items);
+            if let Some(pair) = &t.pair {
                 self.comparison_view(ctx, pair, &mut items);
-            } else if let Some(snapshot) = &t.snapshot {
-                if gamut {
-                    self.gamut_view(ctx, snapshot, &mut items);
-                } else {
-                    self.histogram_view(Some(snapshot), &mut items);
-                    items.push(
-                        caption(tr!(AnalysisPixelCountFormat, count(snapshot.count)))
-                            .automation_id("AnalysisSummary")
-                            .into(),
-                    );
-                }
             } else {
-                items.push(
-                    caption(t.error.as_deref().unwrap_or(tr!(AnalysisAnalyzingPreview))).into(),
-                );
+                self.gamut_view(ctx, &mut items);
             }
-            if gamut {
-                items.push(
-                    Button::new()
-                        .automation_id("GamutAboutButton")
-                        .style(ButtonStyle::Subtle)
-                        .content(tr!(GamutAboutButton_Content))
-                        .flyout_with(Flyout::rich(
-                            ScrollViewer::new()
-                                .max_height(350.)
-                                .max_width(300.)
-                                .content(StackPanel::new().spacing(10.).children((
-                                    caption(tr!(GamutAboutDescription_Text)),
-                                    caption(tr!(GamutClassificationHelp_Text)),
-                                    caption(
-                                        "CIE 2019 · CIE 1931 xy · 380–700 nm · 1 nm · CC BY-SA 4.0",
-                                    ),
-                                ))),
-                        )),
-                );
-
-                return items;
-            }
+            items.push(self.gamut_about());
+            return items;
         }
-        items.push(Border::new().height(1.).background(self.ink(20)).into());
+        self.histogram_view(t.snapshot.as_deref(), &mut items);
+        let summary = t
+            .snapshot
+            .as_ref()
+            .map(|s| tr!(AnalysisPixelCountFormat, count(s.count)))
+            .unwrap_or_else(|| self.analysis_status().into());
+        items.push(caption(summary).automation_id("AnalysisSummary").into());
+        let histogram = StackPanel::new().spacing(12.).children(items);
+        let mut items = Vec::new();
         items.push(
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
@@ -708,10 +739,8 @@ impl Viewer {
                 ToggleButton::new()
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .min_height(36.)
-                    .is_enabled(self.current.is_some())
                     .automation_id(id)
                     .automation_name(label)
-                    .content(label)
                     .is_checked(value)
                     .on_is_checked_changed(ctx.callback(move |v: Option<bool>| {
                         Message::Tools(change(v.unwrap_or(false)))
@@ -724,22 +753,30 @@ impl Viewer {
                 t.heatmap,
                 Update::Heat,
             )
+            .content(tr!(AnalysisLuminanceHeatmap))
+            .is_enabled(t.heatmap || (self.current.is_some() && t.split.is_none()))
             .into(),
         );
-        if t.heatmap {
+        if t.heatmap && t.split.is_some() {
+            items.push(
+                caption(tr!(AnalysisLuminanceHeatmapSplit))
+                    .automation_id("LuminanceHeatmapSuspendedText")
+                    .into(),
+            );
+        } else if t.heatmap {
             let entries = BANDS
                 .iter()
                 .enumerate()
                 .map(|(i, &(lo, [r, g, b]))| {
                     let label = if let Some((hi, _)) = BANDS.get(i + 1) {
-                        format!("{lo}–{hi}")
+                        format!("{}–<{}", count(lo.into()), count((*hi).into()))
                     } else {
-                        format!("≥ {lo}")
+                        format!("≥{}", count(lo.into()))
                     };
                     View::from(
                         StackPanel::new()
-                            .grid_column((i % 2) as _)
-                            .grid_row((i / 2) as _)
+                            .grid_column((i / 4) as _)
+                            .grid_row((i % 4) as _)
                             .orientation(Orientation::Horizontal)
                             .spacing(6.)
                             .margin(2.)
@@ -754,7 +791,11 @@ impl Viewer {
                     )
                 })
                 .collect::<Vec<_>>();
-            items.push(caption(tr!(HeatScale)).into());
+            items.push(
+                caption(tr!(AnalysisLuminanceHeatmapScale))
+                    .automation_id("LuminanceHeatmapLegendTitle")
+                    .into(),
+            );
             items.push(
                 Grid::new()
                     .columns([GridLength::STAR; 2])
@@ -766,11 +807,20 @@ impl Viewer {
         items.push(
             toggle(
                 "ComparisonToggle",
-                tr!(AnalysisSplitScreenText_Text),
+                tr!(AnalysisSplitScreen),
                 t.split.is_some(),
                 Update::Compare,
             )
-            .into(),
+            .content(
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.)
+                    .children((
+                        FontIcon::new().glyph("\u{e745}").font_size(14.),
+                        TextBlock::new().text(tr!(AnalysisSplitScreenText_Text)),
+                    )),
+            )
+            .tooltip(tr!(AnalysisSplitScreenToolTip)),
         );
         if let Some(v) = t.split {
             items.push(
@@ -782,6 +832,7 @@ impl Viewer {
                             v * 100.,
                             100. - v * 100.
                         ))
+                        .automation_id("ComparisonPositionText")
                         .vertical_alignment(VerticalAlignment::Center),
                         Button::new()
                             .style(ButtonStyle::Subtle)
@@ -806,29 +857,35 @@ impl Viewer {
                     .into(),
             );
         }
-        items.push(
-            TextBlock::new()
-                .text(tr!(AnalysisPixelSamplingTitle_Text))
-                .font_weight(FontWeight::SEMI_BOLD)
+        let sample = match &t.probe {
+            Probe::Pixel { text, .. } => text.as_str(),
+            Probe::Outside => tr!(PixelSampleOutOfBounds),
+            Probe::Idle if t.snapshot.is_some() => tr!(PixelSampleInstruction),
+            Probe::Idle => tr!(PixelSampleText_Text),
+        };
+        vec![
+            histogram.into(),
+            Border::new().height(1.).background(self.ink(20)).into(),
+            StackPanel::new().spacing(12.).children(items).into(),
+            StackPanel::new()
+                .spacing(8.)
+                .children((
+                    TextBlock::new()
+                        .text(tr!(AnalysisPixelSamplingTitle_Text))
+                        .font_weight(FontWeight::SEMI_BOLD),
+                    Border::new()
+                        .padding(12.)
+                        .background(ThemeBrush::CardBackground)
+                        .corner_radius(4.)
+                        .content(
+                            caption(sample)
+                                .automation_id("PixelSampleText")
+                                .opacity(1.)
+                                .is_text_selection_enabled(true),
+                        ),
+                ))
                 .into(),
-        );
-        items.push(
-            Border::new()
-                .padding(12.)
-                .background(self.ink(14))
-                .corner_radius(4.)
-                .content(
-                    caption(if t.probe.is_empty() {
-                        tr!(PixelSampleInstruction)
-                    } else {
-                        &t.probe
-                    })
-                    .automation_id("PixelSampleText")
-                    .is_text_selection_enabled(true),
-                )
-                .into(),
-        );
-        items.push(self.histogram_about());
-        items
+            self.histogram_about(),
+        ]
     }
 }

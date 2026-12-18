@@ -26,6 +26,67 @@ $hashes = (Get-FileHash -LiteralPath $paths).Hash
 $old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_SETTINGS_DIR
 $process = $null
 $baseline = @{}
+$probes = @{}
+function Compare-PixelSamples {
+    # Use identical physical positions. Moving the window between samples
+    # changes subpixel rounding at fractional display scales.
+    $hwnd = $process.MainWindowHandle
+    $oldDpi = [ProbeSize]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    try {
+        if (![ProbeSize]::SetWindowPos($hwnd,[IntPtr]::Zero,116,110,0,0,0x15)) { throw 'Failed to position viewer' }
+    } finally {
+        [void][ProbeSize]::SetThreadDpiAwarenessContext($oldDpi)
+    }
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    foreach ($image in 0,1) {
+        if ($image) { Invoke-ViewerInput invoke NextImageButton }
+        Confirm-Details @([IO.Path]::GetFileName($paths[$image]),'AnalysisSummary Text "已分析')
+        $tree = winapp ui inspect -a $process.Id --depth 4 | Out-String -Width 500
+        if ($tree -notmatch '(?s)Window .*?\((\d+),(\d+)\s+(\d+)x(\d+)\)') { throw 'Missing window bounds' }
+        $left,$top,$width,$height = [int]$Matches[1],[int]$Matches[2],[int]$Matches[3],[int]$Matches[4]
+        foreach ($point in @(@(0.30,0.42),@(0.39,0.58),@(0.312,0.498),@(0.05,0.11))) {
+            $x = $left + [int]($point[0]*$width)
+            $y = $top + [int]($point[1]*$height)
+            Invoke-ViewerInput hover --at "$x,$y" --dwell-time 160
+            if ($point[0] -eq 0.05) {
+                Confirm-Details @('PixelSampleText Text "鼠标不在有效图片区域内"') @('线性 scRGB')
+                continue
+            }
+            $readout = (winapp ui inspect -a $process.Id --depth 17 | Out-String -Width 500) -replace '\s+',''
+            if ($readout -notmatch 'PixelSampleTextText"预览\((\d+),(\d+)\)·([\d.]+)nits') { throw "No sample at $x,$y" }
+            $xy = "$($Matches[1]),$($Matches[2])"
+            $nits = [double]$Matches[3]
+            $key = "$image@$x,$y"
+            if ($build -eq 'official') {
+                $probes[$key] = @{ XY = $xy; Nits = $nits }
+            } else {
+                if ($probes[$key].XY -ne $xy) { throw "Source pixel $key expected $($probes[$key].XY), got $xy" }
+                $delta = [math]::Round($nits - $probes[$key].Nits,2)
+                Write-Output "Verified $key source pixel $xy, $nits nits (delta $delta)"
+            }
+        }
+    }
+    Invoke-ViewerInput invoke PreviousImageButton
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Confirm-Details @('0-synthetic-hdr-pq-640x320.png','DiagnosticsExpander')
+}
+
+function Compare-EmptyAnalysis {
+    Start-TestViewer
+    Confirm-Details @('未打开图片','InspectorSectionSelector')
+    Invoke-ViewerInput invoke InspectorAnalysisTab
+    Confirm-Details @('ViewerToolsPanel','LuminanceHistogram','HistogramEmptyText','+2','+4',
+        'AnalysisSummary Text "画面尚未准备好，请重试。"','PixelSampleText Text "刷新后，将指针移到图片上"') @('已分析')
+    Invoke-ViewerInput invoke ComparisonToggle
+    Confirm-Details @('当前图片使用普通预览，HDR 工具不可用。','ComparisonToggle Button "HDR SDR 分屏" [off]') @('ComparisonSlider')
+    Invoke-ViewerInput invoke InspectorGamutTab
+    Confirm-Details @('GamutToolsPanel','GamutSubtitleText','GamutDarkFilter','GamutNonPhysicalToggle',
+        'ChromaticityCanvas','Text "D65"','Text "0.8"','SrgbBoundaryToggle','P3BoundaryToggle','Bt2020BoundaryToggle',
+        'GamutSummaryText Text "画面尚未准备好，请重试。"','ChromaticitySampleText','ChromaticityGamutText','GamutAboutButton') @('可实现色度')
+    Invoke-ViewerInput invoke InspectorDetailsTab
+    Close-TestViewer
+}
+
 function Compare-FitAnalysis {
     Invoke-ViewerInput invoke InspectorAnalysisTab
     foreach ($width in 1024,1026,1028,1030,1032,1034,1036,1038,1040,1042,1044,1046) {
@@ -86,12 +147,18 @@ try {
     foreach ($build in 'official','rust') {
         if ($build -eq 'official' -and !$Official) { continue }
         $exe = if ($build -eq 'official') { $release.FullName } else { (Get-Item -LiteralPath $Viewer).FullName }
+        Compare-EmptyAnalysis
         Start-TestViewer $paths[0]
         Confirm-Details @('0-synthetic-hdr-pq-640x320.png','PQ (PNG cICP)','BT.2020','SdrWhiteOverrideToggle','绝对 203 nits','DiagnosticsExpander')
         $process.Refresh()
-        if ($Official) { Compare-FitAnalysis }
         if (![ProbeSize]::Resize($process.MainWindowHandle,1030,912)) { throw 'Failed to resize viewer' }
         Start-Sleep -Milliseconds 500
+        if ($Official) {
+            Compare-PixelSamples
+            Compare-FitAnalysis
+            if (![ProbeSize]::Resize($process.MainWindowHandle,1030,912)) { throw 'Failed to restore viewer size' }
+            Start-Sleep -Milliseconds 500
+        }
         Invoke-ViewerInput invoke DiagnosticsExpander
         Confirm-Details @('路径','支持','信号','位置','元数据','容器','动态','视频HDR','RenderStatusTextBox','渲染状态')
         if ($lastDetails -notmatch 'HdrPreviewModeSelector.*SdrWhiteOverrideToggle.*HdrHeadroomModeSelector.*DiagnosticsExpander') {
@@ -115,17 +182,21 @@ try {
         Invoke-ViewerInput send-keys --via send-input 'ESC'
         Confirm-Details @('AnalysisSummary') @('AnalysisAboutValuesText')
         Invoke-ViewerInput invoke LuminanceHeatmapToggle
-        Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [on]')
+        Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [on]','预览亮度（尼特）','1,000–<2,000')
+        Invoke-ViewerInput invoke ComparisonToggle
+        Confirm-Details @('ComparisonSlider','分屏对比时暂停亮度热图。') @('预览亮度（尼特）')
+        Invoke-ViewerInput invoke ComparisonToggle
+        Confirm-Details @('预览亮度（尼特）') @('ComparisonSlider','分屏对比时暂停亮度热图。')
         Invoke-ViewerInput invoke ResetViewerToolsButton
         Confirm-Details @('LuminanceHeatmapToggle Button "亮度热图" [off]') @('ComparisonDivider')
         Invoke-ViewerInput invoke InspectorGamutTab
         Confirm-Details @('CIE 1931 xy','Text "D65"','Text "0.8"','SrgbBoundaryToggle','P3BoundaryToggle','Bt2020BoundaryToggle','GamutSummaryText','GamutAboutButton')
-        if ($build -eq 'rust') {
-            Invoke-ViewerInput invoke GamutAboutButton
-            Confirm-Details @('CC BY-SA 4.0')
-            Invoke-ViewerInput send-keys --via send-input 'ESC'
-            Confirm-Details @('GamutSummaryText') @('CC BY-SA 4.0')
-        }
+        Invoke-ViewerInput invoke GamutAboutButton
+        $about = @('GamutAboutDescriptionText','点云表示当前可见区域','GamutAboutDataSourceText','CC BY-SA 4.0','CIE 数据与来源')
+        if ($build -eq 'rust') { $about += '每 1 nm 换算' }
+        Confirm-Details $about
+        Invoke-ViewerInput send-keys --via send-input 'ESC'
+        Confirm-Details @('GamutSummaryText') @('CC BY-SA 4.0')
         Invoke-ViewerInput invoke InspectorDetailsTab
         Confirm-Details @('DiagnosticsExpander','RenderStatusTextBox')
         if ($build -eq 'official') { Close-TestViewer }

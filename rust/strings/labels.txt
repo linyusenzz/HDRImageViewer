@@ -81,8 +81,6 @@ NoteHlg10|Opaque|10-bit BT.2020 HLG (400–1000 nits) · {}|10 位 BT.2020 HLG�
 NotePq16|Opaque|16-bit BT.2020 PQ · {}|16 位 BT.2020 PQ，不保留透明度。
 NoteHlg16|Opaque|16-bit BT.2020 HLG (400–1000 nits) · {}|16 位 BT.2020 HLG，不保留透明度。峰值可设为 400 至 1000 尼特。
 ExportImage|ViewerCommandExport|{}|导出图片
-SampleValues|PixelSampleFormat|{}|预览像素 ({0}, {1}) · {2} 尼特\nscRGB  {3}  {4}  {5}
-HeatScale|AnalysisLuminanceHeatmapScale|{}|亮度范围（尼特）
 ExitCrop|CropExit|{}|退出裁剪
 ExitCropShortcut|CropExit|{} (Esc)|退出裁剪 (Esc)
 SaveShortcut|ContextMenuSaveAs|{} (Ctrl+S)|

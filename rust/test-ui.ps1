@@ -47,7 +47,13 @@ try {
     Invoke-ViewerInput invoke RefreshAnalysisButton
     Assert-ViewerText 'HistogramEmptyText'
     Invoke-ViewerInput invoke InspectorGamutTab
-    Assert-ViewerText 'GamutSummaryText Text "打开图片后刷新分析"'
+    Assert-ViewerText 'GamutSummaryText Text "画面尚未准备好，请重试。"'
+    Assert-ViewerText 'ChromaticityCanvas'
+    Assert-ViewerText '可实现色度' -Absent
+    Invoke-ViewerInput invoke P3BoundaryToggle
+    Assert-ViewerText '显示 Display P3 色域边界" [off]'
+    Invoke-ViewerInput invoke RefreshGamutButton
+    Assert-ViewerText 'GamutSummaryText Text "画面尚未准备好，请重试。"'
     Invoke-ViewerInput invoke CloseInspectorButton
     Assert-ViewerText 'InspectorSectionSelector' -Absent
     Invoke-ViewerInput invoke TopInspectorToggleButton
@@ -98,8 +104,15 @@ try {
     Invoke-ViewerInput invoke InspectorGamutTab
     Assert-ViewerText 'GamutComparisonToggle'
     Invoke-ViewerInput invoke GamutComparisonToggle
-    Assert-ViewerText '有效色度样本：SDR'
+    Assert-ViewerText 'SDR: 可实现色度'
+    Assert-ViewerText 'HDR: 可实现色度'
     Assert-ViewerText 'GamutOverlayImage'
+    Assert-ViewerText 'ChromaticitySampleText' -Absent
+    Invoke-ViewerInput invoke GamutAboutButton
+    Assert-ViewerText '仅适用于 Gain Map 图片'
+    Assert-ViewerText 'CIE 数据与来源'
+    Invoke-ViewerInput send-keys --via send-input 'ESC'
+    Assert-ViewerText 'GamutAboutDescriptionText' -Absent
     Invoke-ViewerInput invoke GamutSdrLayerToggle
     Assert-ViewerText 'GamutSdrLayerToggle Button "SDR" [off]'
     Invoke-ViewerInput invoke GamutSdrLayerToggle
@@ -165,17 +178,22 @@ try {
     Assert-ViewerText 'InspectorSectionSelector' -Absent
     Invoke-ViewerInput invoke ViewerToolsButton
     Assert-ViewerText 'AnalysisSummary Text "已分析'
+    Invoke-ViewerInput invoke LuminanceHeatmapToggle
+    Assert-ViewerText '预览亮度（尼特）'
+    Assert-ViewerText '1,000–<2,000'
     Invoke-ViewerInput invoke ComparisonToggle
     Assert-ViewerText 'ComparisonDivider'
+    Assert-ViewerText '分屏对比时暂停亮度热图。'
+    Assert-ViewerText 'LuminanceHeatmapLegendTitle' -Absent
     Invoke-ViewerInput set-value ComparisonSlider 31
     Assert-ViewerText 'SDR 31%'
-    Invoke-ViewerInput invoke LuminanceHeatmapToggle
-    Assert-ViewerText '亮度范围（尼特）'
     Invoke-ViewerInput invoke CenterComparisonButton
     Assert-ViewerText 'SDR 50%'
-    Invoke-ViewerInput invoke LuminanceHeatmapToggle
     Invoke-ViewerInput invoke ComparisonToggle
     Assert-ViewerText 'ComparisonDivider' -Absent
+    Assert-ViewerText '预览亮度（尼特）'
+    Assert-ViewerText 'LuminanceHeatmapSuspendedText' -Absent
+    Invoke-ViewerInput invoke LuminanceHeatmapToggle
     Invoke-ViewerInput invoke InspectorGamutTab
     Assert-ViewerText 'CIE 1931 xy 色度图'
     Assert-ViewerText '可实现色度'
@@ -194,7 +212,7 @@ try {
     Invoke-ViewerInput invoke InspectorAnalysisTab
     Assert-ViewerText 'AnalysisSummary'
     Invoke-ViewerInput hover '图片查看区'
-    Assert-ViewerText '预览像素 ('
+    Assert-ViewerText 'PixelSampleText Text "预览 ('
     Invoke-ViewerInput invoke FullScreenButton
     Assert-ViewerText '退出全屏 (Esc)'
     Assert-ViewerText 'InspectorSectionSelector' -Absent

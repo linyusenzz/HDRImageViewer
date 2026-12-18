@@ -45,7 +45,16 @@ fn main() {
                 .unwrap();
             let row = rows.entry(key.clone()).or_default();
             assert_eq!(row.len(), index, "missing or duplicate {key} at {tag}");
-            row.push(value.to_owned());
+            // The Rust diagram and the packaged CIE notice use all 321
+            // wavelengths. The shared translations still describe 5 nm steps.
+            row.push(if key == "GamutCieNotice_Text" {
+                value
+                    .replace("5 nm", "1 nm")
+                    .replace("5 нм", "1 нм")
+                    .replace("5-nm", "1-nm")
+            } else {
+                value.to_owned()
+            });
         }
     }
     let extra = read("strings/viewer.txt");

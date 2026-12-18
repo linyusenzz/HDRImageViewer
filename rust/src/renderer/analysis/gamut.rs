@@ -136,6 +136,64 @@ impl Diagram {
     }
 }
 
+// Cache the ink coverage of the static 1 DIP strokes. The bitmap is
+// 320 samples across and the visible plot is 230–238 DIPs wide. Blend
+// only the covered pixels when the density, theme or visibility changes.
+struct Stroke(Vec<(u32, f32)>);
+
+impl Stroke {
+    fn new(points: &[Point], dash: Option<(f32, f32)>) -> Self {
+        const DIP: f32 = W as f32 / 234.;
+        let mut coverage = vec![0f32; W * H];
+        let mut distance = 0.;
+        for [[x, y], [u, v]] in edges(points) {
+            let dx = (u - x) / STEP;
+            let dy = (v - y) / STEP;
+            let length = dx.hypot(dy);
+            let steps = (length * 4.).ceil().max(1.) as usize;
+            for k in 0..=steps {
+                let t = k as f32 / steps as f32;
+                if dash.is_some_and(|(on, period)| (distance + t * length) / DIP % period >= on) {
+                    continue;
+                }
+                let cx = x / STEP + dx * t - 0.5;
+                let cy = y / STEP + dy * t - 0.5;
+                let ix = cx.round() as usize;
+                let iy = cy.round() as usize;
+                for j in iy.saturating_sub(1)..=(iy + 1).min(H - 1) {
+                    for i in ix.saturating_sub(1)..=(ix + 1).min(W - 1) {
+                        let x = i as f32 - cx;
+                        let y = j as f32 - cy;
+                        let alpha = (DIP + 1.) * 0.5 - (x * x + y * y).sqrt();
+                        let value = &mut coverage[j * W + i];
+                        *value = value.max(alpha.min(1.));
+                    }
+                }
+            }
+            distance += length;
+        }
+        Self(
+            coverage
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, a)| (a > 0.).then_some((i as u32, a)))
+                .collect(),
+        )
+    }
+}
+
+fn strokes() -> &'static [Stroke; 4] {
+    static STROKES: OnceLock<[Stroke; 4]> = OnceLock::new();
+    STROKES.get_or_init(|| {
+        [
+            Stroke::new(&diagram().locus, None),
+            Stroke::new(&PRIMARIES[0], None),
+            Stroke::new(&PRIMARIES[1], Some((4., 7.))),
+            Stroke::new(&PRIMARIES[2], Some((1., 4.))),
+        ]
+    })
+}
+
 fn illustration(x: f32, y: f32) -> [u8; 3] {
     let z = 1. - x - y;
     let rgb = [
@@ -269,6 +327,20 @@ impl Distribution {
     }
 
     pub fn plot(&self, layers: Layers, alternate: Option<&Self>) -> Arc<[u8]> {
+        layers.render(Some(self), alternate)
+    }
+}
+
+impl Layers {
+    pub fn empty_plot(self) -> Arc<[u8]> {
+        self.render(None, None)
+    }
+
+    // An empty diagram has the same axes and boundaries without allocating
+    // a histogram or treating a missing preview as a frame of black pixels.
+    fn render(self, data: Option<&Distribution>, alternate: Option<&Distribution>) -> Arc<[u8]> {
+        let layers = self;
+        let bins = data.map_or(&[][..], |d| d.bins.as_slice());
         let [sdr, hdr, overlap] = layers.colors();
         let bg = layers.surface();
         let ink = if layers.light { [0; 3] } else { [255; 3] };
@@ -278,11 +350,10 @@ impl Distribution {
             })
         };
         let wash = 48. / 255. * if alternate.is_some() { 0.18 } else { 0.40 };
-        let mut pixels = self.diagram.background.clone();
+        let mut pixels = diagram().background.clone();
         let density = |b: &[u32; 4]| b[layers.filter..].iter().sum::<u32>();
         let peak = (1.0
-            + self
-                .bins
+            + bins
                 .iter()
                 .chain(alternate.into_iter().flat_map(|d| &d.bins))
                 .map(density)
@@ -290,7 +361,7 @@ impl Distribution {
                 .unwrap_or_default() as f32)
             .ln()
             .max(f32::EPSILON);
-        for (i, (pixel, b)) in pixels.iter_mut().zip(&self.bins).enumerate() {
+        for (i, pixel) in pixels.iter_mut().enumerate() {
             let hue = *pixel;
             *pixel = if hue == [0; 3] {
                 bg
@@ -300,6 +371,7 @@ impl Distribution {
             if (i % W).is_multiple_of(80) || (i / W).is_multiple_of(80) {
                 *pixel = mix(*pixel, ink, 0.045);
             }
+            let Some(b) = bins.get(i) else { continue };
             let n = density(b);
             if let Some(other) = alternate {
                 let a = if layers.sources[0] { n } else { 0 };
@@ -322,37 +394,20 @@ impl Distribution {
                 *pixel = mix(*pixel, mix(hue, [255; 3], 0.35), alpha);
             }
         }
-        let mut outline = |points: &[Point], color, dash: Option<(f32, f32)>| {
-            let mut distance = 0.;
-            for [[x, y], [u, v]] in edges(points) {
-                let steps = (((x - u).abs().max((y - v).abs()) / STEP) * 2.)
-                    .ceil()
-                    .max(1.) as usize;
-                let length = (u - x).hypot(v - y) / STEP;
-                for k in 0..=steps {
-                    let t = k as f32 / steps as f32;
-                    if dash.is_some_and(|(on, period)| (distance + t * length) % period >= on) {
-                        continue;
-                    }
-                    if let Some(i) = bin([x + t * (u - x), y + t * (v - y)]) {
-                        pixels[i] = color;
-                    }
-                }
-                distance += length;
+        for (index, stroke) in strokes().iter().enumerate() {
+            if index != 0 && !layers.outlines[index - 1] {
+                continue;
             }
-        };
-        outline(&self.diagram.locus, mix(bg, ink, 0.52), None);
-        for ((show, points), dash) in layers.outlines.into_iter().zip(&PRIMARIES).zip([
-            None,
-            Some((5.5, 9.5)),
-            Some((1.6, 5.5)),
-        ]) {
-            if show {
-                outline(points, mix(bg, ink, 0.38), dash);
+            let opacity = if index == 0 { 0.52 } else { 0.38 };
+            for &(pos, coverage) in &stroke.0 {
+                let pixel = &mut pixels[pos as usize];
+                *pixel = mix(*pixel, ink, coverage * opacity);
             }
         }
-        if layers.non_physical {
-            for (i, &bits) in self.crosses.iter().enumerate() {
+        if layers.non_physical
+            && let Some(data) = data
+        {
+            for (i, &bits) in data.crosses.iter().enumerate() {
                 let mut bits = if alternate.is_none() || layers.sources[0] {
                     bits
                 } else {
@@ -406,6 +461,43 @@ pub fn contains([x, y]: Point, triangle: &[Point; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antialiased_boundaries_are_sparse_and_dashed() {
+        let [locus, solid, dashed, dotted] = strokes();
+        for Stroke(mask) in [locus, solid, dashed, dotted] {
+            assert!(!mask.is_empty() && mask.len() < W * H / 20);
+            assert!(mask.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            assert!(
+                mask.iter()
+                    .all(|&(i, a)| (i as usize) < W * H && a > 0. && a <= 1.)
+            );
+            assert!(mask.iter().any(|&(_, a)| a > 0.2 && a < 0.8));
+        }
+        for (i, stroke) in [(1, dashed), (2, dotted)] {
+            assert!(stroke.0.len() < Stroke::new(&PRIMARIES[i], None).0.len());
+        }
+    }
+
+    #[test]
+    fn empty_axes_match_the_zero_density_diagram() {
+        let empty = Distribution::new();
+        for light in [true, false] {
+            let layers = Layers {
+                light,
+                ..Default::default()
+            };
+            let axes = layers.empty_plot();
+            assert!(axes == empty.draw(layers));
+            assert!(
+                axes != Layers {
+                    outlines: [false; 3],
+                    ..layers
+                }
+                .empty_plot()
+            );
+        }
+    }
 
     #[test]
     fn locus_matches_exact_polygon_with_half_bin_tolerance() {

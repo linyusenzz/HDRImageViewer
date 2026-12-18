@@ -102,6 +102,7 @@ pub struct Viewer {
     page: Page,
     restarting: bool,
     viewport: (f64, f64),
+    viewport_scale: (f32, f32),
     current: Option<Key>,
     cache: Cache,
     direction: i32,
@@ -189,6 +190,7 @@ impl Viewer {
             return Ok(());
         }
         self.viewport = (width, height);
+        self.viewport_scale = (scale_x, scale_y);
         let w = (width * scale_x as f64).round_ties_even().max(1.0) as u32;
         let h = (height * scale_y as f64).round_ties_even().max(1.0) as u32;
         if self.renderer.is_none() {

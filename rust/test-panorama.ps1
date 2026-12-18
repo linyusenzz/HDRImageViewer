@@ -38,7 +38,14 @@ try {
             Assert-ViewerText 'AnalysisSummary Text "已分析'
             $fitPixels = Get-PanoramaAnalysisCount
             Invoke-ViewerInput hover '图片查看区'
-            Assert-ViewerText '预览像素 ('
+            Assert-ViewerText 'PixelSampleText Text "预览 ('
+            $sample = (winapp ui inspect -a $process.Id --depth 16 | Out-String -Width 500) -replace '\s+',''
+            if ($sample -notmatch 'PixelSampleTextText"预览\((\d+),(\d+)\)' -or
+                [math]::Abs([int]$Matches[1] - 10001) -gt [math]::Ceiling(20003 / [math]::Sqrt($fitPixels * 20003 / 128)) * 2 -or
+                [int]$Matches[2] -ge 128) {
+                throw "Expected source coordinates near the centre of the 20K panorama"
+            }
+            Write-Output "Verified panorama centre $($Matches[1]),$($Matches[2]) in source pixels"
         }
         Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
         Assert-ViewerText '缩放 100%'

@@ -861,7 +861,8 @@ impl Renderer {
         {
             return self.draw_fit(texture, frame, zoom, &target);
         }
-        if self.heatmap && self.texture.is_some() {
+        // Keep the preference while the viewer compares the two colour renditions.
+        if self.heatmap && self.split.is_none() && self.texture.is_some() {
             return self.render_heatmap(zoom, target);
         }
         self.draw_scene(zoom, &target, false);
@@ -1146,8 +1147,11 @@ mod tests {
         assert!((half(pixels[4 * 8 + 2][0]) - 2.).abs() < 0.02);
         assert!((half(pixels[4 * 8 + 6][0]) - 8.).abs() < 0.02);
         r.set_heatmap(true);
+        assert_eq!(pixels, readback(&r).unwrap());
+        assert!(r.heat.borrow().is_none());
+        r.split = None;
         let heat = readback(&r).unwrap();
-        for (x, band) in [(2, 3), (6, 5)] {
+        for (x, band) in [(2, 5), (6, 5)] {
             for (i, expected) in analysis::BANDS[band].1.into_iter().enumerate() {
                 let actual = half(heat[4 * 8 + x][i]);
                 assert!(
@@ -1156,6 +1160,8 @@ mod tests {
                 );
             }
         }
+        r.split = Some(0.5);
+        assert_eq!(pixels, readback(&r).unwrap());
         let pending = r.capture(1., None).unwrap();
         let start = std::time::Instant::now();
         let frame = loop {

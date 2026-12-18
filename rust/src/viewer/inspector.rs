@@ -103,6 +103,11 @@ impl Viewer {
             self.analysis_panel(ctx)
         };
         let scroll = ScrollViewer::new()
+            .automation_id(match self.tab {
+                1 => "ViewerToolsPanel",
+                2 => "GamutToolsPanel",
+                _ => "InspectorScroll",
+            })
             .grid_row(1)
             .margin(Thickness::new(0., 16., 0., 0.))
             .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
@@ -110,7 +115,7 @@ impl Viewer {
             .content(
                 StackPanel::new()
                     .margin(Thickness::new(0., 0., 8., 4.))
-                    .spacing(12.)
+                    .spacing(if self.tab == 0 { 12. } else { 16. })
                     .children(items),
             );
         Border::new()

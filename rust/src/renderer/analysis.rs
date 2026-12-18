@@ -25,16 +25,20 @@ pub(super) struct Heatmap {
 }
 
 // Only pixel centres inside the projected image contribute to either
-// histogram. Keep the full canvas coordinates for pointer sampling.
+// histogram. Keep the layout from the same draw for source-pixel labels.
 #[derive(Clone, Copy)]
 struct Region {
     canvas: (u32, u32),
+    layout: [f32; 4],
+    image: (u32, u32),
+    orientation: u16,
     origin: (u32, u32),
     size: (u32, u32),
 }
 
 impl Region {
-    fn visible(canvas: (u32, u32), [w, h, x, y]: [f32; 4]) -> Self {
+    fn visible(canvas: (u32, u32), layout: [f32; 4], image: (u32, u32), orientation: u16) -> Self {
+        let [w, h, x, y] = layout;
         let edge = |v: f32, n: u32| (v * n as f32 - 0.5).ceil().clamp(0., n as f32) as u32;
         let origin = (edge(x, canvas.0), edge(y, canvas.1));
         let size = (
@@ -43,6 +47,9 @@ impl Region {
         );
         Self {
             canvas,
+            layout,
+            image,
+            orientation,
             origin,
             size: if size.0 == 0 || size.1 == 0 {
                 (0, 0)
@@ -50,6 +57,30 @@ impl Region {
                 size
             },
         }
+    }
+
+    fn source_pixel(self, x: u32, y: u32) -> [u32; 2] {
+        let [w, h, left, top] = self.layout;
+        let u = ((x as f32 + 0.5) / self.canvas.0 as f32 - left) / w;
+        let v = ((y as f32 + 0.5) / self.canvas.1 as f32 - top) / h;
+        // WIC rotates the gain JPEG before upload. The release does this
+        // in the shader, and reports positions in the encoded primary.
+        let (u, v) = match self.orientation {
+            2 => (1. - u, v),
+            3 => (1. - u, 1. - v),
+            4 => (u, 1. - v),
+            5 => (v, u),
+            6 => (v, 1. - u),
+            7 => (1. - v, 1. - u),
+            8 => (1. - v, u),
+            _ => (u, v),
+        };
+        let (mut width, mut height) = self.image;
+        if (5..=8).contains(&self.orientation) {
+            std::mem::swap(&mut width, &mut height);
+        }
+        let pixel = |t: f32, n: u32| ((t * n as f32) as u32).min(n - 1);
+        [pixel(u, width), pixel(v, height)]
     }
 
     fn target_size(self) -> WinResult<(u32, u32)> {
@@ -168,7 +199,14 @@ impl Renderer {
     ) -> WinResult<Pending> {
         let texture = self.source_texture()?;
         let layout = self.layout(texture, zoom);
-        let region = Region::visible(self.size, layout);
+        let orientation = match texture.origin {
+            crate::decode::Origin::Wic {
+                orientation: Some(tag),
+                ..
+            } if texture.has_gain() => tag,
+            _ => 1,
+        };
+        let region = Region::visible(self.size, layout, texture.dimensions(), orientation);
         let size = region.target_size()?;
         // Moving the viewport can change GPU interpolation at FP16 precision.
         // Render in the original coordinate system and crop only the copy.
@@ -367,25 +405,32 @@ impl Snapshot {
         }
     }
 
-    pub fn sample(&self, u: f64, v: f64) -> Option<([usize; 2], [f32; 3], f32)> {
-        let Region {
-            canvas,
-            origin,
-            size,
-        } = self.frame.region;
-        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-            return None;
-        }
-        let x = (u * canvas.0 as f64).floor() as u32;
-        let y = (v * canvas.1 as f64).floor() as u32;
-        let col = x.checked_sub(origin.0)?;
-        let row = y.checked_sub(origin.1)?;
-        if col >= size.0 || row >= size.1 {
-            return None;
-        }
+    #[cfg(test)]
+    pub fn sample(&self, u: f64, v: f64) -> Option<([u32; 2], [f32; 3], f32)> {
+        let (w, h) = self.frame.region.canvas;
+        self.sample_at((u * w as f64, v * h as f64), (1., 1.))
+    }
+
+    pub fn sample_at(
+        &self,
+        point: (f64, f64),
+        scale: (f32, f32),
+    ) -> Option<([u32; 2], [f32; 3], f32)> {
+        let Region { origin, size, .. } = self.frame.region;
+        // The release receives pointer coordinates relative to the fitted
+        // image panel. WinUI transforms points in float DIPs before the
+        // app multiplies by composition scale and floors to a texel.
+        let index = |p: f64, scale: f32, start: u32, len: u32| {
+            let local = p as f32 - start as f32 / scale;
+            let px = f64::from(local) * f64::from(scale);
+            (0.0..f64::from(len)).contains(&px).then_some(px as u32)
+        };
+        let col = index(point.0, scale.0, origin.0, size.0)?;
+        let row = index(point.1, scale.1, origin.1, size.1)?;
+        let (x, y) = (col + origin.0, row + origin.1);
         let [r, g, b, _] = self.frame.pixels[(row * size.0 + col) as usize];
         let rgb = [r, g, b].map(samples::half);
-        Some(([x as usize, y as usize], rgb, nits(rgb)))
+        Some((self.frame.region.source_pixel(x, y), rgb, nits(rgb)))
     }
 }
 
@@ -401,12 +446,17 @@ pub const CHANNELS: [[u8; 3]; 3] = [[241, 107, 112], [84, 186, 131], [99, 164, 2
 
 // Two bitmap pixels per bin. The release uses a shared square-root scale
 // and an 8% fill below each channel. Connect adjacent samples even at spikes.
+pub fn empty_histogram(light: bool) -> Arc<[u8]> {
+    histogram_plot(&[[0; 256]; 3], light)
+}
+
 fn histogram_plot(channels: &[[u32; 256]; 3], light: bool) -> Arc<[u8]> {
     const W: usize = 512;
     const H: usize = 240;
-    let maximum = (*channels.iter().flatten().max().unwrap()).max(1) as f32;
-    let positions = channels
-        .map(|bins| bins.map(|v| (H - 2) as f32 - (v as f32 / maximum).sqrt() * (H - 15) as f32));
+    let maximum = *channels.iter().flatten().max().unwrap() as f32;
+    let positions = channels.map(|bins| {
+        bins.map(|v| (H - 2) as f32 - (v as f32 / maximum.max(1.)).sqrt() * (H - 15) as f32)
+    });
     let mut pixels = vec![[0; 3]; W * H];
     for (i, pixel) in pixels.iter_mut().enumerate() {
         let (x, y) = (i % W, i / W);
@@ -426,23 +476,25 @@ fn histogram_plot(channels: &[[u32; 256]; 3], light: bool) -> Arc<[u8]> {
             shade
         };
     }
-    for (values, color) in positions.iter().zip(CHANNELS) {
-        for x in 1..W {
-            let a = values[(x - 1) / 2];
-            let b = values[(x / 2).min(255)];
-            let c = values[x.div_ceil(2).min(255)];
-            let (first, last) = if x % 2 == 0 {
-                ((a + b) * 0.5, b)
-            } else {
-                (a, (a + c) * 0.5)
-            };
-            let lo = first.min(last);
-            let hi = first.max(last);
-            for y in (lo as usize).saturating_sub(1)..H {
-                let distance = (lo - y as f32).max(y as f32 - hi);
-                let alpha = (1.55 - distance).clamp(if y as f32 > hi { 0.08 } else { 0. }, 1.);
-                for (dest, src) in pixels[y * W + x].iter_mut().zip(color) {
-                    *dest = (*dest as f32 * (1. - alpha) + src as f32 * alpha).round() as u8;
+    if maximum > 0. {
+        for (values, color) in positions.iter().zip(CHANNELS) {
+            for x in 1..W {
+                let a = values[(x - 1) / 2];
+                let b = values[(x / 2).min(255)];
+                let c = values[x.div_ceil(2).min(255)];
+                let (first, last) = if x % 2 == 0 {
+                    ((a + b) * 0.5, b)
+                } else {
+                    (a, (a + c) * 0.5)
+                };
+                let lo = first.min(last);
+                let hi = first.max(last);
+                for y in (lo as usize).saturating_sub(1)..H {
+                    let distance = (lo - y as f32).max(y as f32 - hi);
+                    let alpha = (1.55 - distance).clamp(if y as f32 > hi { 0.08 } else { 0. }, 1.);
+                    for (dest, src) in pixels[y * W + x].iter_mut().zip(color) {
+                        *dest = (*dest as f32 * (1. - alpha) + src as f32 * alpha).round() as u8;
+                    }
                 }
             }
         }
@@ -481,22 +533,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_labels_follow_fit_zoom_pan_and_all_gain_orientations() {
+        let fit = Region::visible((800, 800), [1., 0.5, 0., 0.25], (400, 200), 1);
+        assert_eq!(fit.source_pixel(0, 200), [0, 0]);
+        assert_eq!(fit.source_pixel(799, 599), [399, 199]);
+        let pan = Region::visible((800, 800), [4., 2., -2., -0.25], (400, 200), 1);
+        assert_eq!(pan.source_pixel(0, 0), [200, 25]);
+        assert_eq!(pan.source_pixel(799, 799), [299, 124]);
+        let expected = [
+            [1, 2],
+            [6, 2],
+            [6, 1],
+            [1, 1],
+            [2, 1],
+            [2, 6],
+            [1, 6],
+            [1, 1],
+        ];
+        for (i, at) in expected.into_iter().enumerate() {
+            let region = Region::visible((8, 4), [1., 1., 0., 0.], (8, 4), i as u16 + 1);
+            assert_eq!(region.source_pixel(1, 2), at, "orientation {}", i + 1);
+        }
+    }
+
+    #[test]
+    fn probe_matches_release_at_fractional_display_scale() {
+        // test-inspector.ps1, 1030 x 912 DIP window at 150%. The points
+        // are relative to the canvas, before rounding to the fitted panel.
+        let canvas = (995, 1098);
+        let panel = (f64::from(995f32 / 1.5) * 1.5, 1098.);
+        let points = [(453., 502.), (592., 720.), (471., 608.)];
+        for (image, orientation, expected) in [
+            ((640, 320), 1, [[291, 129], [380, 270], [303, 198]]),
+            ((320, 640), 6, [[292, 186], [419, 105], [354, 175]]),
+        ] {
+            let layout = super::super::fit_rect(canvas, panel, image);
+            let region = Region::visible(canvas, layout, image, orientation);
+            let frame = Frame {
+                pixels: vec![[0; 4]; (region.size.0 * region.size.1) as usize],
+                region,
+                white: 1.,
+            };
+            let snapshot = frame.measure(Default::default(), || false).unwrap();
+            let sample = |(x, y): (f64, f64)| {
+                snapshot
+                    .sample_at((x / 1.5, y / 1.5), (1.5, 1.5))
+                    .map(|(xy, _, _)| xy)
+            };
+            for (point, xy) in points.into_iter().zip(expected) {
+                assert_eq!(sample(point), Some(xy), "orientation {orientation}");
+            }
+            assert_eq!(sample((66., 77.)), None);
+        }
+    }
+
+    #[test]
     fn analysis_limit_counts_only_the_visible_picture() {
         let canvas = (7680, 4320);
-        let region = Region::visible(canvas, [1., 0.25, 0., 0.375]);
+        let region = Region::visible(canvas, [1., 0.25, 0., 0.375], canvas, 1);
         assert_eq!(region.origin, (0, 1620));
         assert_eq!(region.target_size().unwrap(), (7680, 1080));
         assert!(
-            Region::visible(canvas, [1., 1., 0., 0.])
+            Region::visible(canvas, [1., 1., 0., 0.], canvas, 1)
                 .target_size()
                 .is_err()
         );
         assert!(
-            Region::visible((8192, 8192), [1., 0.1, 0., 0.45])
+            Region::visible((8192, 8192), [1., 0.1, 0., 0.45], (8192, 8192), 1)
                 .target_size()
                 .is_err()
         );
-        let empty = Region::visible(canvas, [1., 0.00001, 0., 0.5]);
+        let empty = Region::visible(canvas, [1., 0.00001, 0., 0.5], canvas, 1);
         assert_eq!(empty.target_size().unwrap(), (1, 1));
         assert_eq!(empty.size, (0, 0));
     }
@@ -527,7 +634,7 @@ mod tests {
             r,
             Pending {
                 staging,
-                region: Region::visible(r.size, [1., 1., 0., 0.]),
+                region: Region::visible(r.size, [1., 1., 0., 0.], r.size, 1),
                 white: r.controls.display.white,
             },
         )
@@ -583,7 +690,13 @@ mod tests {
             for (cx, cy) in [(x, y), (x + w - 1, y + h - 1)] {
                 let u = (f64::from(cx) + 0.5) / f64::from(r.size.0);
                 let v = (f64::from(cy) + 0.5) / f64::from(r.size.1);
-                assert_eq!(snap.sample(u, v).unwrap().0, [cx as usize, cy as usize]);
+                let (source, rgb, _) = snap.sample(u, v).unwrap();
+                assert!(source[0] < width && source[1] < height);
+                let [red, green, blue, _] = reference.pixels[(cy * r.size.0 + cx) as usize];
+                assert_eq!(rgb, [red, green, blue].map(samples::half));
+                if width == 20003 {
+                    assert_eq!(source[0], if cx == x { 6 } else { 19996 });
+                }
             }
             assert!(snap.sample(0., 0.).is_none());
         }
@@ -593,7 +706,7 @@ mod tests {
     fn probe_and_histograms_only_include_image_pixels() {
         let frame = Frame {
             pixels: vec![[0x4000; 4], [0; 4]],
-            region: Region::visible((4, 1), [0.5, 1., 0.25, 0.]),
+            region: Region::visible((4, 1), [0.5, 1., 0.25, 0.], (2, 1), 1),
             white: 2.,
         };
         let mut result = frame.measure(Default::default(), || false).unwrap();

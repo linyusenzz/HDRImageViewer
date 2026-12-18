@@ -7,27 +7,35 @@ impl Viewer {
         use crate::renderer::analysis::CHANNELS;
         let [r, g, b] = self.tools.layers.surface();
         let width = if self.chrome.wide() { 270. } else { 262. };
-        let chart = if let Some(s) = snapshot {
-            View::from(
-                Image::new()
-                    .source_data(EncodedImage::new(s.histogram.clone()))
-                    .stretch(Stretch::Fill)
-                    .automation_name(tr!(HistogramDescription)),
-            )
-        } else {
-            View::from(
+        let bitmap = snapshot.map(|s| s.histogram.clone()).unwrap_or_else(|| {
+            self.tools
+                .empty_histogram
+                .get_or_init(|| crate::renderer::analysis::empty_histogram(self.tools.layers.light))
+                .clone()
+        });
+        let mut chart = vec![View::from(
+            Image::new()
+                .source_data(EncodedImage::new(bitmap))
+                .stretch(Stretch::Fill)
+                .automation_id("LuminanceHistogram")
+                .automation_name(tr!(HistogramDescription)),
+        )];
+        if snapshot.is_none() && self.current.is_none() {
+            chart.push(
                 caption(tr!(HistogramEmptyText_Text))
                     .automation_id("HistogramEmptyText")
                     .horizontal_alignment(HorizontalAlignment::Center)
-                    .vertical_alignment(VerticalAlignment::Center),
-            )
-        };
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into(),
+            );
+        }
         let tick = |i: f64| {
             caption(format!("+{i}"))
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Top)
                 .margin(Thickness::new(width * (0.5 + i / 12.) + 3., 0., 0., 0.))
         };
+        chart.extend([View::from(tick(2.)), View::from(tick(4.))]);
         let legend = |i: usize, name: &str| {
             let [r, g, b] = CHANNELS[i];
             TextBlock::new()
@@ -50,13 +58,14 @@ impl Viewer {
                 .corner_radius(4.)
                 .content(
                     StackPanel::new().spacing(6.).children((
-                        Grid::new()
-                            .height(128.)
-                            .width(width)
-                            .automation_id("LuminanceHistogram")
-                            .children((chart, tick(2.), tick(4.))),
+                        Grid::new().height(128.).width(width).children(chart),
                         Grid::new().columns([GridLength::STAR; 2]).children((
                             caption("SDR").horizontal_alignment(HorizontalAlignment::Center),
+                            Border::new()
+                                .grid_column(1)
+                                .width(1.)
+                                .background(self.ink(18))
+                                .horizontal_alignment(HorizontalAlignment::Left),
                             caption("HDR")
                                 .horizontal_alignment(HorizontalAlignment::Center)
                                 .grid_column(1),
@@ -114,6 +123,41 @@ impl Viewer {
         );
     }
 
+    pub(super) fn gamut_about(&self) -> View {
+        let description = if self.tools.comparing {
+            tr!(GamutComparisonHelp)
+        } else {
+            tr!(GamutAboutDescription_Text)
+        };
+        Button::new()
+            .automation_id("GamutAboutButton")
+            .content(tr!(GamutAboutButton_Content))
+            .style(ButtonStyle::TextLink)
+            .padding(0.)
+            .flyout_with(Flyout::rich(
+                ScrollViewer::new()
+                    .max_height(350.)
+                    .max_width(300.)
+                    .content(
+                        StackPanel::new().max_width(280.).spacing(12.).children((
+                            TextBlock::new()
+                                .text(description)
+                                .automation_id("GamutAboutDescriptionText")
+                                .text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new()
+                                .text(tr!(GamutClassificationHelp_Text))
+                                .text_wrapping(TextWrapping::Wrap),
+                            caption(tr!(GamutCieNotice_Text))
+                                .automation_id("GamutAboutDataSourceText"),
+                            HyperlinkButton::new()
+                                .content(tr!(GamutCieDataSource_Content))
+                                .navigate_uri("https://doi.org/10.25039/CIE.DS.xvudnb9b")
+                                .expect("valid CIE dataset URI"),
+                        )),
+                    ),
+            ))
+    }
+
     pub(super) fn histogram_about(&self) -> View {
         let mut children = vec![View::from(
             TextBlock::new()
@@ -134,7 +178,8 @@ impl Viewer {
         Button::new()
             .automation_id("AnalysisAboutValuesButton")
             .content(tr!(AnalysisAboutValuesButton_Content))
-            .style(ButtonStyle::Subtle)
+            .style(ButtonStyle::TextLink)
+            .padding(0.)
             .flyout_with(Flyout::rich(
                 ScrollViewer::new()
                     .max_height(350.)
@@ -169,7 +214,7 @@ impl Viewer {
         let (id, name) = if comparison {
             ("GamutOverlayImage", tr!(GamutComparisonSubtitle))
         } else {
-            ("ChromaticityBitmap", tr!(GamutDiagramDescription))
+            ("ChromaticityCanvas", tr!(GamutDiagramDescription))
         };
         let mut display = vec![View::from(
             Image::new()
@@ -218,12 +263,12 @@ impl Viewer {
                 .into(),
         );
         if !comparison
-            && let Some((p, _)) = self.tools.point
+            && let Some((p, _)) = self.tools.probe.point()
             && gamut::in_plot(p)
         {
             let (x, y) = point(p);
             for (line, color) in [(3., 0), (1., 255)] {
-                for (w, h) in [(13., line), (line, 13.)] {
+                for (w, h) in [(16., line), (line, 16.)] {
                     display.push(
                         Border::new()
                             .width(w)
@@ -247,11 +292,7 @@ impl Viewer {
             .border_thickness(1.)
             .corner_radius(4.)
             .automation_id("GamutPlotSurface")
-            .content(
-                Grid::new()
-                    .automation_id("ChromaticityCanvas")
-                    .children(display),
-            )
+            .content(Grid::new().children(display))
             .into()
     }
 }
