@@ -2,7 +2,9 @@
 
 这一分支保留仓库根目录的 C# 1.0.50，独立运行的 Rust 查看器在 `rust/` 下。它使用 Windows Reactor 0.101.0、WinUI 3、D3D11 和 FP16 scRGB 交换链。[正式版功能对照](PARITY.md)列出当前已验证的能力、限制和待迁移项。
 
-[最新桌面实测](PARITY.md#缩放与颜色修正后的桌面复测)对比 1.0.50.0 与预览包 0c1f8662 的首帧、翻图、内存和显存。另见[文件信息](PARITY.md#文件信息和窄窗口详情栏)、[主窗口拖放](PARITY.md#主窗口拖放与翻图)、[屏幕 HDR](PARITY.md#屏幕-hdr-信息与系统白点)、[高反差缩小](PARITY.md#高反差缩小与直接采样)、[增益图 JPEG 分段 ICC](PARITY.md#增益图-jpeg-的分段-icc)。
+[预览包 3b7a5f66](PARITY.md#预览包-3b7a5f66)记录了 [HEIC 和 AVIF 桌面实测](PARITY.md#heic-和-avif-桌面实测)、[Apple 增益图与实拍样片](PARITY.md#apple-增益图与实拍样片)、[双层解码与预加载](PARITY.md#双层解码与预加载)、[批量拖放和动态照片](PARITY.md#批量拖放和动态照片)。
+
+[上一轮 PNG 桌面实测](PARITY.md#缩放与颜色修正后的桌面复测)对比 1.0.50.0 与预览包 0c1f8662 的首帧、翻图、内存和显存。另见[文件信息](PARITY.md#文件信息和窄窗口详情栏)、[主窗口拖放](PARITY.md#主窗口拖放与翻图)、[屏幕 HDR](PARITY.md#屏幕-hdr-信息与系统白点)、[高反差缩小](PARITY.md#高反差缩小与直接采样)、[增益图 JPEG 分段 ICC](PARITY.md#增益图-jpeg-的分段-icc)。
 
 ## 在 Windows x64 上运行
 
@@ -135,6 +137,7 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 ```powershell
 $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Hash
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
+.\rust\test-batch-drop.ps1 -Official $official -Viewer .\rust\target\release\hdr-image-viewer.exe
 .\rust\test-zoom-motion.ps1 -Official $official
 .\rust\test-inspector-motion.ps1 -Official $official
 .\rust\test-inspector-sections.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -215,6 +218,14 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 ```
 
 测试使用两版渲染器离屏捕获 97 对 FP16 帧，不启动查看器窗口。每次在 `rust/target/frames-*` 下保留两版原始帧、`frames.tsv`、`comparison.csv` 和 `probes.csv`，控制台列出最大的十组差异。`probes.csv` 对比 Rust 单像素回读与同版整帧的四个位置。详见[对照结果和已知偏差](PARITY.md#离屏逐像素对照)。计时仍使用原有的 `-Images` 参数，独立运行。
+
+[Apple 实拍验证](PARITY.md#apple-增益图与实拍样片)使用的 HEIC 样片需另备。下面的 `$photo` 是本地文件路径。`-GainImage` 会在 `rust/target/frames-*` 里保留输入副本、两版帧和测量结果。尺寸均为偶数时还对照半尺寸画面。`-WithGainMap` 要求全部输入都能解码主图和增益图，可加 `-RustFirst` 反转计时顺序。最后一行会启动桌面窗口，仅适用于文中 SHA-256 对应的样片。
+
+```powershell
+.\rust\compare.ps1 -GainImage $photo
+.\rust\compare.ps1 -Images @($photo) -WithGainMap
+.\rust\test-apple.ps1 -Sample $photo
+```
 
 [复制图片对照](bench/ClipboardReference.cs.txt)直接调用正式版的 WIC 编码方法，将返回的 PNG 和 Rust 复制数据包中的位图逐字节比较。使用普通 SDR 图片，例如 `.\rust\compare.ps1 -ClipboardImages @('.\a.jpg','.\b.png')`。样本副本和参考输出写入 `rust/target/clipboard-*`，不会写入系统剪贴板。
 
