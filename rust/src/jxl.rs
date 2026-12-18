@@ -84,6 +84,7 @@ crate::native::native_api! {
     JxlDecoderSetParallelRunner(Handle,Runner,Handle)->i32;
     JxlDecoderSubscribeEvents(Handle,i32)->i32;
     JxlDecoderSetInput(Handle,*const u8,usize)->i32;
+    JxlDecoderReleaseInput(Handle)->usize;
     JxlDecoderCloseInput(Handle);
     JxlDecoderProcessInput(Handle)->i32;
     JxlDecoderGetBasicInfo(Handle,*mut Info)->i32;
@@ -131,9 +132,60 @@ fn gamut(id: i32, xy: [f64; 6]) -> Option<f32> {
             [0.64, 0.33, 0.21, 0.71, 0.15, 0.06],
         ]
         .iter()
-        .position(|p| p.iter().zip(xy).all(|(a, b)| (a - b).abs() < 0.005))
+        .position(|p| p.iter().zip(xy).all(|(a, b)| (a - b).abs() <= 0.006))
         .map(|i| i as f32),
         _ => None,
+    }
+}
+
+const ICC_LIMIT: usize = 4 << 20;
+
+fn icc_color(api: &Api, dec: &Owned, target: i32) -> Option<Color> {
+    let mut size = 0;
+    // SAFETY: the decoder is live and both calls use the same profile target.
+    unsafe {
+        if (api.JxlDecoderGetICCProfileSize)(dec.0, target, &mut size) != 0
+            || !(132..=ICC_LIMIT).contains(&size)
+        {
+            return None;
+        }
+        let mut icc = vec![0; size];
+        if (api.JxlDecoderGetColorAsICCProfile)(dec.0, target, icc.as_mut_ptr(), size) != 0 {
+            return None;
+        }
+        color::icc(&icc)
+    }
+}
+
+fn compressed_icc(profile: &[u8]) -> Option<Color> {
+    if profile.is_empty() || profile.len() > ICC_LIMIT {
+        return None;
+    }
+    // The shipped libjxl exports the image decoder but not JxlICCProfileDecode.
+    // jhgm uses the same ICC bitstream as an image. The first 48 bits from
+    // cjxl -d 0 -e 3 --container=0 on a 1x1 RGBA8 PNG with an embedded ICC
+    // place that stream on a byte boundary. Stop at COLOR, before any frame.
+    const HEADER: &[u8] = b"\xff\x0a\x00\x10\xb0\x84";
+    let api = Api::get().ok()?;
+    let input = [HEADER, profile].concat();
+    // SAFETY: the input outlives the decoder on every path. No frame buffer
+    // or parallel runner is installed for this metadata-only decode.
+    unsafe {
+        let raw = (api.JxlDecoderCreate)(ptr::null_mut());
+        if raw.is_null() {
+            return None;
+        }
+        let dec = Owned(raw, api.JxlDecoderDestroy);
+        if (api.JxlDecoderSubscribeEvents)(raw, COLOR) != 0
+            || (api.JxlDecoderSetInput)(raw, input.as_ptr(), input.len()) != 0
+        {
+            return None;
+        }
+        (api.JxlDecoderCloseInput)(raw);
+        if (api.JxlDecoderProcessInput)(raw) != COLOR || (api.JxlDecoderReleaseInput)(raw) != 0 {
+            return None;
+        }
+        icc_color(api, &dec, 0) // ORIGINAL, before output colour conversion
     }
 }
 
@@ -153,17 +205,9 @@ fn output_color(api: &Api, dec: &Owned, info: &Info) -> Color {
             tags.gamut = gamut(p.primaries, p.rgb).unwrap_or_default();
             return tags;
         }
-        let mut size = 0;
-        if (api.JxlDecoderGetICCProfileSize)(dec.0, 1, &mut size) == 0
-            && (132..=4194304).contains(&size)
-        {
-            let mut icc = vec![0; size];
-            if (api.JxlDecoderGetColorAsICCProfile)(dec.0, 1, icc.as_mut_ptr(), size) == 0
-                && let Some(tags) = color::icc(&icc)
-            {
-                return tags;
-            }
-        }
+    }
+    if let Some(tags) = icc_color(api, dec, 1) {
+        return tags;
     }
     if info.exponent > 0 {
         Color {
@@ -330,6 +374,38 @@ mod tests {
     use super::*;
     use std::{fs, process::Command};
 
+    // Little CMS RGB profiles (D65, gamma 2.2) round-tripped through
+    // JxlICCProfileEncode/Decode 0.12.0, without a surrounding codestream.
+    const PROFILES: [(&[u8], f32); 3] = [
+        (include_bytes!("jxl/fixtures/bt2020.jcc"), 2.0),
+        (include_bytes!("jxl/fixtures/display-p3.jcc"), 1.0),
+        (include_bytes!("jxl/fixtures/srgb.jcc"), 0.0),
+    ];
+
+    #[test]
+    fn custom_primaries_follow_the_release_tolerance() {
+        let mut rgb = [0.7135, 0.292, 0.170, 0.797, 0.131, 0.046];
+        assert_eq!(gamut(2, rgb), Some(2.0));
+        rgb[0] = 0.7145;
+        assert_eq!(gamut(2, rgb), None);
+    }
+
+    #[test]
+    #[ignore = "requires the pinned libjxl decoder"]
+    fn standalone_icc_requires_a_complete_stream() {
+        for (profile, gamut) in PROFILES {
+            assert_eq!(compressed_icc(profile).unwrap().gamut, gamut);
+            for n in 0..profile.len() {
+                assert!(
+                    compressed_icc(&profile[..n]).is_none(),
+                    "accepted {n} bytes"
+                );
+            }
+            assert!(compressed_icc(&[profile, &[0]].concat()).is_none());
+        }
+        assert!(compressed_icc(&vec![0; ICC_LIMIT + 1]).is_none());
+    }
+
     crate::native::native_api! {
         BrotliEncoder,"libbrotlienc.dll";
         BrotliEncoderMaxCompressedSize(usize)->usize;
@@ -420,10 +496,12 @@ mod tests {
             bundle.extend(v.to_be_bytes());
             bundle.extend(1u32.to_be_bytes());
         }
-        bundle.extend([0; 5]);
+        bundle.push(0); // No compact colour encoding.
+        let icc_offset = bundle.len();
+        bundle.extend(0u32.to_be_bytes());
         bundle.extend(&stream);
         let combined = temp.join("combined.jxl");
-        let check_pair = |kind: &[u8; 4], data: &[u8], use_base: bool| {
+        let check_pair = |kind: &[u8; 4], data: &[u8], alternate: Option<f32>| {
             let mut container = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
             for (key, payload) in [(kind, data), (b"jxlc", stream.as_slice())] {
                 container.extend(((payload.len() + 8) as u32).to_be_bytes());
@@ -432,23 +510,31 @@ mod tests {
             }
             fs::write(&combined, container).unwrap();
             let Pixels::Gain(pair) = decode(&combined, &Scratch::default()).unwrap().pixels else {
-                panic!("missing gain map for {kind:?}, use_base={use_base}")
+                panic!("missing gain map for {kind:?}, alternate={alternate:?}")
             };
             assert_eq!(pair.meta.headroom, [0.0, 2.0]);
-            assert_eq!(pair.meta.use_base, use_base);
-            if !use_base {
-                assert_eq!(pair.meta.alternate_gamut, 1.0);
+            assert_eq!(pair.meta.use_base, alternate.is_none());
+            if let Some(gamut) = alternate {
+                assert_eq!(pair.meta.alternate_gamut, gamut);
             }
             let Pixels::Encoded8(map, _) = pair.map.pixels else {
                 panic!()
             };
             assert_eq!(map, jxl);
         };
-        check_pair(b"jhgm", &bundle, true);
+        check_pair(b"jhgm", &bundle, None);
         // Alternate space requested, but both optional colour fields omitted.
         bundle[7] = 0;
-        check_pair(b"jhgm", &bundle, false);
-        check_pair(b"brob", &brob(&bundle), false);
+        check_pair(b"jhgm", &bundle, Some(1.0));
+        check_pair(b"brob", &brob(&bundle), Some(1.0));
+        for (icc, gamut) in PROFILES {
+            let mut with_icc = bundle[..icc_offset].to_vec();
+            with_icc.extend((icc.len() as u32).to_be_bytes());
+            with_icc.extend(icc);
+            with_icc.extend(&stream);
+            check_pair(b"jhgm", &with_icc, Some(gamut));
+            check_pair(b"brob", &brob(&with_icc), Some(gamut));
+        }
 
         // The release parser fixtures use random codestream bytes and zero
         // gamma, so only verify their brob envelope and compact primaries.

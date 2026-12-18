@@ -85,8 +85,11 @@ pub(super) fn parse(mut bytes: &[u8]) -> Option<(Metadata, &[u8])> {
     // With both optional fields absent, keep the release viewer's Display P3
     // default from Metadata::iso. Explicit colour data still has to resolve.
     if !metadata.use_base && (!encoding.is_empty() || !profile.is_empty()) {
-        metadata.alternate_gamut =
-            compact(encoding).or_else(|| color::icc(profile).map(|c| c.gamut))?;
+        metadata.alternate_gamut = compact(encoding).or_else(|| {
+            color::icc(profile)
+                .or_else(|| super::compressed_icc(profile))
+                .map(|c| c.gamut)
+        })?;
     }
     if !bytes.starts_with(b"\xff\x0a") && !bytes.starts_with(b"\0\0\0\x0cJXL ") {
         let len = u32::from_be_bytes(bytes.split_off(..4)?.try_into().ok()?) as usize;
@@ -168,6 +171,16 @@ mod tests {
         assert_eq!(map, codes);
         let bt2020 = make(&[3, 0x90, 0xc7, 0x0d, 0, 0, 0, 0]);
         assert_eq!(parse(&bt2020).unwrap().0.alternate_gamut, 2.0);
+        // Keep support for uncompressed ICC data in this field.
+        let mut raw = vec![0; 128];
+        raw.extend(b"\0\0\0\x01cicp\0\0\0\x90\0\0\0\x0ccicp\0\0\0\0\x09\x10\0\x01");
+        let mut fields = vec![0];
+        fields.extend((raw.len() as u32).to_be_bytes());
+        fields.extend(raw);
+        assert_eq!(parse(&make(&fields)).unwrap().0.alternate_gamut, 2.0);
+        // A recognized compact encoding takes precedence over the ICC.
+        fields.splice(..1, [1, 1]);
+        assert_eq!(parse(&make(&fields)).unwrap().0.alternate_gamut, 0.0);
         assert!(parse(&make(&[1, 0x90, 0, 0, 0, 0])).is_none());
         assert!(parse(&make(&[0, 0, 0, 0, 1, 0])).is_none());
         assert!(parse(&make(&[0, 0, 0, 0, 3])).is_none());
