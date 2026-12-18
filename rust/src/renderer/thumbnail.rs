@@ -93,25 +93,31 @@ impl Preview {
         {
             let max = lut.len() - 1;
             let scale = 1. / max as f32;
-            return Self::raster(
-                width,
-                height,
-                |x, y| {
-                    // Only full-range 10/12/16-bit RGBA planes reach this path.
-                    // plane_data validated the pitch and the last readable pixel.
-                    let [r, g, b, a] = unsafe {
-                        data.pSysMem
-                            .cast::<u8>()
-                            .add(y * data.SysMemPitch as usize)
-                            .cast::<[u16; 4]>()
-                            .add(x)
-                            .read_unaligned()
-                    };
-                    let get = |v: u16| lut[(v as usize).min(max)];
-                    [get(r), get(g), get(b), (a as f32 * scale).min(1.)]
-                },
-                color,
-            );
+            let read = |x, y| {
+                // Only full-range 10/12/16-bit RGBA planes reach this path.
+                // plane_data validated the pitch and the last readable pixel.
+                let [r, g, b, a] = unsafe {
+                    data.pSysMem
+                        .cast::<u8>()
+                        .add(y * data.SysMemPitch as usize)
+                        .cast::<[u16; 4]>()
+                        .add(x)
+                        .read_unaligned()
+                };
+                let get = |v: u16| lut[(v as usize).min(max)];
+                [get(r), get(g), get(b), (a as f32 * scale).min(1.)]
+            };
+            // Select the two common BT.2020 transforms once per plane. Keep
+            // the same matrix, HLG system gamma and quantization as map_color.
+            return match (transfer, gamut) {
+                (2., 2.) => Self::raster::<true>(width, height, read, |rgb| {
+                    map_color(rgb, 2., 2., 1., to_byte)
+                }),
+                (3., 2.) => Self::raster::<true>(width, height, read, |rgb| {
+                    map_color(rgb, 3., 2., 1., to_byte)
+                }),
+                _ => Self::raster::<true>(width, height, read, color),
+            };
         }
         let input = match transfer as u8 {
             3 => Some(samples::pq_table()),
@@ -148,7 +154,7 @@ impl Preview {
                 }
             }
         };
-        Self::raster(
+        Self::raster::<false>(
             width,
             height,
             |sx, sy| {
@@ -181,7 +187,7 @@ impl Preview {
         )
     }
 
-    fn raster(
+    fn raster<const CODE_TABLE: bool>(
         width: u32,
         height: u32,
         read: impl Fn(usize, usize) -> [f32; 4],
@@ -207,20 +213,43 @@ impl Preview {
             let rows = [coord(y, 0, height, h), coord(y, taps - 1, height, h)];
             for columns in &coordinates {
                 let mut sum = [0.; 4];
-                for &sy in &rows[..taps as usize] {
-                    for &sx in &columns[..taps as usize] {
-                        let rgba = read(sx, sy);
-                        let alpha = rgba[3];
-                        for c in 0..3 {
-                            sum[c] += rgba[c] * alpha;
-                        }
-                        sum[3] += alpha;
+                let mut add = |rgba: [f32; 4]| {
+                    let alpha = rgba[3];
+                    for c in 0..3 {
+                        sum[c] += rgba[c] * alpha;
                     }
-                }
-                let [r, g, b, a] = sum;
-                let rgb = [r, g, b].map(|v| v / a.max(0.00001));
+                    sum[3] += alpha;
+                };
+                let finish =
+                    |[r, g, b, a]: [f32; 4]| ([r, g, b].map(|v| v / a.max(0.00001)), a * inv);
+                let (rgb, alpha) = if CODE_TABLE && taps == 2 {
+                    // Group four cheap table reads before testing coverage.
+                    // A fully opaque footprint needs no premultiplication.
+                    // Keep the row-major addition order for identical rounding.
+                    let [x0, x1] = *columns;
+                    let [y0, y1] = rows;
+                    let samples = [read(x0, y0), read(x1, y0), read(x0, y1), read(x1, y1)];
+                    if samples.iter().fold(true, |opaque, s| opaque & (s[3] == 1.)) {
+                        let rgb = std::array::from_fn(|c| {
+                            (samples[0][c] + samples[1][c] + samples[2][c] + samples[3][c]) * 0.25
+                        });
+                        (rgb, 1.)
+                    } else {
+                        for sample in samples {
+                            add(sample);
+                        }
+                        finish(sum)
+                    }
+                } else {
+                    for &sy in &rows[..taps as usize] {
+                        for &sx in &columns[..taps as usize] {
+                            add(read(sx, sy));
+                        }
+                    }
+                    finish(sum)
+                };
                 let [r, g, b] = color(rgb);
-                bmp.extend_from_slice(&[b, g, r, byte(a * inv)]);
+                bmp.extend_from_slice(&[b, g, r, byte(alpha)]);
             }
         }
         Self {
@@ -259,6 +288,7 @@ fn output_table(hdr: bool) -> &'static [u8] {
             .collect()
     })
 }
+#[inline(always)]
 fn map_color(rgb: [f32; 3], transfer: f32, gamut: f32, white: f32, table: &[u8]) -> [u8; 3] {
     if transfer == 0. && gamut == 0. {
         return rgb.map(byte);
@@ -277,8 +307,10 @@ fn map_color(rgb: [f32; 3], transfer: f32, gamut: f32, white: f32, table: &[u8])
         _ if gamut == 3. => rgb.map(|v| if v < 0.03125 { v / 16. } else { v.powf(1.8) }),
         _ => rgb.map(|v| samples::srgb(v.abs()).copysign(v)),
     };
+    // The largest output table ends at 32768. A saturating u16 cast
+    // covers every index and avoids three float-to-u64 conversions.
     samples::convert(linear, gamut, false)
-        .map(|v| table[((v * 4096. + 0.5) as usize).min(table.len() - 1)])
+        .map(|v| table[((v * 4096. + 0.5) as u16 as usize).min(table.len() - 1)])
 }
 
 // A top-down sRGB BITMAPV5HEADER lets WinUI consume the BGRA pixels
@@ -410,30 +442,38 @@ mod tests {
                         let i = x + y * width;
                         let r = i.wrapping_mul(27077) as u16 & max;
                         let g = [0, max / 2, 65415, u16::MAX][i as usize % 4];
-                        let a = [0, max / 2, max, u16::MAX][(i / 7) as usize % 4];
+                        // Exercise opaque and mixed four-sample footprints
+                        // in the same row, including a single code below full.
+                        let a = if x < width / 3 {
+                            max
+                        } else {
+                            [0, max / 2, max, u16::MAX, max - 1][(i / 7) as usize % 5]
+                        };
                         for v in [r, g, max - r, a] {
                             bytes.extend(v.to_ne_bytes().map(std::mem::MaybeUninit::new));
                         }
                     }
                 }
-                let plane = super::super::PixelPlane {
-                    width,
-                    height,
-                    pitch,
-                    bytes: &bytes,
-                    encoding: Encoding::Unorm {
-                        bits,
-                        transfer,
-                        gamut: 2.,
-                        narrow: false,
-                    },
-                };
-                let fast = Preview::from_plane(plane, None);
-                let reference = Preview::render(plane, None, false);
-                assert!(
-                    fast.bmp == reference.bmp,
-                    "transfer {transfer}, {bits} bits, {width}x{height}"
-                );
+                for gamut in [0., 1., 2.] {
+                    let plane = super::super::PixelPlane {
+                        width,
+                        height,
+                        pitch,
+                        bytes: &bytes,
+                        encoding: Encoding::Unorm {
+                            bits,
+                            transfer,
+                            gamut,
+                            narrow: false,
+                        },
+                    };
+                    let fast = Preview::from_plane(plane, None);
+                    let reference = Preview::render(plane, None, false);
+                    assert!(
+                        fast.bmp == reference.bmp,
+                        "transfer {transfer}, gamut {gamut}, {bits} bits, {width}x{height}"
+                    );
+                }
             }
         }
     }
