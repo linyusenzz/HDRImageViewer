@@ -64,7 +64,7 @@ $preview = .\rust\package-msix.ps1
 
 1. 后台线程用 libheif 解码主图，由 `Plane` 独占解码结果，同时保留真实行跨度、位深和 NCLX 色彩信息。查看器的单边上限为 131,072 像素，单层解码像素上限为 1 GiB。各格式还受解码器限制。
 2. D3D11 从原生缓冲直接初始化不可变纹理。上传仍需 CPU 到 GPU 的传输。应用无需额外分配一份 CPU 全图和一份 CPU 预览图。纹理创建完成后即可释放原生图像。
-3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。单层图缩小时按透明度加权，最多采样 16 × 16 个点。高反差图案可能出现混叠或亮度偏差，详见[离屏对照](PARITY.md#离屏逐像素对照)。放大和平移使用原尺寸纹理，空闲回收后按需恢复。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。
+3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩放单层静态图片时，优先在线性光下预乘透明度后滤波。放大时只转换可见块和滤波边界。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。支持的分块 HDR 图片在适应窗口时通过计算着色器按面积缩小。临时预览纹理预算为 64 MiB，超过预算或设备不支持时仍可回退到原有采样路径。详见[离屏对照](PARITY.md#离屏逐像素对照)。
 4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息，保留 16 位样本，浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
 5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
 6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。Radiance RGBE / XYZE 由 Rust 解码。
@@ -112,6 +112,8 @@ $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
 ```
 
 批量和动态照片测试还需要本地 FFmpeg。所有桌面测试脚本都接受 `-Viewer`，可传入解压后的 `hdr-image-viewer.exe` 绝对路径。正式版与 Rust 版的[批量 PNG 性能和内存对照](PARITY.md#批量-png-的内存占用)包含采样方法、逐像素校验和原始数据。
+
+运行交互脚本时请预留桌面，单独运行每个脚本。若调用终端处于后台且 Windows 拒绝激活新窗口，可仅在本次测试进程设置 `$env:HDRIV_TEST_ACTIVATE_CANVAS='1'`。启动时助手会核对窗口所属进程，必要时短暂置顶并单击测试画布。默认关闭此行为。计时脚本 `compare-view.ps1 -KeepVisible` 可将两版的测试窗口分别置顶到该轮结束，保持桌面采样点可见。计时按目标进程投递按键，无需单击。
 
 下列可选测试需要本地样图。缓存测试用两张按文件名自然排序时相邻的 BT.2020 10 位不透明测试图。单独运行 `bench::decode_and_upload` 时可以将 `HDR_VIEWER_BENCH_INPUT` 设为分号分隔的其他图片路径。
 

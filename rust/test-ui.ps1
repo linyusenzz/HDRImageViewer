@@ -308,19 +308,28 @@ try {
     Start-TestViewer $pq $gain
     Assert-ViewerText 'FolderPositionText Text "1 / 2"'
     Assert-ViewerText '16 bit · PQ'
+    # Exercise the first flyout before changing files, with keyboard input only.
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+F10'
+    Assert-ViewerText '复制路径'
+    Assert-ViewerText '在文件资源管理器中显示'
+    Invoke-ViewerInput send-keys --via send-input 'ESC'
+    Assert-ViewerText '复制路径' -Absent
     Invoke-ViewerInput invoke FilmstripItem2
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
     Assert-ViewerText '完整 HDR'
     Assert-ViewerText '关闭信息面板'
     Invoke-ViewerInput invoke '切换增益图模式'
     Assert-ViewerText '自适应 HDR'
-    # Give keyboard focus to the canvas as a user would after changing mode.
-    # Avoid retargeting the flyout while WinUI queues pointer-release focus.
+    # Repeat on a gain map after changing mode, then exercise the mouse route.
     Invoke-ViewerInput click '图片查看区'
     Start-Sleep -Milliseconds 300
-    Invoke-ViewerInput send-keys --via send-input 'SHIFT+F10'
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+F10'
     Assert-ViewerText '复制路径'
     Assert-ViewerText '在文件资源管理器中显示'
+    Invoke-ViewerInput send-keys --via send-input 'ESC'
+    Assert-ViewerText '复制路径' -Absent
+    Invoke-ViewerInput click '图片查看区' --right
+    Assert-ViewerText '复制路径'
     Invoke-ViewerInput send-keys --via send-input 'ESC'
     Assert-ViewerText '复制路径' -Absent
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
