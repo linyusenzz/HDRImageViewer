@@ -82,7 +82,9 @@ pub(super) fn parse(mut bytes: &[u8]) -> Option<(Metadata, &[u8])> {
     let encoding = bytes.split_off(..n)?;
     let size = u32::from_be_bytes(bytes.split_off(..4)?.try_into().ok()?) as usize;
     let profile = bytes.split_off(..size)?;
-    if !metadata.use_base {
+    // With both optional fields absent, keep the release viewer's Display P3
+    // default from Metadata::iso. Explicit colour data still has to resolve.
+    if !metadata.use_base && (!encoding.is_empty() || !profile.is_empty()) {
         metadata.alternate_gamut =
             compact(encoding).or_else(|| color::icc(profile).map(|c| c.gamut))?;
     }
@@ -149,6 +151,31 @@ fn compact(encoding: &[u8]) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absent_alternate_colour_does_not_mask_invalid_fields() {
+        let mut header = vec![0, 0, 61, 0, 0, 0, 0, 0];
+        for v in [0u32, 2, 0, 2, 1, 0, 0] {
+            header.extend(v.to_be_bytes());
+            header.extend(1u32.to_be_bytes());
+        }
+        let codes = b"\xff\x0a";
+        let make = |fields: &[u8]| [header.as_slice(), fields, codes].concat();
+        let empty = make(&[0; 5]);
+        let (meta, map) = parse(&empty).unwrap();
+        assert!(!meta.use_base);
+        assert_eq!(meta.alternate_gamut, 1.0);
+        assert_eq!(map, codes);
+        let bt2020 = make(&[3, 0x90, 0xc7, 0x0d, 0, 0, 0, 0]);
+        assert_eq!(parse(&bt2020).unwrap().0.alternate_gamut, 2.0);
+        assert!(parse(&make(&[1, 0x90, 0, 0, 0, 0])).is_none());
+        assert!(parse(&make(&[0, 0, 0, 0, 1, 0])).is_none());
+        assert!(parse(&make(&[0, 0, 0, 0, 3])).is_none());
+        for n in 0..empty.len() {
+            assert!(parse(&empty[..n]).is_none());
+        }
+    }
+
     #[test]
     fn compact_primaries_and_malformed_boxes() {
         assert_eq!(compact(&[1]), Some(0.0));

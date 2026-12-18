@@ -330,6 +330,36 @@ mod tests {
     use super::*;
     use std::{fs, process::Command};
 
+    crate::native::native_api! {
+        BrotliEncoder,"libbrotlienc.dll";
+        BrotliEncoderMaxCompressedSize(usize)->usize;
+        BrotliEncoderCompress(i32,i32,i32,usize,*const u8,*mut usize,*mut u8)->i32;
+    }
+
+    fn brob(bundle: &[u8]) -> Vec<u8> {
+        let api = BrotliEncoder::get().unwrap();
+        // SAFETY: both slices live through the synchronous encoder call.
+        // The four-byte inner box type is outside the compressed stream.
+        unsafe {
+            let mut len = (api.BrotliEncoderMaxCompressedSize)(bundle.len());
+            assert_ne!(len, 0);
+            let mut payload = vec![0; 4 + len];
+            payload[..4].copy_from_slice(b"jhgm");
+            let ok = (api.BrotliEncoderCompress)(
+                4,
+                22,
+                0,
+                bundle.len(),
+                bundle.as_ptr(),
+                &mut len,
+                payload[4..].as_mut_ptr(),
+            );
+            assert_eq!(ok, 1);
+            payload.truncate(4 + len);
+            payload
+        }
+    }
+
     #[test]
     #[ignore = "requires the release integration samples and the pinned cjxl encoder"]
     fn lossless_alpha_linear_and_gain_maps() {
@@ -385,7 +415,6 @@ mod tests {
             unsafe { std::slice::from_raw_parts(original.data().cast::<u16>(), data.len()) };
         assert!(pixels.iter().eq(&data));
         let stream = fs::read(&alpha).unwrap();
-        let mut container = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
         let mut bundle = vec![0, 0, 61, 0, 0, 0, 0, 0x40];
         for v in [0u32, 2, 0, 2, 1, 0, 0] {
             bundle.extend(v.to_be_bytes());
@@ -393,21 +422,33 @@ mod tests {
         }
         bundle.extend([0; 5]);
         bundle.extend(&stream);
-        for (key, payload) in [(b"jhgm", &bundle), (b"jxlc", &stream)] {
-            container.extend(((payload.len() + 8) as u32).to_be_bytes());
-            container.extend(key);
-            container.extend(payload);
-        }
         let combined = temp.join("combined.jxl");
-        fs::write(&combined, container).unwrap();
-        let Pixels::Gain(pair) = decode(&combined, &Scratch::default()).unwrap().pixels else {
-            panic!("missing jhgm")
+        let check_pair = |kind: &[u8; 4], data: &[u8], use_base: bool| {
+            let mut container = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+            for (key, payload) in [(kind, data), (b"jxlc", stream.as_slice())] {
+                container.extend(((payload.len() + 8) as u32).to_be_bytes());
+                container.extend(key);
+                container.extend(payload);
+            }
+            fs::write(&combined, container).unwrap();
+            let Pixels::Gain(pair) = decode(&combined, &Scratch::default()).unwrap().pixels else {
+                panic!("missing gain map for {kind:?}, use_base={use_base}")
+            };
+            assert_eq!(pair.meta.headroom, [0.0, 2.0]);
+            assert_eq!(pair.meta.use_base, use_base);
+            if !use_base {
+                assert_eq!(pair.meta.alternate_gamut, 1.0);
+            }
+            let Pixels::Encoded8(map, _) = pair.map.pixels else {
+                panic!()
+            };
+            assert_eq!(map, jxl);
         };
-        assert_eq!(pair.meta.headroom, [0.0, 2.0]);
-        let Pixels::Encoded8(map, _) = pair.map.pixels else {
-            panic!()
-        };
-        assert_eq!(map, jxl);
+        check_pair(b"jhgm", &bundle, true);
+        // Alternate space requested, but both optional colour fields omitted.
+        bundle[7] = 0;
+        check_pair(b"jhgm", &bundle, false);
+        check_pair(b"brob", &brob(&bundle), false);
 
         // The release parser fixtures use random codestream bytes and zero
         // gamma, so only verify their brob envelope and compact primaries.
