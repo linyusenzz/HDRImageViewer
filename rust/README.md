@@ -30,6 +30,8 @@ $preview = .\rust\package-msix.ps1
 
 指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键（也可按住 Shift）、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片、按 0 或 Ctrl+0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或在信息栏里更改显示模式，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
 
+系统启用动画时，加减号、缩放按钮、缩放菜单和滚轮会平滑过渡到新倍率。连续滚动时可随时反向，拖动滑块或捏合时画面直接跟随手势。原图纹理已回收时仍能直接切换到缓存的居中 100% 和适应窗口。详见[缩放实测](PARITY.md#缩放过渡与桌面回读)。
+
 底栏的胶片栏开关会保留偏好。只有一张图片时开关不可点击。将指针停在图片格式或尺寸上，可查看文件名、HDR 类型和当前渲染尺寸。
 
 左上角出现「动态」时点击或按空格键播放，再按一次停止。每张图默认静音。支持同名 MOV、MP4、M4V，以及 JPEG、HEIC、HEIF 和 AVIF 的内嵌视频。详情面板列出视频来源与可识别的编码参数。需要可用的 Windows 媒体解码器。HDR 屏幕上，PQ、HLG 和未标记传递函数的高位深 HEVC 视频优先使用 FP16 scRGB。SDR 视频、SDR 屏幕或浮点输出失败时使用 BGRA8。播放时可在「详情」→「动态照片」核对实际纹理格式。播放结束后恢复原图。
@@ -84,10 +86,10 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 
 1. 后台线程用 libheif 解码主图，由 `Plane` 独占解码结果，同时保留真实行跨度、位深和 NCLX 色彩信息。查看器的单边上限为 131,072 像素，单层解码像素上限为 1 GiB。各格式还受解码器限制。
 2. D3D11 从原生缓冲直接初始化不可变纹理。上传仍需 CPU 到 GPU 的传输。应用无需额外分配一份 CPU 全图和一份 CPU 预览图。纹理创建完成后即可释放原生图像。
-3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩放单层静态图片时，优先在线性光下预乘透明度后滤波。放大时只转换可见块和滤波边界。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。支持的分块 HDR 图片在适应窗口时通过计算着色器按面积缩小。临时预览纹理预算为 64 MiB，超过预算或设备不支持时仍可回退到原有采样路径。详见[离屏对照](PARITY.md#离屏逐像素对照)。
+3. GPU 对低位对齐的 10/12 位样本做归一化，按 PQ 或 HLG 解码并转换色域。缩放单层静态图片时，优先在线性光下预乘透明度后滤波。放大时只转换可见块和滤波边界。单边超过 16,384 像素时沿长边分块上传，重叠区域也计入纹理缓存。支持的分块 HDR 图片在适应窗口时通过计算着色器按面积缩小。临时预览纹理预算为 64 MiB。大图超过预算又需要大幅缩小时，尝试按面积累加到较小的目标纹理，保留孤立高光。无法分配纹理或设备不支持时仍可回退到原有采样路径。详见[离屏对照](PARITY.md#离屏逐像素对照)。
 4. JPEG、PNG、BMP、TIFF、GIF 和 WebP 通过 WIC 读取，动图只读首帧。WebP 依赖系统解码器。PNG 读取 cICP 信息，保留 16 位样本，浮点 TIFF 和 JPEG XR 通过 WIC 读取线性像素。ICC 优先解析标识和 D50 色度矩阵，可识别 P3、BT.2020、Adobe RGB、ProPhoto 等常用配置。
 5. Ultra HDR JPEG 优先读取 ISO 21496-1 元数据，也可解析 Adobe XMP。WIC 分别解码主图和增益图，增益数据保留原始码值。HEIC / AVIF 通过 libheif 的 `tmap` 和 `dimg` 关联定位增益图。Apple JPEG 和 HEIF 系列辅助图使用单独的重建曲线，读取 XMP 或 MakerNote 的亮度余量。GPU 采样两张纹理，按增益、偏移、伽马和色域信息重建 HDR。切换模式无需重新解码。
-6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。Radiance RGBE / XYZE 由 Rust 解码。
+6. OpenEXR 使用原生 RGBA16F 缓冲直接创建纹理。JPEG XL 在进程内用 libjxl 解码 8 位、16 位、半精度浮点和透明通道，可读取普通及 Brotli 压缩的 `jhgm` 增益图。[备用色域字段省略时](PARITY.md#jpeg-xl-增益图的备用色域)保留增益图并沿用正式版的 Display P3 默认值。Radiance RGBE / XYZE 由 Rust 解码。
 7. 优先预加载翻图方向的近邻。若在同一相册内跳出预加载范围，仍可在缓存预算内复用上一张图的纹理（最大 128 MiB）。这张图不会加入后台读取队列。跨过多张图片时先显示目标图，停留 500 毫秒后再补周围的图与缺失的缩略图。普通相邻翻图不等待。默认前后各 5 张，可关闭或设为每侧 1 至 12 张。缓存按路径、文件大小和修改时间校验。默认跳过脱机和标有按需下载属性的条目，关闭「避免下载云端文件」后，后台预加载和胶片栏可能触发文件下载。相邻和最近查看的纹理预算合计 256 MiB，包含增益图和多级纹理，不含当前图片、解码缓冲、驱动临时分配和交换链。超预算的图片仍可直接打开。
 8. 文件夹索引监听变化通知，在不支持通知的目录中短暂缓存结果。胶片栏只创建可见范围附近的控件，用解码缓冲生成小预览，按需加载其他本地文件。WIC 支持先缩放再取像素，部分原生格式仍需整图解码。启用默认保护时，对云端占位文件只查询系统缩略图缓存，主动打开图片可能触发下载。
 9. 单张、裁剪和批量导出共用 GPU 转换。JPEG XL 在进程内送入 libjxl。AVIF 和 HEIC 在着色器里将 BT.2020 转为 10 位全范围 YUV，计算场景亮度统计，分别交给 libavif 和 libheif。JPEG XR 使用系统 WIC 编码器。增益图导出则将线性 BT.2100 半精度数据送入 libultrahdr。以上路径均不需要外部编码程序或临时 PNG。
@@ -129,6 +131,8 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 ```powershell
 $sha = (Get-FileHash .\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip).Hash
 $official = ".\rust\target\compare\$sha\HdrImageViewer.exe"
+.\rust\test-zoom-motion.ps1 -Official $official
+.\rust\test-gamut-refresh.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-activation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-crop-navigation.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
 .\rust\test-layout.ps1 -Official $official -Integration .\artifacts\integration-1.0.50
@@ -184,6 +188,8 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 测试使用两版渲染器离屏捕获 97 对 FP16 帧，不启动查看器窗口。每次在 `rust/target/frames-*` 下保留两版原始帧、`frames.tsv`、`comparison.csv` 和 `probes.csv`，控制台列出最大的十组差异。`probes.csv` 对比 Rust 单像素回读与同版整帧的四个位置。详见[对照结果和已知偏差](PARITY.md#离屏逐像素对照)。计时仍使用原有的 `-Images` 参数，独立运行。
 
 ### 本机对照结果
+
+[预览包 55cc87f9 的桌面实测](PARITY.md#缩放过渡和高光修复后的桌面实测)记录四图组与全景图的首帧、翻图和内存。[五种格式解码计时](PARITY.md#高光和增益图修复后的解码复测)包含两种测试顺序。[缩放过渡与桌面回读](PARITY.md#缩放过渡与桌面回读)列出中间位置与到达目标倍率的时间。
 
 [预览包 77932f2c 的桌面实测](PARITY.md#窗口复用和大图缓存更新后的实测)包含首帧、翻图、独占及共享显存。[五种格式的后台实测](PARITY.md#并行生成缩略图后的解码复测)记录解码和纹理提交。[窗口复用与裁剪翻图](PARITY.md#再次启动与裁剪中翻图)记录与正式版的交互对照。
 
