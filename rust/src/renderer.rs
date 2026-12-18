@@ -19,6 +19,7 @@ use crate::{
     settings::Controls,
 };
 use samples::Grid;
+use std::mem::MaybeUninit;
 use windows::{
     Win32::{
         Foundation::{E_POINTER, HMODULE, RECT},
@@ -284,6 +285,42 @@ pub struct Uploader {
     pub scratch: crate::decode::Scratch,
     device: ID3D11Device,
 }
+
+// Only a shared borrow of decoded pixels crosses into the CPU worker. Keep
+// decoder ownership, D3D resources and deferred contexts on the loader.
+#[derive(Clone, Copy)]
+struct PixelPlane<'a> {
+    width: u32,
+    height: u32,
+    encoding: Encoding,
+    pitch: u32,
+    bytes: &'a [MaybeUninit<u8>],
+}
+
+impl PixelPlane<'_> {
+    fn data(self) -> D3D11_SUBRESOURCE_DATA {
+        D3D11_SUBRESOURCE_DATA {
+            pSysMem: self.bytes.as_ptr().cast(),
+            SysMemPitch: self.pitch,
+            ..Default::default()
+        }
+    }
+
+    fn samples(self, gain_grid: Option<(u32, u32)>) -> Option<Box<Grid>> {
+        if gain_grid.is_none() && !self.encoding.hdr() {
+            return None;
+        }
+        let size = (self.width, self.height);
+        // SAFETY: plane_data validated dimensions, row pitch and storage.
+        let mut samples =
+            unsafe { Grid::capture(self.encoding, &self.data(), size, gain_grid.unwrap_or(size)) };
+        if gain_grid.is_none() {
+            samples.decode(self.encoding, None);
+        }
+        Some(Box::new(samples))
+    }
+}
+
 pub struct Prepared {
     // Return a buffer only on delivery, so a cancelled upload can't leave
     // a spare allocation behind after the window's idle timer fires.
@@ -616,7 +653,8 @@ impl Uploader {
         if texture.samples.is_some() {
             let _ = texture.constants(self.controls, [1., 1., 0., 0.]);
         }
-        if self.controls.prefs.filmstrip {
+        // Gain-map thumbnails also need the pair's metadata.
+        if self.controls.prefs.filmstrip && texture.has_gain() {
             texture.thumbnail = thumbnail::Preview::from_image(image).ok();
         }
         let commands = deferred
@@ -632,9 +670,7 @@ impl Uploader {
         })
     }
 
-    // The returned data borrows image. Only pass it to synchronous consumers
-    // while the validated image and its native decoder allocation remain alive.
-    fn plane_data(image: &Image, raw: bool) -> Result<(Encoding, D3D11_SUBRESOURCE_DATA), String> {
+    fn plane_data(image: &Image, raw: bool) -> Result<PixelPlane<'_>, String> {
         let (width, height) = (image.width, image.height);
         let count = crate::decode::pixel_count(width, height, 4)?;
         let (encoding, data, pitch) = match &image.pixels {
@@ -719,12 +755,19 @@ impl Uploader {
             _ => return Err("Image buffer size does not match its dimensions".to_owned()),
         };
         crate::decode::pixel_count(width, height, encoding.bytes_per_pixel())?;
-        let data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: data,
-            SysMemPitch: pitch,
-            ..Default::default()
-        };
-        Ok((encoding, data))
+        // SAFETY: the image owns one allocation with height rows of the
+        // validated format. Native rows may have uninitialized padding.
+        // Stop at the last pixel, even when there is no final padding.
+        let len =
+            pitch as usize * (height - 1) as usize + width as usize * encoding.bytes_per_pixel();
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast(), len) };
+        Ok(PixelPlane {
+            width,
+            height,
+            encoding,
+            pitch,
+            bytes,
+        })
     }
 
     fn plane(
@@ -734,31 +777,42 @@ impl Uploader {
         deferred: &mut Option<ID3D11DeviceContext>,
         gain_grid: Option<(u32, u32)>,
     ) -> Result<Texture, String> {
-        let (width, height) = (image.width, image.height);
-        let (encoding, data) = Self::plane_data(image, raw)?;
-        // Plane owns the libheif decode buffer. All three inputs remain
-        // borrowed until D3D11 has read the last row.
-        let mut texture = if width.max(height) > crate::decode::TEXTURE_SIDE {
-            unsafe { self.upload_strips(width, height, encoding, &data, deferred) }
-        } else {
-            unsafe { self.upload(width, height, encoding, &data, deferred) }
-        }
-        .map_err(describe)?;
-        if gain_grid.is_some() || encoding.hdr() {
-            // Each plane is validated above, and still owned by image.
-            let mut samples = unsafe {
-                Grid::capture(
-                    encoding,
-                    &data,
-                    (width, height),
-                    gain_grid.unwrap_or((width, height)),
-                )
-            };
-            if gain_grid.is_none() {
-                samples.decode(encoding, None);
+        let plane = Self::plane_data(image, raw)?;
+        let (width, height, encoding) = (plane.width, plane.height, plane.encoding);
+        let filmstrip = self.controls.prefs.filmstrip && gain_grid.is_none();
+        let sample = move || {
+            (
+                plane.samples(gain_grid),
+                filmstrip.then(|| thumbnail::Preview::from_plane(plane, None)),
+            )
+        };
+        // SAFETY: the image and its validated rows live through the last
+        // upload. The worker never uses the D3D context.
+        let mut upload = || unsafe {
+            if width.max(height) > crate::decode::TEXTURE_SIDE {
+                self.upload_strips(width, height, encoding, &plane.data(), deferred)
+            } else {
+                self.upload(width, height, encoding, &plane.data(), deferred)
             }
-            texture.samples = Some(Box::new(samples));
-        }
+        };
+        // Overlap the sparse CPU reads with the driver copying a large
+        // plane. Keep tiny images and paired gain maps on the serial path.
+        let (result, sampled) =
+            if gain_grid.is_none() && encoding.hdr() && plane.bytes.len() >= 8 * 1024 * 1024 {
+                std::thread::scope(|scope| {
+                    let worker = std::thread::Builder::new().spawn_scoped(scope, sample);
+                    let result = upload();
+                    let sampled = worker
+                        .ok()
+                        .map(|job| job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                    (result, sampled)
+                })
+            } else {
+                (upload(), None)
+            };
+        let mut texture = result.map_err(describe)?;
+        // Also covers OS thread creation failure.
+        (texture.samples, texture.thumbnail) = sampled.unwrap_or_else(sample);
         Ok(texture)
     }
 
@@ -1245,6 +1299,41 @@ mod tests {
         r.trim_allocations();
         r.select(previous);
         assert_eq!(first, readback(&r).unwrap());
+    }
+
+    #[test]
+    fn large_upload_preserves_metering_filmstrip_and_display() {
+        let mut r = reference_renderer(256, 64);
+        // An 8 MiB FP16 image with a horizontal boundary aligned to both
+        // the metering grid and the downscaled presentation pixels.
+        let mut pixels = [0x4000, 0x4000, 0x4000, 0x3c00].repeat(2048 * 256);
+        pixels.extend([0x4400, 0x4400, 0x4400, 0x3c00].repeat(2048 * 256));
+        let image = Image {
+            width: 2048,
+            height: 512,
+            pixels: Pixels::Half(pixels, 0.),
+        };
+        let expected = thumbnail::Preview::from_image(&image).unwrap();
+        for filmstrip in [true, false] {
+            r.controls.prefs.filmstrip = filmstrip;
+            r.load(&image).unwrap();
+            assert_eq!(
+                r.thumbnail().map(|p| p.bmp),
+                filmstrip.then(|| expected.bmp.clone())
+            );
+            let texture = r.source_texture().unwrap();
+            let stats = texture
+                .samples
+                .as_ref()
+                .unwrap()
+                .stats(None, 0., 0., false, None);
+            assert_eq!((stats.peak, stats.percentile), (4., 4.));
+            assert!((stats.average - 3.).abs() < 1e-5);
+            let frame = readback(&r).unwrap();
+            for (y, light) in [(16, 2.), (48, 4.)] {
+                assert!((half(frame[y * 256 + 128][0]) - light).abs() < 0.005);
+            }
+        }
     }
 
     #[test]

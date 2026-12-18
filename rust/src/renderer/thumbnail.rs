@@ -57,9 +57,16 @@ impl Preview {
             Pixels::Gain(pair) => (&pair.base, Some(pair.meta)),
             _ => (image, None),
         };
-        let (encoding, data) = Uploader::plane_data(image, false)?;
+        Ok(Self::from_plane(Uploader::plane_data(image, false)?, meta))
+    }
+
+    pub(super) fn from_plane(
+        plane: super::PixelPlane<'_>,
+        meta: Option<crate::gain::Metadata>,
+    ) -> Self {
+        let (encoding, data) = (plane.encoding, plane.data());
         let narrow = encoding.narrow_scale();
-        let (width, height) = (image.width, image.height);
+        let (width, height) = (plane.width, plane.height);
         let (w, h) = Self::size(width, height);
         let (transfer, gamut, white) = match encoding {
             Encoding::Half { gamut, white } => (5., gamut, white),
@@ -169,10 +176,10 @@ impl Preview {
                 bmp.extend_from_slice(&[b, g, r, byte(a * inv)]);
             }
         }
-        Ok(Self {
+        Self {
             bmp: bmp.into(),
             aspect: width as f64 / height as f64,
-        })
+        }
     }
 }
 
