@@ -1,5 +1,6 @@
 # Shared by the desktop smoke tests. Scope all inputs to the launched PID.
 function Start-TestViewer([string]$Image, [string]$Also, [string]$Third) {
+    $script:canvasActivationUsed = $false
     $start = @{ FilePath = $exe; WindowStyle = 'Hidden'; PassThru = $true }
     if ($Image) { $start.ArgumentList = @('"' + $Image + '"') }
     if ($Also) { $start.ArgumentList += '"' + $Also + '"' }
@@ -11,6 +12,7 @@ function Start-TestViewer([string]$Image, [string]$Also, [string]$Third) {
         $process.Refresh()
         if (!$process.HasExited -and ![ViewerForeground]::Matches($process.Id)) {
             [ViewerForeground]::ClickCanvas($process.MainWindowHandle, $process.Id)
+            $script:canvasActivationUsed = $true
         }
     }
 }

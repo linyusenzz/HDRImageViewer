@@ -8,6 +8,9 @@ param(
     [switch]$PreviewOnly,
     [switch]$LegacyPreview,
     [switch]$EndOnly,
+    [switch]$CheckShortcut,
+    [switch]$SkipExport,
+    [switch]$SkipImageMenu,
     [ValidateRange(1,20)][int]$Rounds = 2
 )
 $ErrorActionPreference = 'Stop'
@@ -169,12 +172,14 @@ function Test-MoreClick([string]$Build, [int]$Round) {
         $hwnd = $process.MainWindowHandle
         $window = [Windows.Automation.AutomationElement]::FromHandle($hwnd)
         if (!$window -or $window.Current.ProcessId -ne $process.Id) { throw 'Unexpected viewer window' }
-        $stage = 'open export options'
-        Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
-        Wait-ViewerText 'CloseButton Button "取消"'
-        $stage = 'dismiss export options'
-        Invoke-ViewerInput invoke CloseButton
-        Start-Sleep -Milliseconds 400
+        if (!$SkipExport) {
+            $stage = 'open export options'
+            Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
+            Wait-ViewerText 'CloseButton Button "取消"'
+            $stage = 'dismiss export options'
+            Invoke-ViewerInput invoke CloseButton
+            Start-Sleep -Milliseconds 400
+        }
         $stage = 'resize'
         if (![ProbeSize]::Resize($hwnd,420,570)) { throw "Could not shrink $Build" }
         Start-Sleep -Milliseconds 550
@@ -183,16 +188,18 @@ function Test-MoreClick([string]$Build, [int]$Round) {
         if ([math]::Abs($size.Width-420*$dpi/96) -gt 1 -or [math]::Abs($size.Height-570*$dpi/96) -gt 1) {
             throw "Unexpected window size $size at $dpi DPI"
         }
-        $stage = 'open image menu'
-        Assert-ActiveViewer
-        if ($Keyboard) { Invoke-ViewerInput send-keys --target $canvas --via send-input 'SHIFT+F10' }
-        else { Invoke-MenuPointer $canvas -Right }
-        Wait-ViewerText '复制为路径'
-        $stage = 'dismiss image menu'
-        Assert-ActiveViewer
-        Invoke-ViewerInput send-keys --via send-input 'ESC'
-        Wait-ViewerText '复制为路径' -Absent
-        Start-Sleep -Milliseconds 450
+        if (!$SkipImageMenu) {
+            $stage = 'open image menu'
+            Assert-ActiveViewer
+            if ($Keyboard) { Invoke-ViewerInput send-keys --target $canvas --via send-input 'SHIFT+F10' }
+            else { Invoke-MenuPointer $canvas -Right }
+            Wait-ViewerText '复制为路径'
+            $stage = 'dismiss image menu'
+            Assert-ActiveViewer
+            Invoke-ViewerInput send-keys --via send-input 'ESC'
+            Wait-ViewerText '复制为路径' -Absent
+            Start-Sleep -Milliseconds 450
+        }
         $stage = 'first click on More'
         if (Get-SettingsBounds) { throw 'Settings visible before opening More' }
         $bar = if (!$legacy) {
@@ -226,19 +233,35 @@ function Test-MoreClick([string]$Build, [int]$Round) {
             Start-Sleep -Milliseconds 40
         } while ($true)
         $samples | Export-Csv -LiteralPath (Join-Path $dir 'samples.csv')
+        $shortcut = $null
         if (!$visible -or ($bar -and !$expanded)) {
             winapp ui inspect -a $process.Id --depth 16 | Out-String -Width 900 | Set-Content -LiteralPath (Join-Path $dir 'after-click.txt')
+        } elseif ($CheckShortcut -and !$isOfficial) {
+            # Do not move focus back to the canvas. Test the actual focus left by dismissal.
+            $stage = 'dismiss More and open the inspector with I'
+            Assert-ActiveViewer
+            Invoke-ViewerInput send-keys --via send-input 'ESC'
+            Start-Sleep -Milliseconds 450
+            if (Get-SettingsBounds) { throw 'Settings still visible after Esc' }
+            Wait-ViewerText 'InspectorSectionSelector' -Absent
+            Assert-ActiveViewer
+            Invoke-ViewerInput send-keys --via send-input 'vk=0x49'
+            Wait-ViewerText 'InspectorSectionSelector'
+            $shortcut = $true
         }
         if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'Changed input file' }
         [pscustomobject]@{
             Build = $Build; Round = $Round; Dpi = $dpi
+            CanvasActivation = $script:canvasActivationUsed
+            InspectorShortcut = $shortcut
             MoreId = $more
             HitTest = $moreBounds.HitTest
             MoreWidthDip = [math]::Round($moreBounds.Width*96/$dpi, 2)
             MoreHeightDip = [math]::Round($moreBounds.Height*96/$dpi, 2)
             SettingsWidthDip = if ($lastVisible) { [math]::Round($lastVisible.Width*96/$dpi, 2) }
             SettingsHeightDip = if ($lastVisible) { [math]::Round($lastVisible.Height*96/$dpi, 2) }
-            ImageMenu = if ($Keyboard) { 'Shift+F10' } else { 'RightClick' }
+            ExportDialog = !$SkipExport
+            ImageMenu = if ($SkipImageMenu) { 'None' } elseif ($Keyboard) { 'Shift+F10' } else { 'RightClick' }
             EndOnly = $EndOnly.IsPresent
             FirstVisibleMs = $visibleAt; FirstMissingAfterOpenMs = $missingAt
             Samples = $samples.Count; ObservedMs = $ms; CommandBarExpanded = $expanded
