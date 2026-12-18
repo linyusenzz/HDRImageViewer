@@ -1,9 +1,11 @@
 # -Images compares full-resolution decode and texture submission time.
 # -Integration compares FP16 output, with no timing or desktop presentation.
+# -ClipboardImages compares unpublished SDR bitmap streams. The clipboard stays untouched.
 [CmdletBinding(DefaultParameterSetName='Timing')]
 param(
     [Parameter(Mandatory, ParameterSetName='Timing')][string[]]$Images,
     [Parameter(Mandatory, ParameterSetName='Frames')][string]$Integration,
+    [Parameter(Mandatory, ParameterSetName='Clipboard')][string[]]$ClipboardImages,
     [string]$Portable = (Join-Path $PSScriptRoot '..\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip'),
     [string]$Toolchain = '1.100.1',
     [Parameter(ParameterSetName='Timing')][switch]$RustFirst
@@ -33,7 +35,11 @@ if (-not $pack -or -not $sdk) { throw 'Install .NET SDK 10 and the x64 .NET 10 r
 $compiler = Join-Path $sdk.FullName 'Roslyn\bincore\csc.dll'
 $refs = Get-ChildItem -Path (Join-Path $pack.FullName 'ref\net10.0\*.dll'), (Join-Path $stage 'Vortice.*.dll'), (Join-Path $stage 'SharpGen.Runtime*.dll') |
     ForEach-Object { "/r:$($_.FullName)" }
-if ($PSCmdlet.ParameterSetName -eq 'Frames') {
+if ($PSCmdlet.ParameterSetName -eq 'Clipboard') {
+    $bench = Join-Path $stage 'ClipboardReference.dll'
+    $source = Join-Path $PSScriptRoot 'bench\ClipboardReference.cs.txt'
+    $refs += @("/r:$stage\WinRT.Runtime.dll","/r:$stage\Microsoft.Windows.SDK.NET.dll")
+} elseif ($PSCmdlet.ParameterSetName -eq 'Frames') {
     $bench = Join-Path $stage 'HdrImageViewer.IntegrationTests.dll'
     $source = Join-Path $PSScriptRoot 'bench\PreviewReference.cs.txt'
 } else {
@@ -44,6 +50,32 @@ if ($PSCmdlet.ParameterSetName -eq 'Frames') {
 if ($LASTEXITCODE) { throw 'C# benchmark build failed.' }
 
 Write-Output "C# portable SHA256 $key"
+if ($PSCmdlet.ParameterSetName -eq 'Clipboard') {
+    $dir = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\clipboard-' + [guid]::NewGuid().ToString('N')))
+    $samples = New-Item -ItemType Directory -Path (Join-Path $dir 'input')
+    $expected = New-Item -ItemType Directory -Path (Join-Path $dir 'expected')
+    $i = 0
+    foreach ($path in $ClipboardImages) {
+        $file = Get-Item -LiteralPath $path
+        if ($file.PSIsContainer -or $file.Extension -notin '.png','.jpg','.jpeg','.gif','.bmp') {
+            throw "Expected a common SDR image, got $path"
+        }
+        Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $samples "$i-$($file.Name)")
+        $i++
+    }
+    Write-Output "Reference PNGs in $expected"
+    $old = $env:HDR_VIEWER_CLIPBOARD_CASES
+    try {
+        $env:HDR_VIEWER_CLIPBOARD_CASES = $dir.FullName
+        & dotnet exec --runtimeconfig $runtime $bench $samples.FullName $expected.FullName
+        if ($LASTEXITCODE) { throw 'Reference clipboard conversion failed.' }
+        & cargo "+$Toolchain" test --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml') --locked --release --features reference-tests files::actions::clipboard_tests::compare_clipboard_png -- --exact --ignored --nocapture
+        if ($LASTEXITCODE) { throw 'Clipboard comparison failed.' }
+        return
+    } finally {
+        $env:HDR_VIEWER_CLIPBOARD_CASES = $old
+    }
+}
 if ($PSCmdlet.ParameterSetName -eq 'Frames') {
     $dir = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\frames-' + [guid]::NewGuid().ToString('N')))
     $generated = New-Item -ItemType Directory -Path (Join-Path $dir 'generated')

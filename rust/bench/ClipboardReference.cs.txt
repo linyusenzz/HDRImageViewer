@@ -1,0 +1,32 @@
+using System;
+using System.IO;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Windows.Storage.Streams;
+
+static class Wic
+{
+    static async Task Main(string[] args)
+    {
+        var asm = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "HdrImageViewer.dll"));
+        if (asm.GetName().Version != new Version(1,0,50,0)) throw new InvalidDataException("Incorrect release");
+        var method = asm.GetType("HdrImageViewer.Pages.HomePage", true)
+            .GetMethod("TryEncodeWicSrgbToPngAsync", BindingFlags.Static | BindingFlags.NonPublic)
+            ?? throw new MissingMethodException();
+        Console.WriteLine($"{asm.FullName} {method.Name}");
+        foreach (var input in Directory.GetFiles(args[0]))
+        {
+            var result = (Task<InMemoryRandomAccessStream>)method.Invoke(null, new object[] {input,CancellationToken.None});
+            using var stream = await result ?? throw new InvalidDataException("Null WIC result for " + input);
+            using var reader = new DataReader(stream.GetInputStreamAt(0));
+            uint n = checked((uint)stream.Size);
+            if (await reader.LoadAsync(n) != n) throw new EndOfStreamException();
+            byte[] bytes = new byte[n];
+            reader.ReadBytes(bytes);
+            string output = Path.Combine(args[1], Path.GetFileNameWithoutExtension(input)+".png");
+            File.WriteAllBytes(output, bytes);
+            Console.WriteLine($"{Path.GetFileName(input)} => {output} ({n} bytes)");
+        }
+    }
+}

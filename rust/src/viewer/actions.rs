@@ -257,8 +257,9 @@ impl Viewer {
                 MenuItem::item("copy", tr!(CopyMenu)),
                 MenuItem::item("path", tr!(CopyPathMenu)),
                 MenuItem::item("show", tr!(RevealMenu)),
-                MenuItem::separator("separator"),
+                MenuItem::separator("before-info"),
                 MenuItem::item("info", tr!(InfoMenu)),
+                MenuItem::separator("before-delete"),
                 MenuItem::item("delete", tr!(DeleteMenu)),
             ],
             ctx.callback(|key: windows_reactor::Key| {
@@ -404,7 +405,14 @@ impl Viewer {
         if !crop {
             selector = selector.min_width(320.);
         }
-        let mut fields: Vec<View> = vec![selector.into()];
+        let combo = |field: ComboBox| -> View {
+            if crop {
+                self.shortcut_scope(FocusKind::Adjust, field).into()
+            } else {
+                field.into()
+            }
+        };
+        let mut fields = vec![combo(selector)];
         match state.mode {
             ExportMode::Single => {
                 let title = if crop {
@@ -412,7 +420,7 @@ impl Viewer {
                 } else {
                     tr!(SaveAsDialogSingleLayerCurve)
                 };
-                fields.push(
+                fields.push(combo(
                     ComboBox::new()
                         .automation_id(if crop {
                             "CropHdrTransferSelector"
@@ -426,9 +434,8 @@ impl Viewer {
                         .selected_index(usize::from(state.hlg))
                         .on_selection_changed(
                             ctx.callback(move |i| Message::File(Update::Transfer(target, i))),
-                        )
-                        .into(),
-                );
+                        ),
+                ));
                 if state.hlg {
                     let title = tr!(SaveAsDialogHlgPeak);
                     let field = NumberBox::new()
@@ -447,7 +454,12 @@ impl Viewer {
                         .on_value_changed(
                             ctx.callback(move |v| Message::File(Update::HlgPeak(target, v))),
                         );
-                    fields.push(Self::number_field(ctx, field, Some(target)));
+                    let peak = Self::number_field(ctx, field, Some(target));
+                    fields.push(if crop {
+                        self.shortcut_scope(FocusKind::Text, peak).into()
+                    } else {
+                        peak
+                    });
                 }
                 if !crop {
                     self.strength_fields(ctx, &mut fields);
@@ -459,7 +471,7 @@ impl Viewer {
                 } else {
                     tr!(SaveAsDialogUltraHdrGainMap)
                 };
-                fields.push(
+                fields.push(combo(
                     ComboBox::new()
                         .automation_id(if crop {
                             "CropUltraHdrGainMapModeSelector"
@@ -486,9 +498,8 @@ impl Viewer {
                         .selected_index(usize::from(state.rgb))
                         .on_selection_changed(
                             ctx.callback(move |i| Message::File(Update::GainMode(target, i))),
-                        )
-                        .into(),
-                );
+                        ),
+                ));
                 let gamut = if crop {
                     tr!(CropUltraHdrBaseGamut)
                 } else {
@@ -586,6 +597,15 @@ impl Viewer {
                 self.file_actions.dialog = Some((key, command));
                 self.file_actions.modal_guard.set(true);
             }
+            Command::Info if self.crop.is_some() => {
+                // Alt+Enter changes the saved preference without opening the
+                // narrow overlay or displacing crop tools. I remains inactive.
+                self.controls.prefs.inspector = !self.controls.prefs.inspector;
+                self.controls
+                    .prefs
+                    .save()
+                    .map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
+            }
             Command::Info => return self.handle(Message::Action(Action::Inspector), ctx),
             Command::Path => {
                 let write = self.file_actions.begin_copy();
@@ -598,14 +618,15 @@ impl Viewer {
                 .map_err(|e| format!("{} · {e}", tr!(ContextMenuShowInExplorer)))?,
             Command::Copy => {
                 let write = self.file_actions.begin_copy();
-                // For common SDR files the original stream also preserves alpha.
-                let direct = !self.hdr
+                // Ordinary SDR photos convert to an oriented sRGB PNG on the
+                // worker. HDR and native codecs use the full GPU source.
+                let wic = !self.hdr
                     && key.path.extension().is_some_and(|s| {
                         ["png", "jpg", "jpeg", "bmp", "gif"]
                             .iter()
                             .any(|v| s.eq_ignore_ascii_case(v))
                     });
-                let bitmap = if direct {
+                let bitmap = if wic {
                     None
                 } else {
                     Some(
@@ -620,7 +641,7 @@ impl Viewer {
                 ctx.spawn_background(move |_| {
                     Message::File(Update::Copied(
                         write,
-                        file::image_package(&key.path, bitmap)
+                        file::image_package(&key, bitmap)
                             .map_err(|e| tr!(StatusCopyImageFailedFormat, key.path.display(), e)),
                     ))
                 });

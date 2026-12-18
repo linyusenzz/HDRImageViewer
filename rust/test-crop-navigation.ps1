@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Integration,
     [Parameter(Mandatory)][string]$Official,
-    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe')
+    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
+    [switch]$Shortcuts
 )
 $ErrorActionPreference = 'Stop'
 $reference = Get-Item -LiteralPath $Official
@@ -14,7 +15,8 @@ if ($reference.FullName -eq $preview.FullName) { throw 'Provide two distinct exe
 . (Join-Path $PSScriptRoot 'bench/ViewerSave.ps1')
 Add-Type -AssemblyName PresentationCore
 
-function Assert-CropNavigation([string]$Stage, [int]$Index, [switch]$Browsing) {
+function Assert-CropNavigation([string]$Stage, [int]$Index, [switch]$Browsing, [switch]$Hidden) {
+    $panels = $Browsing.IsPresent -and !$Hidden
     $expected = @(
         ('ViewerFileName Text "{0}.png"' -f $Index),
         ('FolderPositionText Text "{0} / 2"' -f $Index),
@@ -36,7 +38,9 @@ function Assert-CropNavigation([string]$Stage, [int]$Index, [switch]$Browsing) {
         foreach ($item in $expected) {
             if (!$text.Contains($item)) { $ok = $false }
         }
-        if ($text.Contains('ImageFilmstrip') -ne $Browsing.IsPresent -or
+        if ($text.Contains('ImageFilmstrip') -ne $panels -or
+            ($Shortcuts -and $text.Contains('InspectorSectionSelector') -ne $panels) -or
+            $text.Contains('删除“1.png”？') -or
             $text.Contains('ApplyCropButton') -eq $Browsing.IsPresent) { $ok = $false }
         foreach ($id in 'PreviousImageButton','NextImageButton') {
             $button = [regex]::Match($text, ('\b' + $id + ' Button "[^"]+" \([^)]+\)( \[disabled\])?'))
@@ -48,7 +52,62 @@ function Assert-CropNavigation([string]$Stage, [int]$Index, [switch]$Browsing) {
     $record = Join-Path $dir "$Stage.txt"
     $tree | Set-Content -LiteralPath $record
     if (!$ok) { throw "$build expected $Index.png at $Stage with browsing=$Browsing. See $record" }
-    Write-Output "Verified $build $Stage $Index.png at $Index / 2, filmstrip visible=$Browsing"
+    Write-Output "Verified $build $Stage $Index.png at $Index / 2, filmstrip visible=$panels"
+}
+
+function Test-CropShortcuts([string]$Canvas) {
+    # I is ignored while cropping. Check it independently from Alt+Enter.
+    Invoke-ViewerInput send-keys --target $Canvas --via send-input 'vk=0x49'
+    Invoke-ViewerInput send-keys --target $Canvas --via send-input 'ESC'
+    Assert-CropNavigation 'after-i' 1 -Browsing
+    Invoke-ViewerInput invoke TopCropButton
+    Assert-CropNavigation 'reopened' 1
+
+    Invoke-ViewerInput send-keys --target $Canvas --via send-input 'CTRL+O'
+    $deadline = [datetime]::UtcNow.AddSeconds(8)
+    $picker = $null
+    do {
+        Start-Sleep -Milliseconds 250
+        $windows = winapp ui list-windows -a $process.Id | Out-String -Width 500
+        if (!$LASTEXITCODE -and $windows -match 'HWND (\d+): "打开"') { $picker = [long]$Matches[1]; break }
+    } while ([datetime]::UtcNow -lt $deadline)
+    if (!$picker) { throw "$build missing owned Open picker" }
+    Invoke-ViewerInput invoke '取消' --type Button -w $picker
+    Assert-CropNavigation 'cancel-open' 1
+    $windows = winapp ui list-windows -a $process.Id | Out-String
+    if ($LASTEXITCODE -or $windows -match "HWND ${picker}:") {
+        throw "$build could not confirm Open picker dismissal"
+    }
+
+    # Only dismiss the confirmation. Never select a file or invoke Delete's primary button.
+    Invoke-ViewerInput send-keys --target $Canvas --via send-input 'vk=0x2e'
+    $deadline = [datetime]::UtcNow.AddSeconds(6)
+    do {
+        Start-Sleep -Milliseconds 200
+        $dialog = winapp ui inspect -a $process.Id --depth 15 | Out-String -Width 900
+        $shown = !$LASTEXITCODE -and $dialog.Contains('删除“1.png”？') -and $dialog.Contains('CloseButton')
+    } while (!$shown -and [datetime]::UtcNow -lt $deadline)
+    if (!$shown) { throw "$build missing Delete confirmation" }
+    $dialog | Set-Content -LiteralPath (Join-Path $dir 'delete-dialog.txt')
+    # The automation tree can appear before WinUI has transferred focus.
+    Invoke-ViewerInput focus CloseButton
+    Invoke-ViewerInput send-keys --target CloseButton --via send-input 'ESC'
+    Assert-CropNavigation 'cancel-delete' 1
+
+    # The release scroller cannot take keyboard focus. Use a non-button
+    # control so Enter cannot activate the previously focused crop command.
+    if ($build -eq 'official') { Invoke-ViewerInput focus ZoomSlider }
+    else { Invoke-ViewerInput focus $Canvas }
+    Invoke-ViewerInput send-keys --target $Canvas --via send-input 'vk=0x42'
+    Assert-CropNavigation 'after-b' 1
+    Add-Type -AssemblyName UIAutomationClient
+    $focus = [Windows.Automation.AutomationElement]::FocusedElement
+    if (!$focus -or $focus.Current.ProcessId -ne $process.Id) { throw 'Lost test focus' }
+    Write-Output "Focus before Alt+Enter $($focus.Current.AutomationId) $($focus.Current.ClassName)"
+    Invoke-ViewerInput send-keys --target $Canvas --via send-input 'ALT+ENTER'
+    Assert-CropNavigation 'changed-preferences' 1
+    Invoke-ViewerInput send-keys --target $Canvas --via send-input 'ESC'
+    Assert-CropNavigation 'hidden' 1 -Browsing -Hidden
 }
 
 function Assert-SdrCrop([string]$Path) {
@@ -72,7 +131,8 @@ function Assert-SdrCrop([string]$Path) {
     } finally { $stream.Dispose() }
 }
 
-$root = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\crop-navigation-' + [guid]::NewGuid().ToString('N')))).FullName
+$base = if ($Shortcuts) { [IO.Path]::GetTempPath() } else { Join-Path $PSScriptRoot 'target' }
+$root = (New-Item -ItemType Directory -Path (Join-Path $base ('crop-navigation-' + [guid]::NewGuid().ToString('N')))).FullName
 $old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_SETTINGS_DIR,$env:WINAPP_UI_WORKFLOW_ID
 $process = $null
 try {
@@ -96,27 +156,31 @@ try {
         Assert-CropNavigation 'initial' 1 -Browsing
         Invoke-ViewerInput invoke TopCropButton
         Assert-CropNavigation 'crop' 1
-        Invoke-ViewerInput click NextImageButton
-        Assert-CropNavigation 'next' 2
-        Invoke-ViewerInput click PreviousImageButton
-        Assert-CropNavigation 'previous' 1
-        # WinUI command bars consume left/right to move between buttons.
-        # Give the canvas focus before testing the viewer shortcuts.
         $canvas = if ($build -eq 'official') { 'ImageScroller' } else { '图片查看区' }
-        foreach ($step in 'right,27,2','left,25,1','end,23,2','home,24,1') {
-            $stage,$vk,$index = $step.Split(',')
-            Invoke-ViewerInput send-keys --target $canvas --via send-input "vk=0x$vk"
-            Assert-CropNavigation $stage $index
-        }
-        if ($build -eq 'rust') {
+        if ($Shortcuts) {
+            Test-CropShortcuts $canvas
+        } else {
             Invoke-ViewerInput click NextImageButton
-            Assert-CropNavigation 'before-save' 2
-            Invoke-ViewerInput invoke CropAll
-            Assert-ViewerText 'CropSize Text "384 × 96 px"'
-            $out = (New-Item -ItemType Directory -Path (Join-Path $dir '输出')).FullName
-            Save-TestImage ApplyCropButton '完整裁剪.png' '2-crop.png'
-            Assert-SdrCrop (Join-Path $out '完整裁剪.png')
-            Assert-CropNavigation 'saved' 2 -Browsing
+            Assert-CropNavigation 'next' 2
+            Invoke-ViewerInput click PreviousImageButton
+            Assert-CropNavigation 'previous' 1
+            # WinUI command bars consume left/right to move between buttons.
+            # Give the canvas focus before testing the viewer shortcuts.
+            foreach ($step in 'right,27,2','left,25,1','end,23,2','home,24,1') {
+                $stage,$vk,$index = $step.Split(',')
+                Invoke-ViewerInput send-keys --target $canvas --via send-input "vk=0x$vk"
+                Assert-CropNavigation $stage $index
+            }
+            if ($build -eq 'rust') {
+                Invoke-ViewerInput click NextImageButton
+                Assert-CropNavigation 'before-save' 2
+                Invoke-ViewerInput invoke CropAll
+                Assert-ViewerText 'CropSize Text "384 × 96 px"'
+                $out = (New-Item -ItemType Directory -Path (Join-Path $dir '输出')).FullName
+                Save-TestImage ApplyCropButton '完整裁剪.png' '2-crop.png'
+                Assert-SdrCrop (Join-Path $out '完整裁剪.png')
+                Assert-CropNavigation 'saved' 2 -Browsing
+            }
         }
         Close-TestViewer
         if (Compare-Object $hashes (Get-FileHash -LiteralPath $first,$second).Hash) {

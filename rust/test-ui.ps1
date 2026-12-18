@@ -309,10 +309,11 @@ try {
     Assert-ViewerText '16 bit · PQ'
     # Exercise the first flyout before changing files, with keyboard input only.
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+F10'
-    Assert-ViewerText '复制路径'
-    Assert-ViewerText '在文件资源管理器中显示'
+    Assert-ViewerText '复制为路径    Ctrl+Shift+C'
+    Assert-ViewerText '在文件资源管理器中显示    Ctrl+E'
+    Assert-ViewerText '文件信息    Alt+Enter'
     Invoke-ViewerInput send-keys --via send-input 'ESC'
-    Assert-ViewerText '复制路径' -Absent
+    Assert-ViewerText '复制为路径' -Absent
     Invoke-ViewerInput invoke FilmstripItem2
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
     Assert-ViewerText '完整 HDR'
@@ -323,14 +324,15 @@ try {
     Invoke-ViewerInput click '图片查看区'
     Start-Sleep -Milliseconds 300
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+F10'
-    Assert-ViewerText '复制路径'
+    Assert-ViewerText '复制为路径'
     Assert-ViewerText '在文件资源管理器中显示'
     Invoke-ViewerInput send-keys --via send-input 'ESC'
-    Assert-ViewerText '复制路径' -Absent
+    Assert-ViewerText '复制为路径' -Absent
     Invoke-ViewerInput click '图片查看区' --right
-    Assert-ViewerText '复制路径'
+    Assert-ViewerText '复制为路径'
+    Assert-ViewerText '文件信息    Alt+Enter'
     Invoke-ViewerInput send-keys --via send-input 'ESC'
-    Assert-ViewerText '复制路径' -Absent
+    Assert-ViewerText '复制为路径' -Absent
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
     Assert-ViewerText 'Window "另存为 HDR"'
     Assert-ViewerText 'PrimaryButton Button "继续"'

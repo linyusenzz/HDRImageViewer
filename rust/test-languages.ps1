@@ -2,7 +2,8 @@
 # Run on an interactive desktop with winapp. All settings and input are disposable.
 param(
     [Parameter(Mandatory)][string]$Integration,
-    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe')
+    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
+    [switch]$ClickAfterEscape
 )
 $ErrorActionPreference = 'Stop'
 $null = Get-Command winapp -ErrorAction Stop
@@ -32,6 +33,49 @@ function Confirm-Labels([string[]]$Labels) {
     } while ([datetime]::UtcNow -lt $end)
     throw "Missing UI labels in $tag - $missing. Last UI tree: $tree"
 }
+function Test-ImageMenu {
+    function Read-MenuRows($Nodes) {
+        foreach ($node in $Nodes) {
+            # WinUI also exposes the system menu at the top left of the
+            # window. Its localized MenuItem is unrelated to the image.
+            if ($node.type -eq 'MenuBar' -and $node.automationId -eq 'SystemMenuBar') { continue }
+            if ($node.type -eq 'MenuItem' -and !$node.isOffscreen) { $node }
+            if ($node.children) { Read-MenuRows $node.children }
+        }
+    }
+    $canvas = if ($tag -eq 'zh-CN') { '图片查看区' } else { $t['SurfaceImageCanvas'] }
+    Invoke-ViewerInput send-keys --target $canvas --via send-input 'SHIFT+F10'
+    # Only the JSON inspector preserves long labels, including the French shortcut.
+    $end = [datetime]::UtcNow.AddSeconds(7)
+    do {
+        Start-Sleep -Milliseconds 350
+        if ($process.HasExited) { throw "Viewer exited during $tag menu test" }
+        $tree = winapp ui inspect -a $process.Id --depth 15 --json | ConvertFrom-Json
+        $rows = @(Read-MenuRows $tree.windows.elements)
+        if (!$LASTEXITCODE -and $rows.Count -eq $imageMenu.Count) { break }
+    } while ([datetime]::UtcNow -lt $end)
+    if ($LASTEXITCODE -or $rows.Count -ne $imageMenu.Count) {
+        throw "Unexpected $tag context menu items ($($rows.Count)): $($rows.name -join ', ')"
+    }
+    $scale = [ProbeSize]::GetDpiForWindow($process.MainWindowHandle) / 96.0
+    $widths = for ($i = 0; $i -lt $imageMenu.Count; $i++) {
+        $row = $rows[$i]
+        $item = $imageMenu[$i]
+        $expected = $t[$item.GetAttribute('x:Uid')] + ' ' + $item.KeyboardAcceleratorTextOverride
+        if (($row.name -replace '\s+', ' ') -cne $expected -or $row.width -le 0 -or $row.height -le 0) {
+            throw "Expected visible $tag command '$expected', got '$($row.name)'"
+        }
+        [math]::Round($row.width / $scale)
+    }
+    Write-Output "Verified $tag image menu shortcuts at 420 DIP, row widths in DIP $($widths -join ', ')"
+    Invoke-ViewerInput send-keys --via send-input 'ESC'
+    # Wait for the dismiss layer to release pointer input before opening More.
+    Start-Sleep -Milliseconds 400
+    $tree = winapp ui inspect -a $process.Id --depth 15 --json | ConvertFrom-Json
+    if ($LASTEXITCODE -or !$tree.windows -or @(Read-MenuRows $tree.windows.elements).Count) {
+        throw "Image menu did not dismiss for $tag"
+    }
+}
 function Restart-TestViewer {
     $previous = $process.Id
     Invoke-ViewerInput invoke RestartNowButton
@@ -55,6 +99,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $Integration 'codecs\ultrahdr-Rgb.jpg') -Destination $image
     $hash = (Get-FileHash -LiteralPath $image).Hash
     $tags = @($languages.Keys)
+    [xml]$homePage = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../Pages/HomePage.xaml')
+    $imageMenu = $homePage.SelectNodes("//*[local-name()='MenuFlyoutItem' and starts-with(@*[local-name()='Uid'],'ContextMenu')]")
+    if ($imageMenu.Count -ne 6) { throw 'Expected six image context commands' }
     [IO.File]::WriteAllText($ini,"language=$($tags[0])")
     Start-TestViewer $image
     for ($i = 0; $i -lt $tags.Count; $i++) {
@@ -71,7 +118,10 @@ try {
         Start-Sleep -Milliseconds 400
         if (![ProbeSize]::Resize($process.MainWindowHandle, 420, 570)) { throw "Could not shrink window for $tag" }
         Start-Sleep -Milliseconds 550
-        Invoke-ViewerInput click ViewerMoreButton
+        Test-ImageMenu
+        # Keep the mouse sequence reproducible independently of label tests.
+        if ($ClickAfterEscape) { Invoke-ViewerInput click ViewerMoreButton }
+        else { Invoke-ViewerInput invoke ViewerMoreButton }
         $items = foreach ($key in 'ViewerCommandOpen','ViewerCommandCrop','ViewerCommandExport','ViewerCommandInfo','ViewerCommandAnalysis','NavSettings','NavAbout') {
             'MenuItem "' + $t[$key] + '"'
         }

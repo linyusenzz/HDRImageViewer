@@ -45,11 +45,11 @@ JxlThreads|CreateFailed|JPEG XL · JxlThreadParallelRunner · {}|无法创建 JP
 JxlEncoder|EncoderError|JPEG XL · {}|无法创建 JPEG XL 编码器
 JxlFrame|CreateFailed|JPEG XL · JxlEncoderFrameSettings · {}|无法创建 JPEG XL 帧
 JxlEmpty|NoOutput|JPEG XL · {}|JPEG XL 编码器没有输出数据
-SaveMenu|ContextMenuSaveAs|{}…    Ctrl+S|
-CopyMenu|ContextMenuCopy|{}    Ctrl+C|复制图像    Ctrl+C
-CopyPathMenu|ContextMenuCopyPath|{}    Ctrl+Shift+C|复制路径    Ctrl+Shift+C
+SaveMenu|ContextMenuSaveAs|{}    Ctrl+S|
+CopyMenu|ContextMenuCopy|{}    Ctrl+C|
+CopyPathMenu|ContextMenuCopyPath|{}    Ctrl+Shift+C|
 RevealMenu|ContextMenuShowInExplorer|{}    Ctrl+E|
-InfoMenu|ContextMenuFileInfo|{}    I|
+InfoMenu|ContextMenuFileInfo|{}    Alt+Enter|
 DeleteMenu|ContextMenuDelete|{}    Delete|
 GainRgb|HdrPreviewModeGainMap|{} · RGB|增益图模式 · RGB
 GainMono|SaveAsGainMapMonoLabel|Gain Map · {}|增益图模式 · 单色

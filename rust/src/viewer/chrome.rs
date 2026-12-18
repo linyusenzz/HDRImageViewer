@@ -197,7 +197,7 @@ impl Viewer {
                 tip: tr!(OpenShortcut),
                 action: Action::Open,
                 active: false,
-                enabled: !cropping,
+                enabled: true,
             },
             TitleCommand {
                 id: "TopCropButton",

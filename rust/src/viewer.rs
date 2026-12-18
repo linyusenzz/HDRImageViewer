@@ -208,6 +208,17 @@ pub struct Viewer {
     contacts: gesture::Contacts,
 }
 
+impl Action {
+    // File commands still address the whole document while the crop handles
+    // are visible. Only ApplyCrop operates on the selected rectangle.
+    fn allowed_while_cropping(self) -> bool {
+        matches!(
+            self,
+            Self::Escape | Self::Step(_) | Self::Open | Self::File(_) | Self::Filmstrip(None)
+        )
+    }
+}
+
 impl Viewer {
     fn shortcut_scope(&self, kind: FocusKind, control: impl Into<View>) -> Border {
         let pending = self.pending_key.clone();
@@ -634,15 +645,7 @@ impl Viewer {
                 self.stop_live()?;
                 self.toggle_crop(ctx)?
             }
-            Message::Action(Action::File(
-                command @ (actions::Command::Save
-                | actions::Command::Export
-                | actions::Command::ApplyCrop),
-            )) if self.crop.is_some() => {
-                self.command(ctx, command)?;
-            }
-            Message::Action(action)
-                if self.crop.is_some() && !matches!(action, Action::Step(_)) => {}
+            Message::Action(action) if self.crop.is_some() && !action.allowed_while_cropping() => {}
             Message::Drag(_) | Message::Wheel(..) if self.crop.is_some() => {}
             Message::Scheme(scheme) => self.scheme = scheme,
             Message::Restart => {
@@ -1284,6 +1287,36 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
 }
 
 #[test]
+fn crop_shortcuts_preserve_file_actions_and_control_editing_keys() {
+    use actions::Command;
+    for action in [
+        Action::Open,
+        Action::File(Command::Save),
+        Action::File(Command::Info),
+        Action::File(Command::Path),
+        Action::File(Command::Copy),
+        Action::File(Command::Reveal),
+        Action::File(Command::Delete),
+        Action::Filmstrip(None),
+    ] {
+        assert!(action.allowed_while_cropping());
+        assert!(FocusKind::Ordinary.allows(action, true));
+        assert!(!FocusKind::Text.allows(action, true));
+    }
+    assert!(Action::Step(1).allowed_while_cropping());
+    assert!(!FocusKind::Adjust.allows(Action::Step(1), true));
+    for action in [
+        Action::Inspector,
+        Action::Fullscreen,
+        Action::Zoom(1),
+        Action::PlayMotion,
+        Action::Filmstrip(Some(false)),
+    ] {
+        assert!(!action.allowed_while_cropping());
+    }
+}
+
+#[test]
 fn preview_shortcuts_respect_editing_and_page_focus() {
     use FocusKind::*;
     let delete = Action::File(actions::Command::Delete);
@@ -1387,6 +1420,11 @@ impl Component for Viewer {
         }
         if self.current.is_some() || self.error.is_some() {
             self.opening_at_launch = false;
+        }
+        // Deleting the last image, or failing to load its successor, leaves
+        // no texture to crop. Keep the frame only while a replacement loads.
+        if self.current.is_none() && !self.loading {
+            self.crop = None;
         }
         self.sync_panels(previous_layout, ctx);
         self.sync_fit(ctx);
@@ -1589,11 +1627,7 @@ impl Component for Viewer {
             pending.take();
             if !modal.get()
                 && let Some(a) = shortcut(key)
-                && (!cropping
-                    || matches!(
-                        a,
-                        Action::Escape | Action::Step(_) | Action::File(actions::Command::Save)
-                    ))
+                && (!cropping || a.allowed_while_cropping())
                 && FocusKind::Ordinary.allows(a, viewing)
             {
                 // Queue one decision per key, so a later key or focus change

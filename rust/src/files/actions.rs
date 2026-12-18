@@ -1,5 +1,7 @@
 //! File operations shared by the title bar, shortcuts and canvas menu.
 //! Only the pickers, Explorer and Clipboard publication run on the UI thread.
+#[cfg(test)]
+mod clipboard_tests;
 mod jxr;
 mod preserve;
 mod tiff;
@@ -16,7 +18,10 @@ use std::{
 };
 use windows::{
     ApplicationModel::DataTransfer::{Clipboard, DataPackage, DataPackageOperation},
-    Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat},
+    Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapEncoder, BitmapPixelFormat, BitmapTransform,
+        ColorManagementMode, ExifOrientationMode,
+    },
     Storage::{IStorageItem, StorageDeleteOption, StorageFile, Streams::*},
     Win32::{
         Foundation::E_INVALIDARG,
@@ -140,7 +145,6 @@ pub fn path_package(path: &Path) -> WinResult<CopyData> {
 }
 
 fn encode(image: Bitmap) -> WinResult<InMemoryRandomAccessStream> {
-    let stream = InMemoryRandomAccessStream::new()?;
     let (codec, pixels, alpha) = match image.format {
         ExportFormat::Png => (
             BitmapEncoder::PngEncoderId()?,
@@ -159,19 +163,67 @@ fn encode(image: Bitmap) -> WinResult<InMemoryRandomAccessStream> {
         ),
         _ => return Err(windows::Win32::Foundation::E_INVALIDARG.into()),
     };
-    let encoder = BitmapEncoder::CreateAsync(codec, &stream)?.join()?;
-    encoder.SetPixelData(
+    encode_pixels(
+        codec,
         pixels,
         alpha,
-        image.width,
-        image.height,
-        96.,
-        96.,
+        (image.width, image.height),
+        (96., 96.),
         &image.pixels,
-    )?;
+    )
+}
+
+fn encode_pixels(
+    codec: windows_core::GUID,
+    format: BitmapPixelFormat,
+    alpha: BitmapAlphaMode,
+    (w, h): (u32, u32),
+    (x, y): (f64, f64),
+    pixels: &[u8],
+) -> WinResult<InMemoryRandomAccessStream> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let encoder = BitmapEncoder::CreateAsync(codec, &stream)?.join()?;
+    encoder.SetPixelData(format, alpha, w, h, x, y, pixels)?;
     encoder.FlushAsync()?.join()?;
     stream.Seek(0)?;
     Ok(stream)
+}
+
+// A bitmap consumer may ignore EXIF or ICC and need not support the file's
+// codec. Match the release's WIC conversion on the worker, before publication.
+fn clipboard_png(file: &StorageFile) -> WinResult<InMemoryRandomAccessStream> {
+    let input = file.OpenReadAsync()?.join()?;
+    let decoder = BitmapDecoder::CreateAsync(&input)?.join()?;
+    let size = (
+        decoder.OrientedPixelWidth()?,
+        decoder.OrientedPixelHeight()?,
+    );
+    let count = crate::decode::pixel_count(size.0, size.1, 4).map_err(|_| E_INVALIDARG)?;
+    let dpi = |v: f64| if v.is_finite() && v > 0. { v } else { 96. };
+    let resolution = (dpi(decoder.DpiX()?), dpi(decoder.DpiY()?));
+    let format = BitmapPixelFormat::Bgra8;
+    let alpha = BitmapAlphaMode::Premultiplied;
+    let pixels = decoder
+        .GetPixelDataTransformedAsync(
+            format,
+            alpha,
+            &BitmapTransform::new()?,
+            ExifOrientationMode::RespectExifOrientation,
+            ColorManagementMode::ColorManageToSRgb,
+        )?
+        .join()?
+        .DetachPixelData()?;
+    if pixels.len() != count * 4 {
+        return Err(E_INVALIDARG.into());
+    }
+    encode_pixels(
+        BitmapEncoder::PngEncoderId()?,
+        format,
+        alpha,
+        size,
+        resolution,
+        &pixels,
+    )
 }
 
 pub struct CopyData {
@@ -179,13 +231,25 @@ pub struct CopyData {
     pub stream: Option<InMemoryRandomAccessStream>,
 }
 
-pub fn image_package(path: &Path, bitmap: Option<Bitmap>) -> WinResult<CopyData> {
+pub fn image_package(key: &Key, bitmap: Option<Bitmap>) -> Result<CopyData, String> {
+    unchanged(key)?;
+    let copy = make_image_package(&key.path, bitmap).map_err(|e| e.to_string())?;
+    // Do not pair a rendered snapshot with a file replaced during encoding.
+    unchanged(key)?;
+    Ok(copy)
+}
+
+fn make_image_package(path: &Path, bitmap: Option<Bitmap>) -> WinResult<CopyData> {
     let _apt = Apartment::enter()?;
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
     let package = DataPackage::new()?;
     package.SetRequestedOperation(DataPackageOperation::Copy)?;
     package.Properties()?.SetTitle(&file.Name()?)?;
-    let stream = bitmap.map(encode).transpose()?;
+    let stream = match bitmap {
+        Some(pixels) => Some(encode(pixels)?),
+        // Preserve the original stream fallback when WIC cannot convert the file.
+        None => clipboard_png(&file).ok(),
+    };
     let source = if let Some(s) = &stream {
         RandomAccessStreamReference::CreateFromStream(s)?
     } else {
@@ -1070,7 +1134,7 @@ mod tests {
         // Verify both clipboard representations without altering the desktop clipboard.
         {
             let _apt = Apartment::enter().unwrap();
-            let data = image_package(&png, Some(image())).unwrap();
+            let data = image_package(&pngkey, Some(image())).unwrap();
             let view = data.package.GetView().unwrap();
             assert_eq!(
                 view.GetStorageItemsAsync()
