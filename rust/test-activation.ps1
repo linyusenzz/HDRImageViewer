@@ -115,10 +115,9 @@ try {
         try {
             Start-TestViewer $first.FullName
             Assert-ActivationPage $process 'initial' @('ViewerFileName Text "初始 图片.png"', 'FolderPositionText Text "1 / 1"')
-            $more = if ($build -eq 'official') { 'MoreButton' } else { 'ViewerMoreButton' }
-            Invoke-ViewerInput click $more
+            Invoke-ViewerInput click MoreButton
             Start-Sleep -Milliseconds 500
-            Invoke-ViewerInput invoke 设置
+            Invoke-ViewerInput invoke SettingsNavigationItem --type Button
             Assert-ActivationPage $process 'settings' @('ThemeSelector ComboBox')
             $process.Refresh()
             $hwnd = $process.MainWindowHandle

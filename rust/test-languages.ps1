@@ -15,6 +15,19 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'strings/lan
     $tag,$name = $line.Split('|')
     $languages[$tag] = $name
 }
+# CommandBar exposes the accessible names set in HomePage.xaml.cs in both
+# layouts. The shorter labels on the buttons can differ from these names.
+$commands = [ordered]@{
+    OpenImageButton = 'ToolbarOpenImage'
+    TopCropButton = 'TopToolbarCrop'
+    SingleLayerHdrSaveAsButton = 'ToolbarSingleLayerSaveAs'
+    TopInspectorToggleButton = 'TopToolbarToggleInspector'
+    ViewerToolsButton = 'ToolbarViewerTools'
+    BatchExportButton = 'TopToolbarBatchExport'
+    ReloadImageButton = 'ToolbarReloadImage'
+    SettingsNavigationItem = 'NavSettings'
+    AboutNavigationItem = 'NavAbout'
+}
 function Read-Translation([string]$Tag) {
     [xml]$file = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "../Strings/$Tag/Resources.resw")
     $labels = @{}
@@ -32,6 +45,36 @@ function Confirm-Labels([string[]]$Labels) {
         if (!$LASTEXITCODE -and !$missing) { return }
     } while ([datetime]::UtcNow -lt $end)
     throw "Missing UI labels in $tag - $missing. Last UI tree: $tree"
+}
+function Confirm-TitleCommands {
+    # In a popup the text inspector can replace an ID with a shortened slug.
+    # Read the original AutomationId and untruncated name from the JSON tree.
+    function Read-Buttons($Nodes) {
+        foreach ($node in $Nodes) {
+            if ($node.type -eq 'Button' -and !$node.isOffscreen -and
+                $node.width -gt 0 -and $node.height -gt 0 -and $node.automationId -in $commands.Keys) {
+                $node
+            }
+            if ($node.children) { Read-Buttons $node.children }
+        }
+    }
+    $end = [datetime]::UtcNow.AddSeconds(7)
+    do {
+        Start-Sleep -Milliseconds 350
+        if ($process.HasExited) { throw "Viewer exited during $tag command bar test" }
+        $tree = winapp ui inspect -a $process.Id --depth 15 --json | ConvertFrom-Json
+        $buttons = @(Read-Buttons $tree.windows.elements)
+        $missing = @($commands.Keys | Where-Object { $_ -cnotin $buttons.automationId })
+        if (!$LASTEXITCODE -and !$missing) { break }
+    } while ([datetime]::UtcNow -lt $end)
+    if ($LASTEXITCODE -or $missing) { throw "Missing $tag command buttons at 420 DIP - $missing" }
+    foreach ($button in $buttons) {
+        $id = $button.automationId
+        $expected = $t[$commands[$id]]
+        if (!$expected -or $button.name -cne $expected) {
+            throw "Expected $tag $id '$expected', got '$($button.name)'"
+        }
+    }
 }
 function Test-ImageMenu {
     function Read-MenuRows($Nodes) {
@@ -107,7 +150,7 @@ try {
     for ($i = 0; $i -lt $tags.Count; $i++) {
         $tag = $tags[$i]
         $t = Read-Translation $tag
-        Confirm-Labels @('sample {1}.jpg', 'ViewerMoreButton', 'ImageStatusText', $t['InspectorTabDetails.Text'], $t['InspectorTabAnalysis.Text'], $t['ViewerCommandExport'])
+        Confirm-Labels @('sample {1}.jpg', 'MoreButton Button', 'ImageStatusText', $t['InspectorTabDetails.Text'], $t['InspectorTabAnalysis.Text'], $t['ToolbarSingleLayerSaveAs'])
         $process.Refresh()
         if (!$process.MainWindowTitle.Contains($t['AppTitle'])) { throw "Wrong title for $tag" }
         Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
@@ -120,25 +163,22 @@ try {
         Start-Sleep -Milliseconds 550
         Test-ImageMenu
         # Keep the mouse sequence reproducible independently of label tests.
-        if ($ClickAfterEscape) { Invoke-ViewerInput click ViewerMoreButton }
-        else { Invoke-ViewerInput invoke ViewerMoreButton }
-        $items = foreach ($key in 'ViewerCommandOpen','ViewerCommandCrop','ViewerCommandExport','ViewerCommandInfo','ViewerCommandAnalysis','NavSettings','NavAbout') {
-            'MenuItem "' + $t[$key] + '"'
-        }
-        Confirm-Labels $items
-        Write-Output "Verified $tag menu at 420 DIP"
+        if ($ClickAfterEscape) { Invoke-ViewerInput click MoreButton }
+        else { Invoke-ViewerInput invoke MoreButton }
+        Confirm-TitleCommands
+        Write-Output "Verified $tag menu at 420 DIP with all nine command names and IDs"
 
         if ($tag -eq 'zh-CN') {
-            Invoke-ViewerInput click $t['ViewerCommandInfo'] --type MenuItem
+            Invoke-ViewerInput click TopInspectorToggleButton --type Button
             Confirm-Labels @('InspectorSectionSelector','CloseInspectorButton')
-            Invoke-ViewerInput click ViewerMoreButton
-            Confirm-Labels $items
+            Invoke-ViewerInput click MoreButton
+            Confirm-TitleCommands
         }
         if ($tag -in 'zh-CN','fr-FR') {
-            Invoke-ViewerInput invoke $t['NavAbout'] --type MenuItem
+            Invoke-ViewerInput invoke AboutNavigationItem --type Button
             Confirm-Labels @('WeiboProfileLink',$t['AboutPageTitle.Text'],$t['AboutAppName.Text'],($t['AboutVersionFormat'] -f 'Rust Preview'))
             Invoke-ViewerInput invoke SettingsBackButton
-            Confirm-Labels @('ViewerMoreButton')
+            Confirm-Labels @('MoreButton Button')
             if ($tag -eq 'zh-CN') {
                 # A narrow inspector survives page navigation. Closing it also
                 # changes the preference used by the next wide layout.
@@ -153,10 +193,10 @@ try {
                 Confirm-Labels @('InspectorSectionSelector')
                 if ('inspector=true' -notin (Get-Content -LiteralPath $ini)) { throw 'Wide inspector open was lost' }
             }
-            Invoke-ViewerInput invoke ViewerMoreButton
-            Confirm-Labels @('MenuItem "' + $t['NavSettings'] + '"')
+            Invoke-ViewerInput invoke MoreButton
+            Confirm-Labels @('Button "' + $t['NavSettings'] + '"')
         }
-        Invoke-ViewerInput invoke $t['NavSettings'] --type MenuItem
+        Invoke-ViewerInput invoke SettingsNavigationItem --type Button
         if (![ProbeSize]::Resize($process.MainWindowHandle, 1320, 840)) { throw "Could not expand window for $tag" }
         Confirm-Labels @('LanguageSelector',$t['SettingsPageTitle.Text'],$t['SettingsLanguageSelector.Header'],$t['SettingsThemeSelector.Header'],$t['SettingsTouchpadGesturesToggle.Header'])
         if ($i + 1 -lt $tags.Count) {
@@ -174,7 +214,7 @@ try {
         Write-Output "Verified $tag viewer, export and settings. Selected $next"
         Restart-TestViewer
     }
-    Confirm-Labels @('sample {1}.jpg','ViewerMoreButton','ImageStatusText')
+    Confirm-Labels @('sample {1}.jpg','MoreButton Button','ImageStatusText')
     if ((Get-FileHash -LiteralPath $image).Hash -ne $hash) { throw 'Input changed' }
     Write-Output 'Verified restart to system language, original file and hash'
 } finally {

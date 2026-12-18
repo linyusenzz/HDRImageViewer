@@ -27,7 +27,7 @@ try {
     [IO.File]::WriteAllText($bad,'corrupt')
     [IO.File]::WriteAllText($occupied,'existing')
     Start-TestViewer $pq
-    Assert-ViewerText 'ViewerMoreButton'
+    Assert-ViewerText 'MoreButton Button "更多选项"'
     $main = $process.MainWindowHandle
     Open-Batch
     Invoke-ViewerInput invoke BatchExportHelpButton -w $batch

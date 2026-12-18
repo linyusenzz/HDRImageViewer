@@ -19,7 +19,13 @@ $process = $null
 $old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_SETTINGS_DIR
 $widths = 360,420,470,490,510,530,550,570,590,610,630,650,660,710,750,780,830,870,920,980,1040,1100,1200,1320
 $baseline = @{}
-$ids = 'OpenImageButton','TopCropButton','SingleLayerHdrSaveAsButton','TopInspectorToggleButton','ViewerToolsButton'
+$commands = [ordered]@{
+    OpenImageButton = '打开图片'
+    TopCropButton = '裁切'
+    SingleLayerHdrSaveAsButton = '单层 HDR 另存为'
+    TopInspectorToggleButton = '切换详情栏'
+    ViewerToolsButton = '亮度分析'
+}
 
 function Set-LayoutSize([int]$Width, [int]$Height) {
     if (![ProbeSize]::Resize($process.MainWindowHandle, $Width, $Height)) { throw 'Failed to resize viewer' }
@@ -62,15 +68,15 @@ try {
             if ($width -eq 360 -and $size -ne "$([math]::Ceiling(420*$dpi/96))x$([math]::Ceiling(320*$dpi/96))") {
                 throw "Wrong minimum size for $build at DPI $dpi - $size"
             }
-            if ($tree -notmatch '(?:Viewer)?MoreButton Button "更多选项" \(-?\d+,-?\d+ (\d+)x(\d+)\)' -or
+            if ($tree -notmatch '\bMoreButton Button "更多选项" \(-?\d+,-?\d+ (\d+)x(\d+)\)' -or
                 [int]$Matches[1] -lt 32*$dpi/96 -or $tree -notmatch 'ViewerFileName Text ".+?" \(-?\d+,-?\d+ \d+x\d+\)') {
                 throw "Missing menu or filename at $build $width"
             }
-            $visible = foreach ($id in $ids) {
+            $visible = foreach ($id in $commands.Keys) {
                 if ($tree -match "\b$id Button ") {
-                    $bounds = '\b' + $id + ' Button "[^"]+" (?:\[[^\]]+\] )*\(-?\d+,-?\d+ (\d+)x(\d+)\)'
+                    $bounds = '\b' + $id + ' Button "' + [regex]::Escape($commands[$id]) + '" (?:\[[^\]]+\] )*\(-?\d+,-?\d+ (\d+)x(\d+)\)'
                     if ($tree -notmatch $bounds -or [int]$Matches[1] -lt 32*$dpi/96 -or [int]$Matches[2] -lt 32*$dpi/96) {
-                        throw "$id clipped or offscreen at $width"
+                        throw "$id clipped, offscreen or mislabelled at $build $width"
                     }
                     $id
                 }
@@ -88,9 +94,10 @@ try {
     }
     foreach ($width in 360,480,565) {
         Set-LayoutSize $width 255
-        Invoke-ViewerInput click ViewerMoreButton
-        Assert-ViewerText 'MenuItem "裁剪"'
-        Invoke-ViewerInput click '裁剪' --type MenuItem
+        Invoke-ViewerInput click MoreButton
+        Assert-ViewerText 'MoreButton Button "减少应用栏"'
+        Assert-ViewerText 'Button "裁切"'
+        Invoke-ViewerInput click TopCropButton --type Button
         Assert-ViewerText 'CropTopLeftThumb'
         Assert-ViewerText 'CropBottomRightThumb'
         Assert-ViewerText 'ApplyCropButton Button "完成"'

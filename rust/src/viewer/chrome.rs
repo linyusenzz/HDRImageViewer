@@ -120,18 +120,23 @@ pub(super) fn icon(glyph: &'static str, label: &'static str, id: &'static str) -
 // MainWindow keeps up to 35% for the filename plus two 12 DIP gaps.
 struct TitleLayout {
     content: f64,
+    inset: f64,
     labels: bool,
     widths: [f64; 5],
     visible: usize,
 }
 
 impl TitleLayout {
-    const MORE: f64 = 52.;
+    // WinUI reserves a 4 DIP inset when the 48 DIP overflow button fits
+    // without encroaching on the minimum filename and drag region.
+    const INSET: f64 = 4.;
+    const BUTTON: f64 = 48.;
+    const MORE: f64 = Self::BUTTON + Self::INSET;
     const SEPARATOR: f64 = 5.;
 
     fn new(width: f64, labels: [&str; 5]) -> Self {
         let content = (width - if width < 420. { 296. } else { 278. }).max(Self::MORE);
-        let available = (content - (content * 0.35).min(360.) - 24.).max(Self::MORE);
+        let available = (content - (content * 0.35).min(360.) - 24.).max(Self::BUTTON);
         let show_labels = width >= 640.;
         let widths = labels.map(|label| {
             if !show_labels {
@@ -159,6 +164,7 @@ impl TitleLayout {
         }
         Self {
             content,
+            inset: (available - Self::BUTTON).min(Self::INSET),
             labels: show_labels,
             widths,
             visible,
@@ -170,6 +176,7 @@ impl TitleLayout {
 struct TitleCommand {
     id: &'static str,
     label: &'static str,
+    name: &'static str,
     glyph: &'static str,
     tip: &'static str,
     action: Action,
@@ -193,6 +200,7 @@ impl Viewer {
             TitleCommand {
                 id: "OpenImageButton",
                 label: tr!(ViewerCommandOpen),
+                name: tr!(ToolbarOpenImage),
                 glyph: "\u{e8e5}",
                 tip: tr!(OpenShortcut),
                 action: Action::Open,
@@ -201,8 +209,9 @@ impl Viewer {
             },
             TitleCommand {
                 id: "TopCropButton",
+                name: tr!(TopToolbarCrop),
                 label: if cropping {
-                    tr!(ExitCrop)
+                    tr!(CropExit)
                 } else {
                     tr!(ViewerCommandCrop)
                 },
@@ -219,6 +228,7 @@ impl Viewer {
             TitleCommand {
                 id: "SingleLayerHdrSaveAsButton",
                 label: tr!(ViewerCommandExport),
+                name: tr!(ToolbarSingleLayerSaveAs),
                 glyph: "\u{e74e}",
                 tip: if self.hdr {
                     tr!(ToolbarSingleLayerSaveAs)
@@ -232,6 +242,7 @@ impl Viewer {
             TitleCommand {
                 id: "TopInspectorToggleButton",
                 label: tr!(ViewerCommandInfo),
+                name: tr!(TopToolbarToggleInspector),
                 glyph: "\u{e946}",
                 tip: if self.inspector_visible() {
                     tr!(InspectorToggleHide)
@@ -245,6 +256,7 @@ impl Viewer {
             TitleCommand {
                 id: "ViewerToolsButton",
                 label: tr!(ViewerCommandAnalysis),
+                name: tr!(ToolbarViewerTools),
                 glyph: "\u{e9d9}",
                 tip: tr!(ToolbarViewerToolsToolTip),
                 action: Action::Analysis,
@@ -255,14 +267,33 @@ impl Viewer {
         let layout = TitleLayout::new(self.chrome.width, commands.map(|cmd| cmd.label));
         let mut primary: Vec<View> = Vec::new();
         let mut overflow = Vec::new();
+        let item = |id: &'static str,
+                    label: &'static str,
+                    name: &'static str,
+                    glyph: &'static str,
+                    action: Action,
+                    enabled| {
+            keyed(
+                id,
+                AppBarButton::new()
+                    .automation_id(id)
+                    .automation_name(name)
+                    .label(label)
+                    .icon(Icon::font(glyph))
+                    .is_enabled(enabled)
+                    .on_click(ctx.callback(move |()| Message::Action(action))),
+            )
+        };
         for (i, cmd) in commands.iter().copied().enumerate() {
             if i >= layout.visible {
-                overflow.push(CommandBarCommand::Button {
-                    key: cmd.id.into(),
-                    label: cmd.label.into(),
-                    icon: Some(Icon::font(cmd.glyph)),
-                    enabled: cmd.enabled,
-                });
+                overflow.push(item(
+                    cmd.id,
+                    cmd.label,
+                    cmd.name,
+                    cmd.glyph,
+                    cmd.action,
+                    cmd.enabled,
+                ));
                 continue;
             }
             if i == 3 {
@@ -287,13 +318,12 @@ impl Viewer {
                 primary.push(
                     ToggleButton::new()
                         .element_ref(&self.inspector_toggle)
-                        .width(layout.widths[i] - 4.)
+                        .width(layout.widths[i])
                         .min_width(32.)
-                        .height(36.)
-                        .margin(Thickness::xy(2., 0.))
+                        .height(TitleLayout::BUTTON)
                         .content(content.margin(Thickness::xy(-8., 0.)))
                         .automation_id(cmd.id)
-                        .automation_name(tr!(TopToolbarToggleInspector))
+                        .automation_name(cmd.name)
                         .is_enabled(cmd.enabled)
                         .is_checked(cmd.active)
                         .on_is_checked_changed(ctx.callback(move |v: Option<bool>| {
@@ -310,13 +340,12 @@ impl Viewer {
                     } else {
                         ButtonStyle::Subtle
                     })
-                    .width(layout.widths[i] - 4.)
-                    .height(36.)
-                    .margin(Thickness::xy(2., 0.))
+                    .width(layout.widths[i])
+                    .height(TitleLayout::BUTTON)
                     .padding(0.)
                     .content(content)
                     .automation_id(cmd.id)
-                    .automation_name(cmd.tip)
+                    .automation_name(cmd.name)
                     .is_enabled(cmd.enabled)
                     .on_click(ctx.callback(move |()| Message::Action(cmd.action)))
                     .tooltip(cmd.tip),
@@ -324,53 +353,64 @@ impl Viewer {
         }
         if !cropping {
             if !overflow.is_empty() {
-                overflow.push(CommandBarCommand::separator("before-batch"));
+                overflow.push(keyed("before-batch", AppBarSeparator::new()));
             }
-            let entry = |key: &'static str, label: &'static str, glyph: &'static str| {
-                CommandBarCommand::button_with_icon(key, label, Icon::font(glyph))
-            };
             overflow.extend([
-                entry("batch", tr!(ToolbarBatchExport), "\u{e8b7}"),
-                CommandBarCommand::Button {
-                    key: "reload".into(),
-                    label: tr!(ToolbarReloadImage).into(),
-                    icon: Some(Icon::font("\u{e72c}")),
-                    enabled: loaded,
-                },
-                CommandBarCommand::separator("before-settings"),
-                entry("settings", tr!(NavSettings), "\u{e713}"),
-                entry("about", tr!(NavAbout), "\u{e946}"),
+                item(
+                    "BatchExportButton",
+                    tr!(ViewerCommandBatch),
+                    tr!(TopToolbarBatchExport),
+                    "\u{e8b7}",
+                    Action::Batch,
+                    true,
+                ),
+                item(
+                    "ReloadImageButton",
+                    tr!(ToolbarReloadImage),
+                    tr!(ToolbarReloadImage),
+                    "\u{e72c}",
+                    Action::Reload,
+                    loaded,
+                ),
+                keyed("before-settings", AppBarSeparator::new()),
+                item(
+                    "SettingsNavigationItem",
+                    tr!(NavSettings),
+                    tr!(NavSettings),
+                    "\u{e713}",
+                    Action::Page(Page::Settings),
+                    true,
+                ),
+                item(
+                    "AboutNavigationItem",
+                    tr!(NavAbout),
+                    tr!(NavAbout),
+                    "\u{e946}",
+                    Action::Page(Page::About),
+                    true,
+                ),
             ]);
         }
-        let more = icon("\u{e712}", tr!(More), "ViewerMoreButton")
-            .width(48.)
-            .height(36.)
-            .margin(Thickness::new(4., 0., 0., 0.))
-            .is_enabled(!cropping || layout.visible < 3);
-        let more = if overflow.is_empty() {
-            more.into()
+        // Use the same native overflow as TopActionBar. The primary buttons
+        // retain their responsive labels and checked inspector state.
+        let more: View = if cropping && layout.visible >= 3 {
+            icon("\u{e712}", tr!(More), "MoreButton")
+                .width(TitleLayout::BUTTON)
+                .height(TitleLayout::BUTTON)
+                .is_enabled(false)
+                .into()
         } else {
-            more.command_bar_flyout(CommandBarFlyout::new(
-                [],
-                overflow,
-                ctx.callback(move |key: windows_reactor::Key| {
-                    let key = key.as_str().unwrap_or_default();
-                    if let Some(cmd) = commands.iter().find(|cmd| cmd.id == key) {
-                        return Message::Action(cmd.action);
-                    }
-                    Message::Action(match key {
-                        "batch" => Action::Batch,
-                        "settings" => Action::Page(Page::Settings),
-                        "about" => Action::Page(Page::About),
-                        _ => Action::Reload,
-                    })
-                }),
-            ))
+            CommandBar::new()
+                .automation_id("ViewerCommandBar")
+                .width(TitleLayout::BUTTON)
+                .height(TitleLayout::BUTTON)
+                .keyed_secondary_commands(overflow)
+                .into()
         };
         primary.push(more);
         let commands = StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .automation_id("ViewerCommandBar")
+            .margin(Thickness::new(layout.inset, 0., 0., 0.))
             .children(primary);
         let filename = self
             .current
@@ -389,6 +429,8 @@ impl Viewer {
             .tooltip(&*filename);
         let full = self.chrome.fullscreen();
         TitleBar::new()
+            .automation_id("AppTitleBar")
+            .automation_name(&*filename)
             .preferred_height(if full {
                 WindowTitleBarHeight::Collapsed
             } else {
@@ -598,6 +640,26 @@ mod tests {
         viewer.controls.prefs.inspector = true;
         viewer.chrome = Chrome::default();
         assert!(!viewer.inspector_visible());
+    }
+
+    #[test]
+    fn overflow_keeps_its_full_width_before_adding_the_left_inset() {
+        let labels = ["打开", "裁剪", "导出", "信息", "分析"];
+        for (width, inset) in [(405., 0.), (455., 4.), (515., 4.), (1305., 4.)] {
+            let layout = TitleLayout::new(width, labels);
+            assert_eq!(layout.inset, inset);
+            let used = TitleLayout::BUTTON
+                + layout.inset
+                + layout.widths[..layout.visible].iter().sum::<f64>()
+                + if layout.visible > 3 {
+                    TitleLayout::SEPARATOR
+                } else {
+                    0.
+                };
+            assert!(used + 24. <= layout.content);
+        }
+        let partial = TitleLayout::new(410., labels);
+        assert!((partial.inset - 2.1).abs() < 1e-6);
     }
 
     #[test]

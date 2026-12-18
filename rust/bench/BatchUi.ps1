@@ -37,9 +37,10 @@ function Assert-BatchText([string]$Expected) {
 
 function Invoke-BatchMenu {
     Invoke-ViewerInput focus -w $main
-    Invoke-ViewerInput invoke '更多选项' -w $main --type Button
+    Invoke-ViewerInput invoke MoreButton -w $main --type Button
     Start-Sleep -Milliseconds 350
-    Invoke-ViewerInput invoke '批量导出' -w $main
+    # The native overflow can have its own window. Keep the PID filter.
+    Invoke-ViewerInput invoke BatchExportButton --type Button
 }
 
 function Open-Batch {

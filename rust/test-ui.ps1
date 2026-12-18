@@ -263,9 +263,9 @@ try {
     Assert-ViewerText '缩放 106%'
     Invoke-ViewerInput set-value ZoomSlider 325
     Assert-ViewerText '缩放 325%'
-    Invoke-ViewerInput invoke ViewerMoreButton
-    Assert-ViewerText 'MenuItem "设置"'
-    Invoke-ViewerInput invoke '设置' --type MenuItem
+    Invoke-ViewerInput invoke MoreButton
+    Assert-ViewerText 'Button "设置"'
+    Invoke-ViewerInput invoke SettingsNavigationItem --type Button
     Assert-ViewerText 'ThemeSelector ComboBox'
     Assert-ViewerText 'TouchpadGesturesToggle Button "触摸板 / 触控缩放" [on]'
     Invoke-ViewerInput invoke TouchpadGesturesToggle
@@ -395,10 +395,10 @@ try {
     Assert-ViewerText 'InspectorSectionSelector' -Absent
     Assert-ViewerText 'ZoomSlider' -Absent
     Assert-ViewerText 'ZoomOutButton' -Absent
-    Invoke-ViewerInput invoke ViewerMoreButton
-    Assert-ViewerText 'MenuItem "批量导出"'
-    Assert-ViewerText 'MenuItem "裁剪"'
-    Invoke-ViewerInput invoke '裁剪' --type MenuItem
+    Invoke-ViewerInput invoke MoreButton
+    Assert-ViewerText 'Button "批量导出"'
+    Assert-ViewerText 'Button "裁切"'
+    Invoke-ViewerInput invoke TopCropButton --type Button
     Assert-ViewerText 'ApplyCropButton'
     Assert-ViewerText 'CropExportModeSelector'
     Invoke-ViewerInput scroll-into-view CropExportModeSelector
@@ -409,25 +409,25 @@ try {
     Assert-ViewerText 'ExportGainWeightBox' -Absent
     Invoke-ViewerInput invoke CancelCropButton
     Assert-ViewerText 'CropFrame' -Absent
-    Invoke-ViewerInput click ViewerMoreButton
-    Assert-ViewerText 'MenuItem "信息"'
-    Invoke-ViewerInput click '信息' --type MenuItem
+    Invoke-ViewerInput click MoreButton
+    Assert-ViewerText 'Button "切换详情栏"'
+    Invoke-ViewerInput click TopInspectorToggleButton --type Button
     Assert-ViewerText 'InspectorSectionSelector'
     Invoke-ViewerInput invoke ExifExpander
     Assert-ViewerText 'ExifExpander Button "拍摄参数 (EXIF)" [expanded]'
     Assert-ViewerText '正在读取…' -Absent
-    Invoke-ViewerInput invoke ViewerMoreButton
-    Assert-ViewerText 'MenuItem "设置"'
-    Invoke-ViewerInput invoke '设置' --type MenuItem
+    Invoke-ViewerInput invoke MoreButton
+    Assert-ViewerText 'Button "设置"'
+    Invoke-ViewerInput invoke SettingsNavigationItem --type Button
     Assert-ViewerText 'PreloadAdjacentImagesToggle Button "预加载相邻图片" [off]'
     Invoke-ViewerInput invoke SettingsBackButton
-    Assert-ViewerText 'ViewerMoreButton'
-    Invoke-ViewerInput invoke ViewerMoreButton
-    Assert-ViewerText 'MenuItem "关于"'
-    Invoke-ViewerInput invoke '关于' --type MenuItem
+    Assert-ViewerText 'MoreButton Button "更多选项"'
+    Invoke-ViewerInput invoke MoreButton
+    Assert-ViewerText 'Button "关于"'
+    Invoke-ViewerInput invoke AboutNavigationItem --type Button
     Assert-ViewerText 'WeiboProfileLink'
     Invoke-ViewerInput send-keys --target 'WeiboProfileLink' --via send-input 'vk=0x1b'
-    Assert-ViewerText 'ViewerMoreButton'
+    Assert-ViewerText 'MoreButton Button "更多选项"'
     Close-TestViewer
 
     # Closing the top-level HWND must dismiss the dialog before WinUI

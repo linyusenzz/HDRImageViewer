@@ -78,10 +78,9 @@ try {
         } finally {
             [void][ProbeSize]::SetThreadDpiAwarenessContext($context)
         }
-        $more = if ($build -eq 'official') { 'MoreButton' } else { 'ViewerMoreButton' }
-        Invoke-ViewerInput click $more
+        Invoke-ViewerInput click MoreButton
         Start-Sleep -Milliseconds 500
-        Invoke-ViewerInput invoke 设置
+        Invoke-ViewerInput invoke SettingsNavigationItem --type Button
         foreach ($width in 1320,800,735,734,710,560,530,524,523,522,420) {
             if (![ProbeSize]::Resize($hwnd, $width, 1120)) { throw 'Failed to resize viewer' }
             Start-Sleep -Milliseconds 600
