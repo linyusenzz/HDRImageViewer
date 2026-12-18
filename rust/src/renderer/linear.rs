@@ -29,6 +29,18 @@ struct Entry {
     view: ID3D11ShaderResourceView,
 }
 
+// The direct HDR fallback in Heif.hlsl samples at most 16 texels per
+// direction. Above a 15-pixel footprint even the two partial edges may
+// exceed that bound. Keep the normal mip path whenever it is affordable.
+pub(super) fn needs_area(texture: &Texture, size: (u32, u32), layout: [f32; 4]) -> bool {
+    matches!(
+        texture.encoding,
+        Encoding::Half { .. } | Encoding::Unorm { .. }
+    ) && (texture.width > 15. * layout[0] * size.0 as f32
+        || texture.height > 15. * layout[1] * size.1 as f32)
+        && (texture.strips.is_some() || Region::new(texture.dimensions(), size, layout).is_none())
+}
+
 pub(super) struct Preview<'a> {
     pub(super) shader: &'a ID3D11PixelShader,
     pub(super) sampler: &'a ID3D11SamplerState,
@@ -254,6 +266,8 @@ mod tests {
         assert_eq!(reduced.step, 2);
         assert!(reduced.bytes() < 32 * 1024 * 1024);
         assert!(Region::new((4000, 3000), (3000, 2250), fit).is_none());
+        // An even source can exceed the same cap even after the 2:1 pass.
+        assert!(Region::new((6144, 4128), (96, 64), fit).is_none());
         assert!(Region::new((100, 100), (100, 100), fit).is_none());
         let odd = Region::new((401, 301), (100, 75), fit).unwrap();
         assert_eq!(odd.step, 1);

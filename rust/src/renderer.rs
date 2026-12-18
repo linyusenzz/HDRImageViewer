@@ -1006,7 +1006,29 @@ impl Renderer {
             return fit_rect(self.size, self.panel_pixels, texture.dimensions());
         }
         let (w, h) = self.extents(texture, zoom);
-        [w, h, offset(w, self.pan.0), offset(h, self.pan.1)]
+        let layout = [w, h, offset(w, self.pan.0), offset(h, self.pan.1)];
+        if linear::needs_area(texture, self.size, layout)
+            && !texture.has_gain()
+            && self.video.is_none()
+        {
+            // Area reduction produces one texel per physical pixel. Give
+            // the display, split view, and analysis the same integer edges.
+            let axis = |limit: u32, extent: f32, pan: f32| {
+                let limit = limit as f32;
+                let n = (extent * limit).round_ties_even().max(1.);
+                let gap = limit - n;
+                let origin = if gap >= 0. {
+                    (gap * 0.5).floor()
+                } else {
+                    (gap * 0.5 + pan * limit).round_ties_even().clamp(gap, 0.)
+                };
+                (n / limit, origin / limit)
+            };
+            let (w, x) = axis(self.size.0, w, self.pan.0);
+            let (h, y) = axis(self.size.1, h, self.pan.1);
+            return [w, h, x, y];
+        }
+        layout
     }
 
     pub(crate) fn comparison_rect(&self, zoom: f32) -> Option<ComparisonRect> {
@@ -1066,7 +1088,8 @@ impl Renderer {
             .is_some_and(|frame| std::ptr::eq(&frame.texture, texture));
         let (wide, linear) = if scene.export.is_some() || texture.has_gain() || video_frame {
             (None, None)
-        } else if texture.strips.is_some() {
+        } else if texture.strips.is_some() || linear::needs_area(texture, scene.size, scene.layout)
+        {
             self.linear.clear();
             (self.wide.prepare(self, texture, &scene), None)
         } else {
