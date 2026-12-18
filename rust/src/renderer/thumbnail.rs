@@ -89,7 +89,7 @@ impl Preview {
         let color = |rgb| map_color(rgb, transfer, gamut, white, to_byte);
         if use_codes
             && meta.is_none()
-            && let Some(lut) = samples::PqSampling::Filmstrip.codes(encoding)
+            && let Some(lut) = samples::CodeSampling::Filmstrip.codes(encoding)
         {
             let max = lut.len() - 1;
             let scale = 1. / max as f32;
@@ -115,15 +115,7 @@ impl Preview {
         }
         let input = match transfer as u8 {
             3 => Some(samples::pq_table()),
-            2 => {
-                static HLG: OnceLock<Vec<f32>> = OnceLock::new();
-                Some(
-                    HLG.get_or_init(|| {
-                        (0..=4096).map(|i| samples::hlg(i as f32 / 4096.)).collect()
-                    })
-                    .as_slice(),
-                )
-            }
+            2 => Some(samples::hlg_table()),
             _ => None,
         };
         // EXR and linear JXL use the same 16-bit representation. Images
@@ -378,8 +370,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pq_preview_matches_float_path_with_padding_alpha_and_four_taps() {
-        for bits in [10, 12, 16] {
+    #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
+    fn native_hdr_thumbnails_match_float_reference() {
+        let root = std::path::PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap());
+        for path in [
+            "codecs/codec-Pq.avif",
+            "codecs/codec-Pq.heic",
+            "codecs/codec-Pq.jxl",
+            "codecs/codec-Hlg.avif",
+            "codecs/codec-Hlg.heic",
+            "codecs/codec-Pq.exr",
+            "codecs/gainmap-Rgb.avif",
+            "thumbnails/transparent-bt709.png",
+        ] {
+            let image = decode::load(&root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let actual = Preview::from_image(&image).unwrap();
+            let (base, meta) = match &image.pixels {
+                Pixels::Gain(pair) => (&pair.base, Some(pair.meta)),
+                _ => (&image, None),
+            };
+            let plane = Uploader::plane_data(base, false).unwrap();
+            let expected = Preview::render(plane, meta, false);
+            assert!(actual.bmp == expected.bmp, "{path}");
+        }
+    }
+
+    #[test]
+    fn hdr_preview_matches_float_path_with_padding_alpha_and_four_taps() {
+        for (bits, transfer) in [(10, 3.), (12, 3.), (16, 3.), (10, 2.), (12, 2.)] {
             let max = ((1u32 << bits) - 1) as u16;
             for (width, height) in [(93u32, 37u32), (641, 321)] {
                 // An odd pitch also exercises unaligned rows. Leave the last
@@ -405,14 +423,17 @@ mod tests {
                     bytes: &bytes,
                     encoding: Encoding::Unorm {
                         bits,
-                        transfer: 3.,
+                        transfer,
                         gamut: 2.,
                         narrow: false,
                     },
                 };
                 let fast = Preview::from_plane(plane, None);
                 let reference = Preview::render(plane, None, false);
-                assert!(fast.bmp == reference.bmp, "{bits} bits, {width}x{height}");
+                assert!(
+                    fast.bmp == reference.bmp,
+                    "transfer {transfer}, {bits} bits, {width}x{height}"
+                );
             }
         }
     }

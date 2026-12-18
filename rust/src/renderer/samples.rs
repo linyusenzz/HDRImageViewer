@@ -32,40 +32,53 @@ pub(super) fn half_table() -> &'static [f32] {
     TABLE.get_or_init(|| (0..=u16::MAX).map(half).collect())
 }
 
-// The meter interpolates adjacent PQ entries. The filmstrip rounds to one
-// entry after multiplying by the reciprocal code range. Keep both operations
-// in the same order as their float paths, including rounding near white.
-pub(super) enum PqSampling {
+// The meter interpolates PQ and evaluates HLG directly. The filmstrip
+// rounds both to a 12-bit index after multiplying by the reciprocal range.
+// Preserve those distinct operations, especially for the darkest HLG codes.
+pub(super) enum CodeSampling {
     Meter,
     Filmstrip,
 }
 
-impl PqSampling {
+impl CodeSampling {
     pub(super) fn codes(self, encoding: Encoding) -> Option<&'static [f32]> {
         let Encoding::Unorm {
             bits,
-            transfer: 3.,
+            transfer,
             narrow: false,
             ..
         } = encoding
         else {
             return None;
         };
-        let slot = match bits {
-            10 => 0,
-            12 => 1,
-            16 => 2,
+        // The two HLG tables per use case add 40 KiB total. Keep 16-bit HLG
+        // on the float path to avoid a large, rarely used table.
+        let slot = match (transfer, bits) {
+            (3., 10) => 0,
+            (3., 12) => 1,
+            (3., 16) => 2,
+            (2., 10) => 3,
+            (2., 12) => 4,
             _ => return None,
         };
-        static METER: [OnceLock<Vec<f32>>; 3] = [const { OnceLock::new() }; 3];
-        static FILMSTRIP: [OnceLock<Vec<f32>>; 3] = [const { OnceLock::new() }; 3];
+        static METER: [OnceLock<Vec<f32>>; 5] = [const { OnceLock::new() }; 5];
+        static FILMSTRIP: [OnceLock<Vec<f32>>; 5] = [const { OnceLock::new() }; 5];
         let tables = match self {
             Self::Meter => &METER,
             Self::Filmstrip => &FILMSTRIP,
         };
         Some(tables[slot].get_or_init(|| {
-            let lut = pq_table();
             let max = (1u32 << bits) - 1;
+            if transfer == 2. && matches!(self, Self::Meter) {
+                return (0..=max)
+                    .map(|code| hlg(code as f32 / max as f32))
+                    .collect();
+            }
+            let lut = if transfer == 2. {
+                hlg_table()
+            } else {
+                pq_table()
+            };
             let scale = 1. / max as f32;
             (0..=max)
                 .map(|code| match self {
@@ -105,8 +118,9 @@ impl Grid {
     ) -> Self {
         let (w, h) = gain_grid.unwrap_or((width, height));
         // Gain reconstruction needs the original codes from both planes.
-        let pq = if gain_grid.is_none() {
-            PqSampling::Meter.codes(encoding)
+        let hlg_codes = matches!(encoding, Encoding::Unorm { transfer: 2., .. });
+        let codes = if gain_grid.is_none() {
+            CodeSampling::Meter.codes(encoding)
         } else {
             None
         };
@@ -128,7 +142,7 @@ impl Grid {
                     .cast::<u8>()
                     .add(coord(y, h, height) * data.SysMemPitch as usize)
             };
-            if let Some(lut) = pq {
+            if let Some(lut) = codes {
                 for x in (0..w).step_by(sx as usize) {
                     let rgb = unsafe {
                         row.cast::<u16>()
@@ -136,7 +150,16 @@ impl Grid {
                             .cast::<[u16; 3]>()
                             .read_unaligned()
                     };
-                    primary.push(rgb.map(|v| lut[(v as usize).min(lut.len() - 1)]));
+                    // PQ saturates at the last entry. HLG metering keeps
+                    // excursions above white, unlike the filmstrip.
+                    let max = lut.len() - 1;
+                    primary.push(rgb.map(|v| {
+                        if hlg_codes && v as usize > max {
+                            hlg(v as f32 / max as f32)
+                        } else {
+                            lut[(v as usize).min(max)]
+                        }
+                    }));
                 }
                 continue;
             }
@@ -175,7 +198,7 @@ impl Grid {
             map: Vec::new(),
             measured: RefCell::default(),
         };
-        if gain_grid.is_none() && pq.is_none() {
+        if gain_grid.is_none() && codes.is_none() {
             grid.decode(encoding, None);
         }
         grid
@@ -401,6 +424,10 @@ pub(super) fn pq(v: f32) -> f32 {
     125. * ((y - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * y).max(1e-6))
         .powf(16384. / 2610.)
 }
+pub(super) fn hlg_table() -> &'static [f32] {
+    static HLG: OnceLock<Vec<f32>> = OnceLock::new();
+    HLG.get_or_init(|| (0..=4096).map(|i| hlg(i as f32 / 4096.)).collect())
+}
 pub(super) fn hlg(v: f32) -> f32 {
     if v <= 0.5 {
         v * v / 3.
@@ -457,7 +484,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pq_word_tables_match_every_code_and_ignore_other_encodings() {
+    fn word_tables_match_every_code_and_ignore_other_encodings() {
         let lut = pq_table();
         for bits in [10, 12, 16] {
             let encoding = Encoding::Unorm {
@@ -466,8 +493,8 @@ mod tests {
                 gamut: 2.,
                 narrow: false,
             };
-            let meter = PqSampling::Meter.codes(encoding).unwrap();
-            let strip = PqSampling::Filmstrip.codes(encoding).unwrap();
+            let meter = CodeSampling::Meter.codes(encoding).unwrap();
+            let strip = CodeSampling::Filmstrip.codes(encoding).unwrap();
             let max = (1u32 << bits) - 1;
             let scale = 1. / max as f32;
             for code in 0..=max {
@@ -479,39 +506,71 @@ mod tests {
                 assert_eq!(strip[code as usize].to_bits(), lut[nearest].to_bits());
             }
         }
-        for (bits, transfer, narrow) in [(8, 3., false), (10, 2., false), (16, 3., true)] {
+        for bits in [10, 12] {
+            let encoding = Encoding::Unorm {
+                bits,
+                transfer: 2.,
+                gamut: 2.,
+                narrow: false,
+            };
+            let meter = CodeSampling::Meter.codes(encoding).unwrap();
+            let strip = CodeSampling::Filmstrip.codes(encoding).unwrap();
+            let max = (1u32 << bits) - 1;
+            let scale = 1. / max as f32;
+            for code in 0..=max {
+                let expected = hlg(code as f32 / max as f32);
+                assert_eq!(meter[code as usize].to_bits(), expected.to_bits());
+                let i = (code as f32 * scale * 4096. + 0.5) as usize;
+                assert_eq!(
+                    strip[code as usize].to_bits(),
+                    hlg(i as f32 / 4096.).to_bits()
+                );
+            }
+        }
+        for (bits, transfer, narrow) in [
+            (8, 3., false),
+            (10, 1., false),
+            (16, 3., true),
+            (8, 2., false),
+            (16, 2., false),
+            (10, 2., true),
+            (12, 2., true),
+        ] {
             let encoding = Encoding::Unorm {
                 bits,
                 transfer,
                 gamut: 2.,
                 narrow,
             };
-            assert!(PqSampling::Meter.codes(encoding).is_none());
-            assert!(PqSampling::Filmstrip.codes(encoding).is_none());
+            assert!(CodeSampling::Meter.codes(encoding).is_none());
+            assert!(CodeSampling::Filmstrip.codes(encoding).is_none());
         }
     }
 
     #[test]
-    fn pq_sampling_respects_padded_rows_and_leaves_gain_codes_untouched() {
-        let rows = [512u16, 1023, 0, 1023, 42, 65535, 17, 1023, 511];
-        let data = D3D11_SUBRESOURCE_DATA {
-            pSysMem: rows.as_ptr().cast(),
-            SysMemPitch: 10,
-            ..Default::default()
-        };
-        let encoding = Encoding::Unorm {
-            bits: 10,
-            transfer: 3.,
-            gamut: 2.,
-            narrow: false,
-        };
-        // SAFETY: one full pixel on each row, no trailing padding on row two.
-        let single = unsafe { Grid::capture(encoding, &data, (1, 2), None) };
-        let mut raw = unsafe { Grid::capture(encoding, &data, (1, 2), Some((1, 2))) };
-        assert_eq!(raw.primary[0], [512. / 1023., 1., 0.]);
-        assert!(raw.primary[1][0] > 1.);
-        raw.decode(encoding, None);
-        assert_eq!(single.primary, raw.primary);
+    fn hdr_sampling_respects_padded_rows_and_leaves_gain_codes_untouched() {
+        for (bits, transfer) in [(10, 3.), (10, 2.), (12, 2.)] {
+            let max = (1u16 << bits) - 1;
+            let rows = [max / 2 + 1, max, 0, max, 42, u16::MAX, 17, max + 1, 511];
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: rows.as_ptr().cast(),
+                SysMemPitch: 10,
+                ..Default::default()
+            };
+            let encoding = Encoding::Unorm {
+                bits,
+                transfer,
+                gamut: 2.,
+                narrow: false,
+            };
+            // SAFETY: one full pixel on each row, no trailing padding on row two.
+            let single = unsafe { Grid::capture(encoding, &data, (1, 2), None) };
+            let mut raw = unsafe { Grid::capture(encoding, &data, (1, 2), Some((1, 2))) };
+            assert_eq!(raw.primary[0], [rows[0] as f32 / max as f32, 1., 0.]);
+            assert!(raw.primary[1][0] > 1.);
+            raw.decode(encoding, None);
+            assert_eq!(single.primary, raw.primary);
+        }
     }
 
     #[test]
