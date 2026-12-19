@@ -37,6 +37,139 @@ fn detail(format: Option<ExportFormat>, crop: bool) -> String {
     }
 }
 
+fn export_summary(
+    dest: &file::Destination,
+    dimensions: Option<(u32, u32)>,
+    cropped: bool,
+    source_hdr: bool,
+) -> String {
+    let path = dest.path.display();
+    match dest.format {
+        None => tr!(StatusSavedAsFormat, tr!(OriginalCopy), path, tr!(Original)),
+        Some(ExportFormat::Preserve) if cropped => {
+            tr!(
+                StatusExportedGainMapCropFormat,
+                path,
+                "JPEG gain-map preserve"
+            )
+        }
+        Some(ExportFormat::Preserve) => {
+            tr!(
+                StatusSavedAsFormat,
+                tr!(SaveAsModeGainMapPreserve),
+                path,
+                "preserved original JPEG gain-map bitstream"
+            )
+        }
+        Some(ExportFormat::Gain(codec, rgb)) => {
+            let channels = if rgb { tr!(GainRgb) } else { tr!(GainMono) };
+            let detail = match dimensions {
+                Some((w, h)) => format!("{codec:?} · {channels} · {w}x{h}"),
+                None => format!("{codec:?} · {channels}"),
+            };
+            if cropped {
+                tr!(StatusExportedUltraHdrFormat, path, detail)
+            } else {
+                tr!(
+                    StatusSavedAsFormat,
+                    tr!(SaveAsModeUltraHdrConvert),
+                    path,
+                    detail
+                )
+            }
+        }
+        Some(format) if !format.hdr() => {
+            let ext = format.extension().to_ascii_uppercase();
+            if cropped {
+                let note = if source_hdr {
+                    tr!(StatusCropSdrNotice)
+                } else {
+                    ""
+                };
+                format!("{}{note}", tr!(StatusExportedCropFormat, ext, path))
+            } else {
+                let detail = match dimensions {
+                    Some((w, h)) => format!("{ext} SDR · {w}x{h}"),
+                    None => format!("{ext} SDR"),
+                };
+                tr!(StatusSavedAsFormat, tr!(CropModeSdrPreview), path, detail)
+            }
+        }
+        Some(format) => {
+            let (backend, transfer) = match format {
+                ExportFormat::FloatTiff => ("TIFF float", "scRGB"),
+                ExportFormat::Jxr => ("WIC JPEG XR", "scRGB FP16"),
+                ExportFormat::Exr => ("OpenEXR", "Linear RGBA16F"),
+                ExportFormat::Pq(Codec::Png) => ("PNG 16-bit", "PQ"),
+                ExportFormat::Pq(Codec::Jxl) => ("libjxl", "PQ"),
+                ExportFormat::Pq(Codec::Avif) => ("libavif", "PQ"),
+                ExportFormat::Pq(Codec::Heic) => ("libheif", "PQ"),
+                ExportFormat::Hlg(Codec::Png, peak) => {
+                    return format_hlg_summary(path, "PNG 16-bit", peak, dimensions, cropped);
+                }
+                ExportFormat::Hlg(Codec::Jxl, peak) => {
+                    return format_hlg_summary(path, "libjxl", peak, dimensions, cropped);
+                }
+                ExportFormat::Hlg(Codec::Avif, peak) => {
+                    return format_hlg_summary(path, "libavif", peak, dimensions, cropped);
+                }
+                ExportFormat::Hlg(Codec::Heic, peak) => {
+                    return format_hlg_summary(path, "libheif", peak, dimensions, cropped);
+                }
+                _ => ("HDR", "HDR"),
+            };
+            let (w, h) = dimensions.unwrap_or_default();
+            if cropped {
+                tr!(
+                    StatusExportedSingleLayerHdrFormat,
+                    transfer,
+                    path,
+                    backend,
+                    w,
+                    h
+                )
+            } else {
+                let mode = format!("{} {transfer}", tr!(SaveAsModeSingleLayerHdr));
+                let detail = if w > 0 && h > 0 {
+                    format!("{backend} · {w}x{h}")
+                } else {
+                    backend.into()
+                };
+                tr!(StatusSavedAsFormat, mode, path, detail)
+            }
+        }
+    }
+}
+
+fn format_hlg_summary(
+    path: std::path::Display<'_>,
+    backend: &str,
+    peak: u16,
+    dimensions: Option<(u32, u32)>,
+    cropped: bool,
+) -> String {
+    let transfer = format!("HLG ({peak} nits)");
+    let (w, h) = dimensions.unwrap_or_default();
+    if cropped {
+        tr!(
+            StatusExportedSingleLayerHdrFormat,
+            transfer,
+            path,
+            backend,
+            w,
+            h
+        )
+    } else {
+        let mode = format!("{} {transfer}", tr!(SaveAsModeSingleLayerHdr));
+        let detail = if w > 0 && h > 0 {
+            format!("{backend} · {w}x{h}")
+        } else {
+            backend.into()
+        };
+        tr!(StatusSavedAsFormat, mode, path, detail)
+    }
+}
+
 impl Viewer {
     pub(super) fn start_export(
         &mut self,
@@ -126,18 +259,29 @@ impl Viewer {
             return Ok(());
         };
         progress.prepare = None;
+        let cropped = rect.is_some();
+        let dimensions = rect
+            .map(|[_, _, w, h]| (w, h))
+            .or_else(|| self.renderer.as_ref().and_then(Renderer::image_size));
+        let summary = export_summary(&dest, dimensions, cropped, self.hdr);
         if progress.cancelled() {
-            return self.finish_export(ctx, None, Err(tr!(StatusSaveAsCancelled).into()));
+            return self.finish_export(
+                ctx,
+                key,
+                cropped,
+                summary,
+                Err(tr!(StatusSaveAsCancelled).into()),
+            );
         }
         let cancel = progress.cancel.clone();
         let image = match self.export_pixels(&key, rect, dest.format) {
             Ok(image) => image,
-            Err(e) => return self.finish_export(ctx, None, Err(e)),
+            Err(e) => return self.finish_export(ctx, key, cropped, summary, Err(e)),
         };
         ctx.spawn_background(move |_| {
             let result =
                 file::save_cancellable(&key, dest, image, &|| cancel.load(Ordering::Relaxed));
-            Message::File(Update::Saved(rect.map(|_| key), result))
+            Message::File(Update::Saved(key, cropped, summary, result))
         });
         Ok(())
     }
@@ -145,7 +289,9 @@ impl Viewer {
     pub(super) fn finish_export(
         &mut self,
         ctx: &ComponentContext<Self>,
-        cropped: Option<Key>,
+        key: Key,
+        cropped: bool,
+        summary: String,
         result: Result<(), String>,
     ) -> Result<(), String> {
         let actions = &mut self.file_actions;
@@ -165,10 +311,23 @@ impl Viewer {
                 actions.notify(ctx, tr!(StatusSaveAsCancelled));
                 return Ok(());
             }
-            return Err(format!("{} · {e}", tr!(ExportError)));
+            let detail = format!("{} · {e}", tr!(ExportError));
+            if self.current.as_ref() == Some(&key) {
+                self.last_export_status = Some(detail.clone());
+            }
+            if cropped {
+                self.file_actions.crop_error = Some(e);
+                self.file_actions.dialog = Some((key, Command::ApplyCrop));
+                self.file_actions.modal_guard.set(true);
+                return Ok(());
+            }
+            return Err(detail);
         }
-        if cropped.is_some() && self.current == cropped && self.crop.is_some() {
-            self.toggle_crop(ctx)?;
+        if self.current.as_ref() == Some(&key) {
+            self.last_export_status = Some(summary);
+            if cropped && self.crop.is_some() {
+                self.toggle_crop(ctx)?;
+            }
         }
         self.file_actions.notify(ctx, tr!(Saved));
         Ok(())

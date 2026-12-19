@@ -2,11 +2,19 @@
 //! native so that moving the pointer never forces a bitmap upload.
 use super::*;
 
+fn histogram_width(panel_width: f64) -> f64 {
+    (panel_width - 62.).max(120.)
+}
+
+fn gamut_width(panel_width: f64) -> f64 {
+    (panel_width - 44.).max(140.)
+}
+
 impl Viewer {
     pub(super) fn histogram_view(&self, snapshot: Option<&Snapshot>, items: &mut Vec<View>) {
         use crate::renderer::analysis::CHANNELS;
         let [r, g, b] = self.tools.layers.surface();
-        let width = if self.chrome.wide() { 270. } else { 262. };
+        let width = histogram_width(self.inspector_width());
         let bitmap = snapshot.map(|s| s.histogram.clone()).unwrap_or_else(|| {
             self.tools
                 .empty_histogram
@@ -20,7 +28,7 @@ impl Viewer {
                 .automation_id("LuminanceHistogram")
                 .automation_name(tr!(HistogramDescription)),
         )];
-        if snapshot.is_none() && self.current.is_none() {
+        if !snapshot.is_some_and(|s| s.count > 0) {
             chart.push(
                 caption(tr!(HistogramEmptyText_Text))
                     .automation_id("HistogramEmptyText")
@@ -176,7 +184,7 @@ impl Viewer {
 
     pub(super) fn xy_plot(&self, bitmap: Arc<[u8]>, comparison: bool) -> View {
         let layers = self.tools.layers;
-        let width = if self.chrome.wide() { 288. } else { 280. };
+        let width = gamut_width(self.inspector_width());
         let plot = width - 50.;
         let scale = plot / 0.8;
         let height = 0.9 * scale;
@@ -275,5 +283,22 @@ impl Viewer {
             .automation_id("GamutPlotSurface")
             .content(Grid::new().children(display))
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plot_widths_scale_with_inspector_width() {
+        assert_eq!(histogram_width(332.), 270.);
+        assert_eq!(gamut_width(332.), 288.);
+        assert_eq!(histogram_width(324.), 262.);
+        assert_eq!(gamut_width(324.), 280.);
+        assert_eq!(histogram_width(240.), 178.);
+        assert_eq!(gamut_width(240.), 196.);
+        assert!(gamut_width(240.) <= 240. - 42.);
+        assert!(histogram_width(240.) + 18. <= 240. - 42.);
     }
 }

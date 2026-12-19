@@ -1,8 +1,12 @@
-#Requires -Version 7.3
+﻿#Requires -Version 7.3
 # Build both artifacts from the same x64 Rust binary. No registration, signing
-# or certificate-store changes. Use a separate identity from the Store app.
+# or certificate-store changes. Defaults to a separate preview identity from
+# the Store app; pass -Release to align AppxManifest.xml with Package.appxmanifest.
 [CmdletBinding()]
-param([string]$Toolchain='1.100.1')
+param(
+    [string]$Toolchain = '1.100.1',
+    [switch]$Release
+)
 
 $ErrorActionPreference = 'Stop'
 $kit = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
@@ -14,22 +18,45 @@ $sdk = Get-ChildItem -LiteralPath $kit -Directory |
     Select-Object -First 1
 if (!$sdk) { throw 'Install the Windows SDK x64 MakePri and MakeAppx tools.' }
 $repo = Split-Path -Parent $PSScriptRoot
-$preview = & (Join-Path $PSScriptRoot 'package-preview.ps1') -Toolchain $Toolchain
+[xml]$official = Get-Content -Raw -LiteralPath (Join-Path $repo 'Package.appxmanifest')
+$oldPeVersion = $env:HDR_VIEWER_VERSION
+try {
+    if ($Release) {
+        $env:HDR_VIEWER_VERSION = $official.Package.Identity.Version
+    }
+    $preview = & (Join-Path $PSScriptRoot 'package-preview.ps1') -Toolchain $Toolchain
+} finally {
+    $env:HDR_VIEWER_VERSION = $oldPeVersion
+}
 $work = Join-Path $PSScriptRoot ('target\msix\' + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $work 'layout'
 $index = Join-Path $work 'index'
 [IO.Compression.ZipFile]::ExtractToDirectory($preview.Zip, $stage)
-$msix = [IO.Path]::ChangeExtension($preview.Zip, '.msix')
-$identity = 'LinYuSen.HDRImageViewer.RustPreview'
 $exe = 'HdrImageViewer.exe'
-if ([IO.Path]::GetFileName($preview.Zip) -notmatch '^HDRImageViewer-Rust-(\d+\.\d+\.\d+)-win-x64-') {
+if ([IO.Path]::GetFileName($preview.Zip) -notmatch '^HDRImageViewer-Rust-(\d+\.\d+\.\d+)-win-x64-preview-([0-9a-fA-F]{8})\.zip$') {
     throw 'Expected a numeric x64 preview version'
 }
-$version = "$($Matches[1]).0"
+$previewVersion = "$($Matches[1]).0"
+$shortId = $Matches[2]
+if ($Release) {
+    $identity = $official.Package.Identity.Name
+    $identityPublisher = $official.Package.Identity.Publisher
+    $publisherDisplayName = $official.Package.Properties.PublisherDisplayName
+    $version = $official.Package.Identity.Version
+    $associationName = $official.Package.Applications.Application.Extensions.Extension.FileTypeAssociation.Name
+    $msix = Join-Path (Split-Path -Parent $preview.Zip) "HDRImageViewer-$version-win-x64-release-$shortId.msix"
+} else {
+    $identity = 'LinYuSen.HDRImageViewer.RustPreview'
+    $identityPublisher = 'CN=HDRImageViewer Rust Preview'
+    $publisherDisplayName = 'LinYuSen'
+    $version = $previewVersion
+    $associationName = 'hdrimageviewer.rust.images'
+    $msix = [IO.Path]::ChangeExtension($preview.Zip, '.msix')
+}
 
-# Import only the release file extensions and language resources. Keep Store
-# identity, activation class, capabilities and package version independent.
-[xml]$official = Get-Content -Raw -LiteralPath (Join-Path $repo 'Package.appxmanifest')
+# Import release file extensions and language resources. In default preview mode,
+# keep Store identity, publisher, title suffix and package version independent;
+# in -Release mode, align identity, publisher, title and target families with Package.appxmanifest.
 $types = $official.Package.Applications.Application.Extensions.Extension.FileTypeAssociation.SupportedFileTypes
 $languages = $official.Package.Resources
 $translations = @{}
@@ -45,7 +72,7 @@ foreach ($resource in $languages.Resource) {
     [xml]$resw = Get-Content -Raw -LiteralPath (Join-Path $repo "Strings\$tag\Resources.resw")
     foreach ($data in @($resw.root.data)) {
         if ($data.name -eq 'AppTitle') {
-            $data.value += ' · Rust'
+            if (!$Release) { $data.value += ' · Rust' }
         } elseif ($data.name -notin @('AppxManifestDescription','AppxManifestFileTypeHdrImage')) {
             $null = $resw.root.RemoveChild($data)
         }
@@ -58,22 +85,37 @@ foreach ($resource in $languages.Resource) {
 }
 
 $publisher = 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US'
+$mpNamespace = ''
+$phoneIdentityXml = ''
+if ($Release) {
+    $officialTdfs = @($official.Package.Dependencies.TargetDeviceFamily)
+    if ($officialTdfs.Count -eq 0) { throw 'Package.appxmanifest has no TargetDeviceFamily entries.' }
+    $targetDeviceFamilies = ($officialTdfs | ForEach-Object {
+        "    <TargetDeviceFamily Name=`"$($_.Name)`" MinVersion=`"$($_.MinVersion)`" MaxVersionTested=`"$($_.MaxVersionTested)`" />"
+    }) -join "`n"
+    if ($official.Package.PhoneIdentity) {
+        $mpNamespace = "`n  xmlns:mp=`"http://schemas.microsoft.com/appx/2014/phone/manifest`""
+        $phoneIdentityXml = "`n  <mp:PhoneIdentity PhoneProductId=`"$($official.Package.PhoneIdentity.PhoneProductId)`" PhonePublisherId=`"$($official.Package.PhoneIdentity.PhonePublisherId)`" />"
+    }
+} else {
+    $targetDeviceFamilies = '    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.26100.0" MaxVersionTested="10.0.26100.0" />'
+}
 $manifest = Join-Path $index 'AppxManifest.xml'
 @"
 <?xml version="1.0" encoding="utf-8"?>
-<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"$mpNamespace
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   IgnorableNamespaces="uap uap3 rescap">
-  <Identity Name="$identity" Publisher="CN=HDRImageViewer Rust Preview" Version="$version" ProcessorArchitecture="x64" />
+  <Identity Name="$identity" Publisher="$identityPublisher" Version="$version" ProcessorArchitecture="x64" />$phoneIdentityXml
   <Properties>
     <DisplayName>ms-resource:AppTitle</DisplayName>
-    <PublisherDisplayName>LinYuSen</PublisherDisplayName>
+    <PublisherDisplayName>$publisherDisplayName</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
   <Dependencies>
-    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.26100.0" MaxVersionTested="10.0.26100.0" />
+$targetDeviceFamilies
     <PackageDependency Name="Microsoft.WindowsAppRuntime.2" MinVersion="2.6.4.0" Publisher="$publisher" />
     <PackageDependency Name="Microsoft.VCLibs.140.00.UWPDesktop" MinVersion="14.0.33728.0" Publisher="$publisher" />
   </Dependencies>
@@ -88,7 +130,7 @@ $manifest = Join-Path $index 'AppxManifest.xml'
       </uap:VisualElements>
       <Extensions>
         <uap3:Extension Category="windows.fileTypeAssociation">
-          <uap3:FileTypeAssociation Name="hdrimageviewer.rust.images" MultiSelectModel="Player">
+          <uap3:FileTypeAssociation Name="$associationName" MultiSelectModel="Player">
             <uap:DisplayName>ms-resource:AppxManifestFileTypeHdrImage</uap:DisplayName>
             $($types.OuterXml)
           </uap3:FileTypeAssociation>
@@ -130,12 +172,31 @@ foreach ($item in Get-ChildItem -LiteralPath $stage -Recurse -File) {
 $package = $result.Package
 $app = $package.Applications.Application
 $association = $app.Extensions.Extension.FileTypeAssociation
-if ($package.Identity.Name -ne $identity -or $package.Identity.Name -eq $official.Package.Identity.Name -or
+if ($package.Identity.Name -ne $identity -or $package.Identity.Publisher -ne $identityPublisher -or
     $package.Identity.Version -ne $version -or $package.Identity.ProcessorArchitecture -ne 'x64' -or
     $app.Executable -ne $exe -or $app.EntryPoint -ne 'Windows.FullTrustApplication') {
-    throw 'Unexpected preview identity or activation entry point.'
+    throw 'Unexpected package identity or activation entry point.'
 }
-if ($association.MultiSelectModel -ne 'Player' -or
+if ($Release) {
+    $resultTdfs = @($package.Dependencies.TargetDeviceFamily)
+    foreach ($expectedTdf in @($official.Package.Dependencies.TargetDeviceFamily)) {
+        $matchTdf = @($resultTdfs | Where-Object {
+            $_.Name -eq $expectedTdf.Name -and
+            $_.MinVersion -eq $expectedTdf.MinVersion -and
+            $_.MaxVersionTested -eq $expectedTdf.MaxVersionTested
+        })
+        if ($matchTdf.Count -ne 1) {
+            throw "Release manifest missing expected TargetDeviceFamily $($expectedTdf.Name) ($($expectedTdf.MinVersion)..$($expectedTdf.MaxVersionTested))."
+        }
+    }
+    $exeVersion = (Get-Item -LiteralPath (Join-Path $unpacked $exe)).VersionInfo.FileVersion
+    if ($exeVersion -ne $version) {
+        throw "Release executable FileVersion '$exeVersion' does not match manifest version '$version'."
+    }
+} elseif ($package.Identity.Name -eq $official.Package.Identity.Name) {
+    throw 'Preview package must not reuse the Store package identity.'
+}
+if ($association.Name -ne $associationName -or $association.MultiSelectModel -ne 'Player' -or
     (Compare-Object $types.FileType $association.SupportedFileTypes.FileType)) {
     throw 'File associations do not match the release image extensions.'
 }
@@ -157,10 +218,13 @@ foreach ($key in 'AppTitle','AppxManifestDescription','AppxManifestFileTypeHdrIm
         if ($match.Count -ne 1 -or !$match[0].Value -or $match[0].Value -cne $translations["$tag/$key"]) {
             throw "Missing, duplicate or incorrect $key for $tag"
         }
+        if ($Release -and $key -eq 'AppTitle' -and $match[0].Value.Contains(' · Rust')) {
+            throw "Release AppTitle for $tag must not contain preview suffix."
+        }
     }
 }
 foreach ($key in 'Square150x150Logo.png','Square44x44Logo.png','Wide310x150Logo.png','SplashScreen.png') {
     if (!$resources.SelectSingleNode("//NamedResource[@name='$key']/Candidate")) { throw "Missing logo $key" }
 }
 
-[PSCustomObject]@{ Unpacked=$unpacked; Zip=$preview.Zip; ZipSHA256=$preview.SHA256; Msix=$msix; MsixSHA256=(Get-FileHash -LiteralPath $msix).Hash }
+[PSCustomObject]@{ Mode = if ($Release) { 'Release' } else { 'Preview' }; Unpacked=$unpacked; Zip=$preview.Zip; ZipSHA256=$preview.SHA256; Msix=$msix; MsixSHA256=(Get-FileHash -LiteralPath $msix).Hash }

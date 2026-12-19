@@ -82,6 +82,23 @@ static class PreviewReference
                 count++;
             }
         }
+        if (args.Length == 3 && args[2] == "--heif-profiles")
+        {
+            using var decoded = new StreamWriter(Path.Combine(output, "official-decoded.csv"));
+            decoded.WriteLine("File,CicpTransfer,Transfer,ColorManagedToSrgb,PixelFormat,EffectiveColorGamut,X,Y,R,G,B,A");
+            foreach (var gamut in new[] { "p3", "bt2020" })
+            foreach (var extension in new[] { "avif", "heic" })
+            {
+                var name = $"generated/{gamut}.{extension}";
+                var loaded = await ImageDocumentLoader.LoadAsync(Path.Combine(output, name));
+                var image = await BitmapDecodeService.DecodeDocumentAsync(loaded.Document);
+                RecordDecode(decoded, name, null, image);
+                Console.WriteLine($"Release {name} {image.RenderEncodingSummary}");
+                await Capture(name, 384, 96, "S");
+                await Capture(name, 96, 24, "S");
+            }
+            return;
+        }
         if (args.Length == 4 && args[2] == "--gain-photo")
         {
             var loaded = await ImageDocumentLoader.LoadAsync(Path.Combine(output, args[3]));

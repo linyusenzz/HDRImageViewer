@@ -37,17 +37,27 @@ pub enum ExportFormat {
 }
 impl ExportFormat {
     pub fn supports_size(self, width: u32, height: u32) -> bool {
-        let limit = match self {
-            Self::Jpeg => 65_535,
-            Self::Png
-            | Self::Tiff
-            | Self::FloatTiff
+        let (limit, bpp): (u32, u64) = match self {
+            // WIC JPEG caps dimensions at 65,500 and encodes 4-byte BGRA8 pixels.
+            Self::Jpeg => (65_500, 4),
+            // Bundled libuhdr.dll enforces UHDR_MAX_DIMENSION = 8192 for all gain
+            // codecs (JPEG, HEIC, AVIF) and compressed JPEG repacking.
+            Self::Gain(..) | Self::Preserve => (8_192, 8),
+            Self::Pq(Codec::Avif | Codec::Heic) | Self::Hlg(Codec::Avif | Codec::Heic, _) => {
+                (65_535, 8)
+            }
+            // WIC JPEG XR (WMP) encodes up to 65,536 pixels per side.
+            Self::Jxr => (65_536, 8),
+            Self::Png => (crate::decode::MAX_SOURCE_SIDE, 4),
+            Self::FloatTiff => (crate::decode::MAX_SOURCE_SIDE, 16),
+            Self::Tiff
             | Self::Exr
             | Self::Pq(Codec::Png | Codec::Jxl)
-            | Self::Hlg(Codec::Png | Codec::Jxl, _) => crate::decode::MAX_SOURCE_SIDE,
-            _ => crate::decode::TEXTURE_SIDE,
+            | Self::Hlg(Codec::Png | Codec::Jxl, _) => (crate::decode::MAX_SOURCE_SIDE, 8),
         };
-        (1..=limit).contains(&width) && (1..=limit).contains(&height)
+        (1..=limit).contains(&width)
+            && (1..=limit).contains(&height)
+            && u64::from(width) * u64::from(height) * bpp <= 1 << 30
     }
 
     #[cfg(test)]
@@ -581,6 +591,7 @@ mod tests {
             base_gamut: 0.,
             alternate_gamut: 0.,
             rec709: false,
+            base_managed: false,
         };
         renderer
             .load(&Pair::combine(pixel(), pixel(), meta))
@@ -649,6 +660,17 @@ mod tests {
                 .save_reconstruction(t, controls, true, Some(25.))
                 .is_none()
         );
+        assert!(!renderer.can_keep_gain());
+        assert!(renderer.jpeg_crop([0, 0, 1, 1]).is_err());
+
+        // Equal headroom endpoints are rejected by libultrahdr and must not pass the UI guard.
+        let flat = Metadata {
+            headroom: [1., 1.],
+            ..meta
+        };
+        renderer
+            .load(&Pair::combine(pixel(), pixel(), flat))
+            .unwrap();
         assert!(!renderer.can_keep_gain());
         assert!(renderer.jpeg_crop([0, 0, 1, 1]).is_err());
 
@@ -903,5 +925,81 @@ mod tests {
         assert!(r.output_region(None, ExportFormat::Pq(Codec::Png)).is_err());
         assert!(r.heatmap);
         assert_eq!(r.split, Some(0.25));
+    }
+
+    #[test]
+    fn export_size_limits_match_real_encoder_capabilities() {
+        // Plain SDR JPEG uses 4 bpp (BGRA8), so 16384x16384 = 1 GiB fits,
+        // and WIC JPEG supports up to 65,500 px per side.
+        assert!(ExportFormat::Jpeg.supports_size(16_384, 16_384));
+        assert!(ExportFormat::Jpeg.supports_size(65_500, 64));
+        assert!(!ExportFormat::Jpeg.supports_size(65_501, 64));
+
+        // Bundled libuhdr.dll caps all gain-map codecs and preserved crops at 8192x8192.
+        for format in [
+            ExportFormat::Gain(GainCodec::Jpeg, false),
+            ExportFormat::Gain(GainCodec::Avif, true),
+            ExportFormat::Gain(GainCodec::Heic, false),
+            ExportFormat::Preserve,
+        ] {
+            assert!(format.supports_size(8_192, 64), "{format:?} 8192x64");
+            assert!(format.supports_size(64, 8_192), "{format:?} 64x8192");
+            assert!(!format.supports_size(8_193, 64), "{format:?} 8193x64");
+            assert!(!format.supports_size(17_000, 64), "{format:?} 17000x64");
+        }
+
+        // WIC JXR caps at 65,536 px per side.
+        assert!(ExportFormat::Jxr.supports_size(65_536, 64));
+        assert!(!ExportFormat::Jxr.supports_size(65_537, 64));
+
+        // Real end-to-end 17,000x64 GPU render + encode for JXR, AVIF, HEIC;
+        // and verify Gain rejects 17,000x64 at output_region.
+        let mut r = Renderer::new(32, 32).unwrap();
+        r.load(&Image {
+            width: 17_000,
+            height: 64,
+            pixels: Pixels::Half([0x4000, 0x3c00, 0x3800, 0x3c00].repeat(17_000 * 64), 0.),
+        })
+        .unwrap();
+        for format in [
+            ExportFormat::Jxr,
+            ExportFormat::Pq(Codec::Avif),
+            ExportFormat::Hlg(Codec::Heic, 1000),
+        ] {
+            assert!(
+                format.supports_size(17_000, 64),
+                "{format:?} should support 17000x64"
+            );
+            assert!(
+                !format.supports_size(65_535, 65_535),
+                "{format:?} must respect 1 GiB pixel budget"
+            );
+            let bitmap = r.output_region(None, format).unwrap();
+            assert_eq!((bitmap.width, bitmap.height), (17_000, 64));
+            assert_eq!(bitmap.pixels.len(), 17_000 * 64 * 8);
+            match format {
+                ExportFormat::Pq(Codec::Avif) => {
+                    let mut encoded = Vec::new();
+                    crate::heif::avif(&mut encoded, bitmap, 16).unwrap();
+                    assert!(!encoded.is_empty());
+                }
+                ExportFormat::Hlg(Codec::Heic, _) => {
+                    let mut encoded = Vec::new();
+                    crate::heif::heic(&mut encoded, bitmap, 18).unwrap();
+                    assert!(!encoded.is_empty());
+                }
+                _ => {}
+            }
+        }
+        for format in [
+            ExportFormat::Gain(GainCodec::Jpeg, false),
+            ExportFormat::Gain(GainCodec::Avif, true),
+            ExportFormat::Gain(GainCodec::Heic, false),
+        ] {
+            assert!(
+                r.output_region(None, format).is_err(),
+                "{format:?} must reject 17000x64 before calling libuhdr"
+            );
+        }
     }
 }

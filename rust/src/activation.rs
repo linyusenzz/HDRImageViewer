@@ -3,7 +3,7 @@
 //! directories are deliberately independent.
 use std::{
     cell::Cell,
-    ffi::OsString,
+    ffi::{OsString, c_void},
     hash::{DefaultHasher, Hash, Hasher},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
@@ -13,16 +13,157 @@ use std::{
     rc::Rc,
 };
 use windows::{
+    Storage::{IStorageItem, StorageFile},
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM},
-        System::{DataExchange::COPYDATASTRUCT, Threading::*},
+        Foundation::{
+            ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HWND, LPARAM, WAIT_ABANDONED,
+            WAIT_OBJECT_0, WPARAM,
+        },
+        System::{
+            DataExchange::COPYDATASTRUCT,
+            Threading::*,
+            WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
+        },
         UI::WindowsAndMessaging::*,
     },
-    core::{HSTRING, PCWSTR, PWSTR},
+    core::{
+        HRESULT, HSTRING, IInspectable, IInspectable_Vtbl, Interface, PCWSTR, PWSTR, RuntimeName,
+        factory, imp,
+    },
 };
+use windows_collections::IVectorView;
 
 const OPEN_IMAGES: usize = 0x48445201;
 const MAX_BYTES: usize = 1024 * 1024;
+const EXTENDED_ACTIVATION_KIND_FILE: i32 = 3;
+
+type Ptr = *mut c_void;
+type GetPtr = unsafe extern "system" fn(Ptr, *mut Ptr) -> HRESULT;
+
+windows_core::link!("kernel32.dll" "system" fn GetCurrentPackageFullName(
+    package_full_name_length: *mut u32,
+    package_full_name: *mut u16,
+) -> u32);
+
+imp::define_winrt_interface!(
+    AppInstanceStatics,
+    AppInstanceStaticsVtbl,
+    0x4f414b25_8330_5a9b_bbc1_8229d479649d
+);
+impl RuntimeName for AppInstanceStatics {
+    const NAME: &'static str = "Microsoft.Windows.AppLifecycle.AppInstance";
+}
+#[repr(C)]
+pub struct AppInstanceStaticsVtbl {
+    base: IInspectable_Vtbl,
+    get_current: GetPtr,
+}
+
+imp::define_winrt_interface!(
+    AppInstance,
+    AppInstanceVtbl,
+    0x75766ae4_0239_5a26_b9da_d5bfc75a4866
+);
+#[repr(C)]
+pub struct AppInstanceVtbl {
+    base: IInspectable_Vtbl,
+    before_args: [usize; 2],
+    get_activated_event_args: GetPtr,
+}
+
+imp::define_winrt_interface!(
+    AppActivationArguments,
+    AppActivationArgumentsVtbl,
+    0x14f99eaf_1580_5062_bdc8_d5d1c31138fb
+);
+#[repr(C)]
+pub struct AppActivationArgumentsVtbl {
+    base: IInspectable_Vtbl,
+    kind: unsafe extern "system" fn(Ptr, *mut i32) -> HRESULT,
+    data: GetPtr,
+}
+
+imp::define_winrt_interface!(
+    FileActivatedEventArgs,
+    FileActivatedEventArgsVtbl,
+    0xbb2afc33_93b1_42ed_8b26_236dd9c78496
+);
+#[repr(C)]
+pub struct FileActivatedEventArgsVtbl {
+    base: IInspectable_Vtbl,
+    files: GetPtr,
+}
+
+struct StaApartment;
+impl StaApartment {
+    fn enter() -> Option<Self> {
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED).ok().map(|()| Self) }
+    }
+}
+impl Drop for StaApartment {
+    fn drop(&mut self) {
+        unsafe { RoUninitialize() }
+    }
+}
+
+fn is_packaged_status(status: u32) -> bool {
+    status == ERROR_SUCCESS.0 || status == ERROR_INSUFFICIENT_BUFFER.0
+}
+
+fn is_packaged_process() -> bool {
+    let mut len = 0u32;
+    is_packaged_status(unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) })
+}
+
+// SAFETY: caller must pair each getter with its owning ABI interface and exact return type.
+unsafe fn read_out<T: Interface>(object: &impl Interface, get: GetPtr) -> windows::core::Result<T> {
+    let mut raw = std::ptr::null_mut();
+    unsafe {
+        get(object.as_raw(), &mut raw).ok()?;
+        imp::from_abi(raw)
+    }
+}
+
+fn read_activated_files() -> windows::core::Result<Vec<PathBuf>> {
+    let statics = factory::<AppInstanceStatics, AppInstanceStatics>()?;
+    let instance: AppInstance = unsafe { read_out(&statics, statics.vtable().get_current)? };
+    let args: AppActivationArguments =
+        unsafe { read_out(&instance, instance.vtable().get_activated_event_args)? };
+    let mut kind = 0i32;
+    unsafe { (args.vtable().kind)(args.as_raw(), &mut kind).ok()? };
+    if kind != EXTENDED_ACTIVATION_KIND_FILE {
+        return Ok(Vec::new());
+    }
+    let data: IInspectable = unsafe { read_out(&args, args.vtable().data)? };
+    let file_args = data.cast::<FileActivatedEventArgs>()?;
+    let files: IVectorView<IStorageItem> =
+        unsafe { read_out(&file_args, file_args.vtable().files)? };
+    let mut paths = Vec::new();
+    for index in 0..files.Size()? {
+        if let Ok(item) = files.GetAt(index)
+            && let Ok(file) = item.cast::<StorageFile>()
+            && let Ok(raw) = file.Path()
+        {
+            let os = raw.to_os_string();
+            if !os.is_empty() {
+                paths.push(PathBuf::from(os));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Inspect Windows App SDK file-association activation when packaged as MSIX.
+/// Unpackaged launches (and non-file activations) return an empty list safely.
+pub fn activated_files() -> Vec<PathBuf> {
+    if !is_packaged_process() {
+        return Vec::new();
+    }
+    let Some(_apt) = StaApartment::enter() else {
+        return Vec::new();
+    };
+    read_activated_files().unwrap_or_default()
+}
 
 fn marker() -> HSTRING {
     let mut hash = DefaultHasher::new();
@@ -230,5 +371,15 @@ mod tests {
             assert!(decode(&encode(&[PathBuf::from(bad)]).unwrap()).is_none());
         }
         assert!(decode(&[0, 0]).is_none());
+    }
+
+    #[test]
+    fn packaged_status_check_and_unpackaged_activation_fallback() {
+        assert!(is_packaged_status(ERROR_SUCCESS.0));
+        assert!(is_packaged_status(ERROR_INSUFFICIENT_BUFFER.0));
+        assert!(!is_packaged_status(15700)); // APPMODEL_ERROR_NO_PACKAGE
+        if !is_packaged_process() {
+            assert!(activated_files().is_empty());
+        }
     }
 }

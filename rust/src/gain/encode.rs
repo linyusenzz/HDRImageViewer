@@ -75,6 +75,8 @@ impl Drop for Encoder {
     }
 }
 
+const MAX_DIMENSION: u32 = 8_192;
+
 pub fn encode(
     out: &mut impl Write,
     mut image: Bitmap,
@@ -82,8 +84,9 @@ pub fn encode(
     rgb: bool,
 ) -> Result<(), String> {
     let (w, h) = (image.width, image.height);
-    if !(1..=16384).contains(&w)
-        || !(1..=16384).contains(&h)
+    if !(1..=MAX_DIMENSION).contains(&w)
+        || !(1..=MAX_DIMENSION).contains(&h)
+        || u64::from(w) * u64::from(h) * 8 > 1 << 30
         || image.pixels.len() != w as usize * h as usize * 8
     {
         return Err(tr!(BadGainSize).into());
@@ -168,7 +171,9 @@ pub fn pack_jpeg(
     map: &[u8],
     meta: super::Metadata,
 ) -> Result<(), String> {
-    if meta.apple || meta.headroom[0] > meta.headroom[1] {
+    if meta.apple
+        || meta.headroom[0].partial_cmp(&meta.headroom[1]) != Some(std::cmp::Ordering::Less)
+    {
         return Err(tr!(CannotPreserve).into());
     }
     let mut owner = Encoder::new()?;
@@ -228,4 +233,56 @@ pub fn pack_jpeg(
         return Err(tr!(GainMismatch).into());
     }
     out.write_all(bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_jpeg_rejects_equal_headroom_endpoints() {
+        let meta = super::super::Metadata {
+            params: [[0.; 4], [2.; 4], [1.; 4], [0.; 4], [0.; 4]],
+            headroom: [1.0, 1.0],
+            apple: false,
+            use_base: true,
+            base_gamut: 0.,
+            alternate_gamut: 0.,
+            rec709: false,
+            base_managed: false,
+        };
+        let mut out = Vec::new();
+        assert!(pack_jpeg(&mut out, b"", b"", meta).is_err());
+    }
+
+    #[test]
+    fn libuhdr_encode_boundary_8192_succeeds_and_8193_fails() {
+        use crate::renderer::output::ExportFormat;
+        let make_bitmap = |width: u32, height: u32, codec| {
+            let mut pixels = Vec::with_capacity(width as usize * height as usize * 8);
+            // FP16 [1.0, 1.0, 1.0, 1.0] (0x3c00 little-endian per channel).
+            let bytes = [0x00u8, 0x3c, 0x00, 0x3c, 0x00, 0x3c, 0x00, 0x3c];
+            for _ in 0..(width as usize * height as usize) {
+                pixels.extend_from_slice(&bytes);
+            }
+            Bitmap {
+                format: ExportFormat::Gain(codec, false),
+                width,
+                height,
+                pixels,
+            }
+        };
+        for codec in [GainCodec::Jpeg, GainCodec::Heic, GainCodec::Avif] {
+            let mut ok = Vec::new();
+            encode(&mut ok, make_bitmap(8_192, 64, codec), codec, false)
+                .unwrap_or_else(|e| panic!("{codec:?} 8192x64 failed: {e}"));
+            assert!(!ok.is_empty(), "{codec:?} 8192x64 produced empty output");
+
+            let mut err = Vec::new();
+            assert!(
+                encode(&mut err, make_bitmap(8_193, 64, codec), codec, false).is_err(),
+                "{codec:?} 8193x64 must be rejected"
+            );
+        }
+    }
 }

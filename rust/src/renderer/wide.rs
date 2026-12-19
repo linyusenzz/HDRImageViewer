@@ -110,11 +110,13 @@ impl Wide {
         {
             return None;
         }
-        let (transfer, gamut) = match texture.encoding {
-            Encoding::Half { gamut, .. } => (5., gamut),
+        let (transfer, gamut, linear_srv) = match texture.encoding {
+            Encoding::Half { gamut, .. } => (5., gamut, 0.),
             Encoding::Unorm {
                 transfer, gamut, ..
-            } => (transfer, gamut),
+            } => (transfer, gamut, 0.),
+            Encoding::Srgb => (0., 0., 1.),
+            Encoding::ScRgb => (4., 0., 1.),
             _ => return None,
         };
         let [sx, sy, tx, ty] = scene.layout;
@@ -162,7 +164,7 @@ impl Wide {
         let (_, final_bytes) = allocation(dst, axis, 1)?;
         let mut render = |pass: Reduction<'_>| {
             let constants = Constants {
-                source_encoding: [transfer, gamut, texture.encoding.narrow_scale(), 0.],
+                source_encoding: [transfer, gamut, texture.encoding.narrow_scale(), linear_srv],
                 orientation: [1., 0., 1., 0.], // Premultiply before reducing coverage.
                 viewer_tools: [0., 1., 0., texture.encoding.multiplier()],
                 ..Default::default()
@@ -327,8 +329,9 @@ impl Reduction<'_> {
             }
             // Further passes read one contiguous premultiplied FP32 surface.
             c.gain_map[0] = [0.; 4];
-            c.source_encoding = [4., 0., 0., 0.];
+            c.source_encoding = [4., 0., 0., 1.];
             c.orientation[2] = 0.;
+            c.viewer_tools[3] = 1.;
             previous = Some(view);
             previous_bytes = bytes;
             src = out;
@@ -748,5 +751,56 @@ mod tests {
                 .all(|p| (samples::half(p[0]) - 2.).abs() < 0.01)
         );
         assert!(r.wide.cached.borrow().is_none());
+    }
+
+    #[test]
+    fn large_transparent_striped_srgb_downscale_matches_opaque_in_both_phases() {
+        // 8192x4096 exceeds linear's 64 MiB preview budget (step-2 FP16 mips ~= 89 MiB).
+        // With a single transparent pixel, alternating black/white stripes shrunk to
+        // 256x128 must use Wide exact-area reduction (~40 nit) in both stripe phases,
+        // never aliasing to 0 nit or 80 nit via finite-sample AreaSample.
+        const W: u32 = 8192;
+        const H: u32 = 4096;
+        let mut r = Renderer::new(256, 128).unwrap();
+        r.controls.prefs.mode = Mode::Sdr;
+        let make_stripes = |phase: usize, transparent_pixel: bool| {
+            let mut row = Vec::with_capacity(W as usize * 4);
+            for x in 0..W as usize {
+                let v = if (x + phase).is_multiple_of(2) {
+                    255u8
+                } else {
+                    0u8
+                };
+                row.extend_from_slice(&[v, v, v, 255]);
+            }
+            let mut pixels = row.repeat(H as usize);
+            if transparent_pixel {
+                pixels[3] = 0;
+            }
+            Image {
+                width: W,
+                height: H,
+                pixels: Pixels::Rgba8(pixels),
+            }
+        };
+        r.load(&make_stripes(0, false)).unwrap();
+        let opaque_nits = samples::half(readback(&r).unwrap()[64 * 256 + 128][0]) * 80.0;
+        assert!(
+            (opaque_nits - 40.0).abs() < 1.0,
+            "opaque baseline unexpected: {opaque_nits} nit"
+        );
+        for phase in [0usize, 1] {
+            r.load(&make_stripes(phase, true)).unwrap();
+            let frame = readback(&r).unwrap();
+            assert!(
+                r.wide.cached.borrow().is_some(),
+                "phase {phase}: over-budget transparent Srgb must engage Wide reduction"
+            );
+            let center_nits = samples::half(frame[64 * 256 + 128][0]) * 80.0;
+            assert!(
+                (center_nits - opaque_nits).abs() < 0.5,
+                "phase {phase}: got {center_nits} nit vs opaque {opaque_nits} nit"
+            );
+        }
     }
 }

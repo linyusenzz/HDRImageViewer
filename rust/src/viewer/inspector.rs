@@ -25,7 +25,56 @@ pub(super) fn row(name: &'static str, value: String) -> Grid {
         ))
 }
 
+fn format_video_hdr(format: &str, brands: &[String], signal: &str, hdr_signal: bool) -> String {
+    let mut parts = Vec::new();
+    if !format.is_empty() {
+        parts.push(format.to_owned());
+    }
+    if !brands.is_empty() {
+        parts.push(format!("compat {}", brands.join(", ")));
+    }
+    if !signal.is_empty() {
+        parts.push(signal.to_owned());
+    }
+    parts.push(if hdr_signal {
+        "HDR signal detected".to_owned()
+    } else {
+        "HDR signal not detected".to_owned()
+    });
+    parts.join(" · ")
+}
+
+fn white_restore_nits(saved: Option<f32>, reference: f32) -> f32 {
+    saved.unwrap_or(reference).clamp(80., 600.)
+}
+
+fn mode_option_count(loaded: bool, hdr: bool, has_gain: bool) -> usize {
+    if !loaded || has_gain {
+        4
+    } else if hdr {
+        3
+    } else {
+        1
+    }
+}
+
+fn exif_display(loaded: bool, exif: Option<&str>) -> &str {
+    if loaded {
+        exif.unwrap_or(tr!(ReadingExif))
+    } else {
+        tr!(ExifNoMetadata)
+    }
+}
+
 impl Viewer {
+    pub(super) fn inspector_width(&self) -> f64 {
+        if self.chrome.wide() {
+            chrome::INSPECTOR_WIDTH - 20.
+        } else {
+            (self.chrome.width - 32.).clamp(240., 324.)
+        }
+    }
+
     pub(super) fn selectable_text(&self, text: TextBlock) -> Border {
         self.shortcut_scope(FocusKind::Selectable, text.is_text_selection_enabled(true))
     }
@@ -110,7 +159,7 @@ impl Viewer {
         } else {
             self.analysis_panel(ctx)
         };
-        let scroll = ScrollViewer::new()
+        let mut scroll = ScrollViewer::new()
             .automation_id(match self.tab {
                 1 => "ViewerToolsPanel",
                 2 => "GamutToolsPanel",
@@ -125,6 +174,9 @@ impl Viewer {
                     .spacing(if self.tab == 0 { 12. } else { 16. })
                     .children(items),
             );
+        if self.tab == 0 {
+            scroll = scroll.automation_name(tr!(InspectorDetailsHeader));
+        }
         let body = self
             .panels
             .tab
@@ -138,11 +190,7 @@ impl Viewer {
             .grid_column_span(if self.chrome.wide() { 1 } else { 2 })
             .grid_row_span(2)
             .horizontal_alignment(HorizontalAlignment::Right)
-            .width(if self.chrome.wide() {
-                chrome::INSPECTOR_WIDTH - 20.
-            } else {
-                (self.chrome.width - 32.).clamp(240., 324.)
-            })
+            .width(self.inspector_width())
             .margin(Thickness::new(8., 8., 12., 8.))
             .padding(16.)
             .background(self.inspector_fill())
@@ -165,7 +213,7 @@ impl Viewer {
                 .current
                 .as_ref()
                 .and_then(|_| self.renderer.as_ref()?.still());
-            let clip = self.live.clip.as_ref();
+            let clip = self.current.as_ref().and(self.live.clip.as_ref());
             let video = clip.and_then(|v| v.video.as_ref());
             let value =
                 |s: Option<String>| s.filter(|v| !v.is_empty()).unwrap_or_else(|| none.into());
@@ -180,9 +228,32 @@ impl Viewer {
             let path = self
                 .current
                 .as_ref()
-                .map(|key| key.path.to_string_lossy().into_owned());
+                .map(|key| key.path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let video_hdr = match (clip, video) {
+                (_, Some(v)) => format_video_hdr(
+                    &v.format(),
+                    v.compatible_brands(),
+                    &v.signal(),
+                    v.has_hdr_signal(),
+                ),
+                (Some(_), None) => tr!(WorkspaceCompanionVideoNoMetadata).into(),
+                (None, None) => none.into(),
+            };
+            let video_status = self
+                .current
+                .as_ref()
+                .and_then(|_| self.live.playback_diagnostics())
+                .map(|mut text| {
+                    if let Some(surface) = self.renderer.as_ref().and_then(Renderer::video_surface)
+                    {
+                        text.push_str(" · ");
+                        text.push_str(surface);
+                    }
+                    text
+                });
             for (label, text) in [
-                (tr!(InspectorLabelPath_Text), value(path)),
+                (tr!(InspectorLabelPath_Text), path),
                 (tr!(InspectorLabelSupport_Text), support),
                 (tr!(InspectorLabelSignal_Text), signal),
                 (
@@ -201,14 +272,8 @@ impl Viewer {
                     tr!(InspectorLabelLive_Text),
                     value(clip.map(|c| c.source_label())),
                 ),
-                (
-                    tr!(InspectorLabelVideoHdr_Text),
-                    value(video.map(|v| v.signal())),
-                ),
-                (
-                    tr!(InspectorLabelVideo_Text),
-                    value(video.map(|v| v.format())),
-                ),
+                (tr!(InspectorLabelVideoHdr_Text), video_hdr),
+                (tr!(InspectorLabelVideo_Text), value(video_status)),
             ] {
                 fields.push(self.field(label, &text));
             }
@@ -226,15 +291,29 @@ impl Viewer {
                 }
                 _ => {}
             }
+            if let Some(export) = self.last_export_status.as_deref().filter(|s| !s.is_empty()) {
+                if !status.is_empty() {
+                    status.push('\n');
+                }
+                status.push_str(export);
+            }
             fields.push(
                 self.shortcut_scope(
                     FocusKind::Text,
+                    // Reactor 0.101 TextBox does not expose FontFamily/FontSize/Foreground;
+                    // native Consolas 12pt + TextFillColorSecondaryBrush are applied via
+                    // overflow::style_render_status, keeping 0.75 opacity as fallback.
                     TextBox::new()
                         .automation_id("RenderStatusTextBox")
                         .automation_name(tr!(InspectorRenderStatus))
                         .is_read_only(true)
                         .accepts_return(true)
                         .min_height(120.)
+                        .opacity(if self.render_status_fg_styled {
+                            1.0
+                        } else {
+                            0.75
+                        })
                         .text_wrapping(TextWrapping::Wrap)
                         .background(Color::argb(0, 0, 0, 0))
                         .text(status),
@@ -369,13 +448,7 @@ impl Viewer {
                 .on_is_expanded_changed(ctx.callback(Message::ExifExpanded))
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                .content(
-                    self.selectable_text(caption(self.exif.as_deref().unwrap_or(if loaded {
-                        tr!(ReadingExif)
-                    } else {
-                        tr!(WorkspaceNoImage)
-                    }))),
-                )
+                .content(self.selectable_text(caption(exif_display(loaded, self.exif.as_deref()))))
                 .into(),
             group(
                 tr!(InspectorSectionHdrInfoHeader),
@@ -387,7 +460,7 @@ impl Viewer {
                 ],
             ),
         ];
-        if let Some(clip) = &self.live.clip {
+        if loaded && let Some(clip) = &self.live.clip {
             let mut info = vec![self.selectable_text(caption(clip.source_label())).into()];
             if let Some(v) = &clip.video {
                 info.push(row(tr!(InspectorLabelVideo_Text), v.format()).into());
@@ -415,7 +488,6 @@ impl Viewer {
                         tr!(InspectorHdrDisplayMode),
                         mode.label()
                     ))
-                    .is_enabled(self.hdr || !loaded)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .items_source(
                         [
@@ -425,13 +497,11 @@ impl Viewer {
                             tr!(HdrPreviewModeGainMap),
                         ]
                         .into_iter()
-                        .take(if self.has_gain {
-                            4
-                        } else if self.hdr || !loaded {
-                            3
-                        } else {
-                            1
-                        }),
+                        .take(mode_option_count(
+                            loaded,
+                            self.hdr,
+                            self.has_gain,
+                        )),
                     )
                     .selected_index(mode as usize)
                     .on_selection_changed(ctx.callback(|i| Message::Action(Action::Mode(i)))),
@@ -439,6 +509,7 @@ impl Viewer {
         )];
         if loaded && mode.uses_white() {
             let reference = c.reference(self.apple);
+            let restore = white_restore_nits(c.white_saved, reference);
             let nits = c.white_nits.unwrap_or(reference);
             let value = if c.white_nits.is_some() {
                 format!("{nits:.0} nits")
@@ -467,9 +538,7 @@ impl Viewer {
                                     .min_width(0.)
                                     .is_on(c.white_nits.is_some())
                                     .on_toggled(ctx.callback(move |on: bool| {
-                                        Message::Action(Action::White(
-                                            on.then_some(reference.clamp(80., 600.)),
-                                        ))
+                                        Message::Action(Action::White(on.then_some(restore)))
                                     }))
                                     .tooltip(tr!(InspectorCustomWhiteNitsToolTip)),
                                 TextBlock::new()
@@ -495,7 +564,7 @@ impl Viewer {
                             .maximum(600.)
                             .step_frequency(1.)
                             .value(nits as f64)
-                            .automation_name(tr!(WhiteNits))
+                            .automation_name(tr!(InspectorCustomWhiteNits))
                             .on_value_changed(
                                 ctx.callback(|v: f64| {
                                     Message::Action(Action::White(Some(v as f32)))
@@ -549,7 +618,7 @@ impl Viewer {
                                             .maximum(4000.)
                                             .step_frequency(10.)
                                             .value(c.target() as f64)
-                                            .automation_name(tr!(TargetNits))
+                                            .automation_name(tr!(InspectorTargetHeadroom))
                                             .on_value_changed(ctx.callback(|v: f64| {
                                                 Message::Action(Action::Target(Some(v as f32)))
                                             })),
@@ -564,7 +633,8 @@ impl Viewer {
                                             ctx.callback(|()| {
                                                 Message::Action(Action::Target(None))
                                             }),
-                                        ),
+                                        )
+                                        .tooltip(tr!(InspectorResetToPeak)),
                                 )),
                             TextBlock::new()
                                 .automation_id("HdrGainValueText")
@@ -589,7 +659,7 @@ impl Viewer {
             std::mem::take(&mut items),
         ));
         details.push(self.diagnostics(ctx));
-        if self.hdr {
+        if loaded && self.hdr {
             let label = if self.has_gain {
                 tr!(ToggleGain)
             } else {
@@ -672,5 +742,50 @@ impl Viewer {
             items,
         ));
         details
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_state_ignores_stale_exif_and_shows_no_metadata() {
+        assert_eq!(
+            exif_display(false, Some("Camera: stale")),
+            tr!(ExifNoMetadata)
+        );
+        assert_eq!(exif_display(true, None), tr!(ReadingExif));
+        assert_eq!(exif_display(true, Some("ISO 100")), "ISO 100");
+    }
+
+    #[test]
+    fn mode_options_match_empty_sdr_hdr_and_gain_states() {
+        assert_eq!(mode_option_count(false, false, false), 4);
+        assert_eq!(mode_option_count(false, true, true), 4);
+        assert_eq!(mode_option_count(true, false, false), 1);
+        assert_eq!(mode_option_count(true, true, false), 3);
+        assert_eq!(mode_option_count(true, true, true), 4);
+    }
+
+    #[test]
+    fn white_override_restores_saved_value_before_reference() {
+        assert_eq!(white_restore_nits(Some(350.), 203.), 350.);
+        assert_eq!(white_restore_nits(None, 203.), 203.);
+        assert_eq!(white_restore_nits(None, 40.), 80.);
+        assert_eq!(white_restore_nits(Some(900.), 203.), 600.);
+    }
+
+    #[test]
+    fn video_hdr_diagnostics_includes_brands_and_hdr_flag() {
+        let brands = vec!["mp41".into(), "isom".into()];
+        let hdr = format_video_hdr("qt · HEVC", &brands, "10 bit · BT.2020 · HLG", true);
+        assert!(hdr.contains("qt · HEVC"));
+        assert!(hdr.contains("compat mp41, isom"));
+        assert!(hdr.contains("10 bit · BT.2020 · HLG"));
+        assert!(hdr.contains("HDR signal detected"));
+
+        let sdr = format_video_hdr("mp42 · H.264", &[], "", false);
+        assert_eq!(sdr, "mp42 · H.264 · HDR signal not detected");
     }
 }

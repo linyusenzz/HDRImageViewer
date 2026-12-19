@@ -8,7 +8,10 @@ use std::{
     path::Path,
 };
 
-pub(super) fn alternate(path: &Path, item: u32) -> Option<f32> {
+pub(super) fn alternate(path: &Path, bytes: Option<&[u8]>, item: u32) -> Option<f32> {
+    if let Some(bytes) = bytes {
+        return alternate_bytes(bytes, item);
+    }
     let file = File::open(path).ok()?;
     let end = file.metadata().ok()?.len();
     let mut input = BufReader::new(file);
@@ -23,6 +26,19 @@ pub(super) fn alternate(path: &Path, item: u32) -> Option<f32> {
     input.seek(SeekFrom::Start(props.start)).ok()?;
     input.read_exact(&mut data).ok()?;
     resolve(&data, item)
+}
+
+fn alternate_bytes(bytes: &[u8], item: u32) -> Option<f32> {
+    let end = bytes.len() as u64;
+    let mut input = Cursor::new(bytes);
+    let meta = find(&mut input, 0, end, b"meta")?;
+    let props = find(&mut input, meta.start.checked_add(4)?, meta.end()?, b"iprp")?;
+    if props.len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let start = usize::try_from(props.start).ok()?;
+    let finish = usize::try_from(props.end()?).ok()?;
+    resolve(bytes.get(start..finish)?, item)
 }
 
 fn find(input: &mut (impl Read + Seek), mut pos: u64, end: u64, tag: &[u8; 4]) -> Option<Span> {
@@ -125,11 +141,11 @@ fn gamut(data: &[u8]) -> Option<f32> {
     match data.split_first_chunk::<4>()? {
         (b"nclx", bytes) => match u16::from_be_bytes(*bytes.first_chunk()?) {
             1 => Some(0.),
-            12 => Some(1.),
+            11 | 12 => Some(1.),
             9 => Some(2.),
             _ => None,
         },
-        (b"prof" | b"rICC", icc) => Some(crate::color::icc(icc)?.gamut),
+        (b"prof" | b"rICC", icc) => crate::color::icc_parts(icc).0,
         _ => None,
     }
 }
@@ -191,6 +207,27 @@ mod tests {
     }
 
     #[test]
+    fn alternate_reuses_in_memory_bytes_without_reading_disk() {
+        let colors = prop(
+            b"ipco",
+            &[
+                prop(b"colr", b"nclx\0\x0b\0\x0d\0\x06\x80"),
+                prop(b"colr", b"nclx\0\x09\0\x08\0\x09\x80"),
+            ]
+            .concat(),
+        );
+        let assoc = prop(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 1, 1, 0, 2, 1, 2]);
+        let iprp = prop(b"iprp", &[colors, assoc].concat());
+        let meta = prop(b"meta", &[&[0u8; 4][..], &iprp].concat());
+        let container = [prop(b"ftyp", b"avif\0\0\0\0avif"), meta].concat();
+        let missing = Path::new("Z:/nonexistent-hdr-in-memory-only.avif");
+        assert_eq!(alternate(missing, Some(&container), 1), Some(1.));
+        assert_eq!(alternate(missing, Some(&container), 2), Some(2.));
+        assert_eq!(alternate(missing, Some(&container), 3), None);
+        assert_eq!(alternate(missing, None, 2), None);
+    }
+
+    #[test]
     #[ignore = "needs HDR_VIEWER_INTEGRATION gain-map AVIF and HEIC samples"]
     fn real_tmap_selects_alternate_primaries_only_when_requested() {
         use crate::decode::Pixels;
@@ -213,7 +250,7 @@ mod tests {
             let name = format!("gainmap-Rgb.{ext}");
             let input = root.join(&name);
             let temp = folder.join(&name);
-            assert_eq!(alternate(&input, 2), Some(2.));
+            assert_eq!(alternate(&input, None, 2), Some(2.));
             assert_eq!(inspect(&input), (true, 1., 1.));
             let mut data = fs::read(&input).unwrap();
             // Synthetic fixtures have a single channel, version zero,

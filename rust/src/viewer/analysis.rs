@@ -127,6 +127,9 @@ impl Tools {
         self.probe_timer = None;
         self.probe = Probe::Idle;
     }
+    fn allows_snapshot_cache(split: Option<f32>, has_samples: bool) -> bool {
+        split.is_none() && has_samples
+    }
     fn sample_pixel(
         &mut self,
         renderer: &Renderer,
@@ -139,9 +142,13 @@ impl Tools {
         };
         let retry = |delay| Some(ctx.set_timeout(delay, Message::Tools(Update::Probe)));
         let poll = Duration::from_millis(3);
-        // An exact CPU frame supersedes any pending single-pixel copy.
-        let cached = self.snapshot.as_ref().filter(|s| s.has_samples());
-        if cached.is_some() {
+        // An exact CPU frame supersedes any pending single-pixel copy, except
+        // during split comparison where the cached snapshot is unsplit Adaptive HDR.
+        let cached = Self::allows_snapshot_cache(
+            self.split,
+            self.snapshot.as_deref().is_some_and(Snapshot::has_samples),
+        );
+        if cached {
             self.readback = None;
         }
         if self.readback.is_none() {
@@ -153,8 +160,10 @@ impl Tools {
             }
             self.last = Some(Instant::now());
         }
-        let sample = if let Some(snapshot) = cached {
-            snapshot.sample_at(point, scale)
+        let sample = if cached {
+            self.snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.sample_at(point, scale))
         } else if let Some((_, request)) = &self.readback {
             match renderer.poll_analysis(request) {
                 Ok(None) => {
@@ -298,7 +307,7 @@ impl Viewer {
             }
             Update::Heat(v) if t.heatmap != v => {
                 t.heatmap = v;
-                self.draw()?;
+                self.draw_preserving_analysis()?;
             }
             Update::Compare(true) if self.current.is_none() => {
                 t.error = Some(tr!(AnalysisSdrNotSupported).into());
@@ -314,9 +323,12 @@ impl Viewer {
             }
             Update::Position(v) if t.split.is_some_and(|s| (s - v).abs() > 0.0001) => {
                 t.split = Some(v.clamp(0., 1.));
-                self.draw()?;
+                t.readback = None;
+                self.draw_preserving_analysis()?;
             }
-            Update::Overlay(enabled) => t.compare_requested = enabled && self.has_gain,
+            Update::Overlay(enabled) => {
+                t.compare_requested = enabled && self.current.is_some() && self.has_gain
+            }
             Update::Layers(layers) if layers.filter < THRESHOLDS.len() => t.set_layers(layers),
             Update::Refresh => {
                 t.error = None;
@@ -570,7 +582,7 @@ impl Viewer {
                 .automation_id("GamutComparisonToggle")
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .automation_name(tr!(GamutComparisonLabel_Text))
-                .is_enabled(self.has_gain && !self.tools.analyzing())
+                .is_enabled(self.current.is_some() && self.has_gain && !self.tools.analyzing())
                 .is_checked(self.tools.comparing)
                 .content(
                     TextBlock::new()
@@ -724,16 +736,12 @@ impl Viewer {
         );
     }
     fn analysis_status(&self) -> &str {
-        if self.tab == 2 && self.current.is_none() {
-            return tr!(AnalysisNotReady);
-        }
-        self.tools.error.as_deref().unwrap_or_else(|| {
-            if self.current.is_none() {
-                tr!(AnalysisNotReady)
-            } else {
-                tr!(AnalysisAnalyzingPreview)
-            }
-        })
+        status_message(
+            self.tab,
+            self.current.is_some(),
+            self.tools.analyzing(),
+            self.tools.error.as_deref(),
+        )
     }
 
     fn gamut_view(&self, ctx: &ViewContext<Self>, items: &mut Vec<View>) {
@@ -933,9 +941,13 @@ impl Viewer {
             .is_enabled(t.heatmap || (self.current.is_some() && t.split.is_none()))
             .into(),
         );
-        if t.heatmap && t.split.is_some() {
+        let heatmap_unavailable = self
+            .renderer
+            .as_ref()
+            .is_some_and(Renderer::heatmap_unavailable);
+        if let Some(notice) = heatmap_notice(t.heatmap, t.split.is_some(), heatmap_unavailable) {
             items.push(
-                caption(tr!(AnalysisLuminanceHeatmapSplit))
+                caption(notice)
                     .automation_id("LuminanceHeatmapSuspendedText")
                     .into(),
             );
@@ -958,11 +970,12 @@ impl Viewer {
                             .margin(2.)
                             .children((
                                 Border::new()
-                                    .width(14.)
-                                    .height(14.)
-                                    .corner_radius(3.)
+                                    .width(13.)
+                                    .height(13.)
+                                    .corner_radius(2.)
+                                    .vertical_alignment(VerticalAlignment::Center)
                                     .background(Color::argb(255, r, g, b)),
-                                caption(label),
+                                caption(label).opacity(1.),
                             )),
                     )
                 })
@@ -1014,7 +1027,9 @@ impl Viewer {
                         .grid_column(1)
                         .content(tr!(AnalysisCenterComparison_Content))
                         .automation_id("CenterComparisonButton")
-                        .on_click(ctx.callback(|()| Message::Tools(Update::Position(0.5)))),
+                        .automation_name(tr!(AnalysisCenterComparison_Content))
+                        .on_click(ctx.callback(|()| Message::Tools(Update::Position(0.5))))
+                        .tooltip(tr!(AnalysisCenterComparisonToolTip)),
                 ));
             let slider = self.shortcut_scope(
                 FocusKind::Adjust,
@@ -1068,5 +1083,85 @@ impl Viewer {
                 .into(),
             self.histogram_about(),
         ]
+    }
+}
+
+fn status_message(tab: usize, loaded: bool, analyzing: bool, error: Option<&str>) -> &str {
+    if tab == 2 && !loaded {
+        return tr!(AnalysisNotReady);
+    }
+    error.unwrap_or_else(|| {
+        if !loaded {
+            tr!(AnalysisNotReady)
+        } else if analyzing {
+            tr!(AnalysisAnalyzingPreview)
+        } else if tab == 2 {
+            tr!(GamutSummaryText_Text)
+        } else {
+            tr!(AnalysisSummary_Text)
+        }
+    })
+}
+
+fn heatmap_notice(heatmap: bool, split: bool, unavailable: bool) -> Option<&'static str> {
+    if !heatmap {
+        None
+    } else if split {
+        Some(tr!(AnalysisLuminanceHeatmapSplit))
+    } else if unavailable {
+        Some(tr!(AnalysisLuminanceHeatmapUnavailable))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_comparison_bypasses_cached_snapshot_sampling() {
+        assert!(Tools::allows_snapshot_cache(None, true));
+        assert!(!Tools::allows_snapshot_cache(None, false));
+        assert!(!Tools::allows_snapshot_cache(Some(0.5), true));
+        assert!(!Tools::allows_snapshot_cache(Some(0.0), true));
+    }
+
+    #[test]
+    fn heatmap_notice_handles_split_and_unavailable_states() {
+        assert_eq!(heatmap_notice(false, false, false), None);
+        assert_eq!(heatmap_notice(false, true, true), None);
+        assert_eq!(heatmap_notice(true, false, false), None);
+        assert_eq!(
+            heatmap_notice(true, true, true),
+            Some(tr!(AnalysisLuminanceHeatmapSplit))
+        );
+        assert_eq!(
+            heatmap_notice(true, false, true),
+            Some(tr!(AnalysisLuminanceHeatmapUnavailable))
+        );
+    }
+
+    #[test]
+    fn analysis_status_distinguishes_empty_analyzing_idle_and_error() {
+        assert_eq!(status_message(1, false, false, None), tr!(AnalysisNotReady));
+        assert_eq!(status_message(2, false, false, None), tr!(AnalysisNotReady));
+        assert_eq!(status_message(1, false, false, Some("err")), "err");
+        assert_eq!(
+            status_message(2, false, false, Some("err")),
+            tr!(AnalysisNotReady)
+        );
+        assert_eq!(
+            status_message(1, true, true, None),
+            tr!(AnalysisAnalyzingPreview)
+        );
+        assert_eq!(
+            status_message(1, true, false, None),
+            tr!(AnalysisSummary_Text)
+        );
+        assert_eq!(
+            status_message(2, true, false, None),
+            tr!(GamutSummaryText_Text)
+        );
     }
 }

@@ -33,11 +33,13 @@ struct Entry {
 // direction. Above a 15-pixel footprint even the two partial edges may
 // exceed that bound. Keep the normal mip path whenever it is affordable.
 pub(super) fn needs_area(texture: &Texture, size: (u32, u32), layout: [f32; 4]) -> bool {
-    matches!(
+    let needs_linear_area = matches!(
         texture.encoding,
         Encoding::Half { .. } | Encoding::Unorm { .. }
-    ) && (texture.width > 15. * layout[0] * size.0 as f32
-        || texture.height > 15. * layout[1] * size.1 as f32)
+    ) || texture.has_transparency();
+    needs_linear_area
+        && (texture.width > 15. * layout[0] * size.0 as f32
+            || texture.height > 15. * layout[1] * size.1 as f32)
         && (texture.strips.is_some() || Region::new(texture.dimensions(), size, layout).is_none())
 }
 
@@ -74,7 +76,7 @@ impl Region {
             && height.is_multiple_of(2)
             && dx * 2. <= w + 0.001
             && dy * 2. <= h + 0.001;
-        let magnified = dx * 0.75 > w && dy * 0.75 > h;
+        let magnified = dx > w + 0.001 || dy > h + 0.001;
         let axis = |n: u32, scale: f32, pos: f32| {
             if !magnified {
                 return (0, n);
@@ -266,6 +268,10 @@ mod tests {
         assert_eq!(reduced.step, 2);
         assert!(reduced.bytes() < 32 * 1024 * 1024);
         assert!(Region::new((4000, 3000), (3000, 2250), fit).is_none());
+        // Any magnification (even 110% on >8 MP HDR) uses a tiled linear view.
+        let mild = Region::new((4000, 3000), (1000, 750), [4.4, 4.4, -1.7, -1.7]).unwrap();
+        assert!(!mild.mips);
+        assert!(mild.rect[2] < 4000 && mild.rect[3] < 3000);
         // An even source can exceed the same cap even after the 2:1 pass.
         assert!(Region::new((6144, 4128), (96, 64), fit).is_none());
         assert!(Region::new((100, 100), (100, 100), fit).is_none());
@@ -420,5 +426,41 @@ mod tests {
             }
             assert!(r.linear.cached.borrow().as_ref().unwrap().region.rect[2] < 512);
         }
+    }
+
+    #[test]
+    fn mild_magnification_on_large_pq_checkerboard_filters_in_linear_light() {
+        // 4000x3000 (>8 MP) at ~110% zoom exceeds the full-frame 64 MiB preview budget
+        // and must engage tiled Linear conversion rather than raw PQ code-space filtering.
+        let mut r = Renderer::new(800, 600).unwrap();
+        r.controls.prefs.mode = Mode::Alternate;
+        let mut pixels = Vec::with_capacity(4000 * 3000 * 4);
+        for y in 0..3000u32 {
+            for x in 0..4000u32 {
+                let code = if (x + y) % 2 == 0 { 32768 } else { 0 };
+                pixels.extend_from_slice(&[code, 0, 0, 65535]);
+            }
+        }
+        r.load(&Image {
+            width: 4000,
+            height: 3000,
+            pixels: Pixels::Encoded16(pixels, Color::cicp(1, 16)),
+        })
+        .unwrap();
+        // 110% of native 4000x3000 on an 800x600 canvas => zoom = 5.5
+        let frame = readback_at(&r, 5.5).unwrap();
+        assert!(
+            r.linear.cached.borrow().is_some(),
+            "110% magnification should cache a tiled linear preview"
+        );
+        let max_red = frame
+            .iter()
+            .map(|p| samples::half(p[0]))
+            .fold(0f32, f32::max);
+        let pq_mid = samples::pq_table()[2048];
+        assert!(
+            (max_red - pq_mid).abs() < pq_mid * 0.15,
+            "unexpected PQ energy at 110%: max_red={max_red} pq_mid={pq_mid}"
+        );
     }
 }

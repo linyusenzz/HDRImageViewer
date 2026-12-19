@@ -19,14 +19,8 @@ AdaptiveHdr|HdrPreviewModeAdaptive|{} HDR|自适应 HDR
 FullHdr|HdrPreviewModeAlternate|{}|完整 HDR
 OpenShortcut|ToolbarOpenImage|{} (Ctrl+O)|
 ViewerArea|SurfaceImageCanvas|{}|图片查看区
-WaitExport|BatchStateWaiting|{}|等待导出
-WaitRetry|BatchStateWaiting|{}|等待重试
-CancelWrite|StatusSaveAsCancelled|{}|已取消，未写入文件
 Decoding|ExportOverlayTitle_Text|{}|正在解码并导出…
-Copying|ExportOverlayPreparing_Text|{}|正在复制…
 RemoveShortcut|BatchExportRemoveToolTip|{} (Delete)|
-BatchPq10|-|10-bit PQ · BT.2020|10 位 PQ，BT.2020 色彩。
-BatchHlg|BatchFormatNoteHlg|{} (1000 nits)|16 位 HLG，BT.2020 色彩，1000 尼特参考峰值。
 Adding|ExportOverlayPreparing_Text|{}…|正在添加图片…
 Canceling|StatusExportCancelling|{}|正在取消…
 DropToAdd|BatchExportAddToolTip|{}|添加到导出队列
@@ -52,7 +46,6 @@ RevealMenu|ContextMenuShowInExplorer|{}    Ctrl+E|
 InfoMenu|ContextMenuFileInfo|{}    Alt+Enter|
 DeleteMenu|ContextMenuDelete|{}    Delete|
 GainRgb|HdrPreviewModeGainMap|{} · RGB|增益图模式 · RGB
-GainMono|SaveAsGainMapMonoLabel|Gain Map · {}|增益图模式 · 单色
 ExportImage|ViewerCommandExport|{}|导出图片
 ExitCrop|CropExit|{}|退出裁剪
 ExitCropShortcut|CropExit|{} (Esc)|退出裁剪 (Esc)
@@ -64,8 +57,6 @@ NextShortcut|NavNext|{} (→)|
 HideShortcut|ViewerCloseInspector|{} (I)|
 ReadingExif|ExifReading|{}|正在读取…
 PeakSource|InspectorHeadroomSource|{}|峰值亮度来源
-TargetNits|InspectorTargetHeadroom|{} (nits)|目标峰值（尼特）
-WhiteNits|White|{} (nits)|参考白（尼特）
 TurnPage|SettingsMouseWheelNavigate|{}|翻图
 PlaybackError|StatusLivePhotoPlaybackFailed|{}|无法播放动态照片。{0}
 BackShortcut|Back|{} (Esc)|

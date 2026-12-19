@@ -1,6 +1,6 @@
 //! Probe only the displayed image. Seek over compressed payloads and keep
 //! the embedded movie as a byte range in the original file.
-mod metadata;
+pub mod metadata;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -42,21 +42,29 @@ fn heif(input: &mut (impl Read + Seek), end: u64) -> Option<Span> {
     None
 }
 
-// LivePhotoProbe tries the container item first, then the signaled camera
-// offset from the same XMP packet if the container doesn't point at a movie.
-fn packet_ranges(data: &[u8], size: u64) -> Option<[Option<Span>; 2]> {
-    let text = std::str::from_utf8(data).ok()?;
+fn parse_int(value: &str) -> Option<i64> {
+    value.trim().parse::<i64>().ok()
+}
+
+// LivePhotoProbe tries container items first, then the signaled camera
+// offset from the same XMP packet if none of them point at a movie.
+fn packet_ranges(data: &[u8], size: u64) -> Vec<Span> {
+    let text = String::from_utf8_lossy(data);
     let (begin, close) = if let Some(start) = text.find("<x:xmpmeta") {
         (start, "</x:xmpmeta>")
+    } else if let Some(start) = text.find("<rdf:RDF") {
+        (start, "</rdf:RDF>")
     } else {
-        (text.find("<rdf:RDF")?, "</rdf:RDF>")
+        return Vec::new();
     };
     let xml = &text[begin..];
     let xml = xml
         .find(close)
         .map_or_else(|| xml.trim_end_matches('\0'), |i| &xml[..i + close.len()]);
-    let doc = roxmltree::Document::parse(xml).ok()?;
-    let mut container = None;
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
     let mut signaled = false;
     let mut offset = None;
     for element in doc.descendants().filter(|e| e.is_element()) {
@@ -66,19 +74,24 @@ fn packet_ranges(data: &[u8], size: u64) -> Option<[Option<Span>; 2]> {
                 .find(|attr| attr.name() == name)
                 .map(|attr| attr.value().trim())
         };
-        if container.is_none()
-            && element.tag_name().name() == "Item"
+        if element.tag_name().name() == "Item"
             && (attribute("Semantic").is_some_and(|v| {
                 v.eq_ignore_ascii_case("MotionPhoto") || v.eq_ignore_ascii_case("MotionPhotoVideo")
             }) || attribute("Mime")
                 .and_then(|v| v.get(..6))
                 .is_some_and(|v| v.eq_ignore_ascii_case("video/")))
-            && let Some(len) = attribute("Length").and_then(|v| v.parse::<u64>().ok())
-            && len >= 16
-            && let Ok(pad) = attribute("Padding").unwrap_or("0").parse::<u64>()
+            && let Some(len) = attribute("Length")
+                .and_then(parse_int)
+                .filter(|&n| n >= 16)
+                .map(|n| n as u64)
+            && let Some(pad) = match attribute("Padding").filter(|v| !v.is_empty()) {
+                None => Some(0),
+                Some(v) => parse_int(v).and_then(|n| u64::try_from(n).ok()),
+            }
             && let Some(span) = Span::from_tail(size, len, pad)
+            && !ranges.contains(&span)
         {
-            container = Some(span);
+            ranges.push(span);
         }
         for a in element.attributes() {
             match a.name() {
@@ -87,16 +100,20 @@ fn packet_ranges(data: &[u8], size: u64) -> Option<[Option<Span>; 2]> {
                 }
                 "MicroVideoOffset" | "MotionPhotoVideoOffset" if offset.is_none() => {
                     // Match LivePhotoProbe's invariant NumberStyles.Integer.
-                    offset = a.value().trim_ascii().parse::<i64>().ok()
+                    offset = parse_int(a.value());
                 }
                 _ => {}
             }
         }
     }
-    let camera = offset
+    if let Some(span) = offset
         .filter(|&len| signaled && len > 0)
-        .and_then(|len| Span::from_tail(size, len as u64, 0));
-    (container.is_some() || camera.is_some()).then_some([container, camera])
+        .and_then(|len| Span::from_tail(size, len as u64, 0))
+        && !ranges.contains(&span)
+    {
+        ranges.push(span);
+    }
+    ranges
 }
 
 fn jpeg(input: &mut (impl Read + Seek), size: u64) -> Option<Span> {
@@ -133,9 +150,10 @@ fn jpeg(input: &mut (impl Read + Seek), size: u64) -> Option<Span> {
         }
         data.resize(n as usize, 0);
         input.read_exact(&mut data).ok()?;
-        if let Some(ranges) = packet_ranges(&data, size) {
+        let ranges = packet_ranges(&data, size);
+        if !ranges.is_empty() {
             let resume = input.stream_position().ok()?;
-            for span in ranges.into_iter().flatten() {
+            for span in ranges {
                 if span.start >= resume && looks_like_movie(input, span) {
                     return Some(span);
                 }
@@ -211,13 +229,30 @@ impl Clip {
     }
 }
 
+#[allow(dead_code)]
 pub fn find(image: &Key, kind: Container, cancelled: impl Fn() -> bool) -> Option<Clip> {
-    locate(image, kind, files::can_read_background, cancelled)
+    find_with_cloud_policy(image, kind, true, cancelled)
+}
+
+pub fn find_with_cloud_policy(
+    image: &Key,
+    kind: Container,
+    skip_cloud: bool,
+    cancelled: impl Fn() -> bool,
+) -> Option<Clip> {
+    locate(
+        image,
+        kind,
+        skip_cloud,
+        files::can_read_background,
+        cancelled,
+    )
 }
 
 fn locate(
     image: &Key,
     kind: Container,
+    skip_cloud: bool,
     local: impl Fn(&Path) -> bool,
     cancelled: impl Fn() -> bool,
 ) -> Option<Clip> {
@@ -227,8 +262,9 @@ fn locate(
     if cancelled() {
         return None;
     }
+    // Always scan embedded motion data on the already-opened image;
+    // skip_cloud only gates reading sidecar video files.
     if (is_jpeg || is_heif)
-        && local(path)
         && let Ok(mut file) = File::open(path)
     {
         let range = if is_jpeg {
@@ -263,7 +299,7 @@ fn locate(
             continue;
         }
         let Ok(file) = Key::read(video) else { continue };
-        let offline = !local(&file.path);
+        let offline = skip_cloud && !local(&file.path);
         let mut clip = Clip {
             file,
             embedded: None,

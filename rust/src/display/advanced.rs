@@ -58,11 +58,14 @@ pub struct ColorVtbl {
     minimum: Get<f64>,
     sustained: Get<f64>,
     white: Get<f64>,
+    _hdr_metadata_supported: usize,
+    available: unsafe extern "system" fn(Ptr, i32, *mut u8) -> HRESULT,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     pub hdr: bool,
+    pub hdr_available: bool,
     pub white_nits: f32,
     pub peak_nits: f32,
     pub sustained_nits: f32,
@@ -110,8 +113,13 @@ impl Subscription {
                 get(color.as_raw(), &mut value).ok()?;
                 Ok(value as f32)
             };
+            let mut avail = 0u8;
+            let hdr_available = kind == 2
+                || ((color.vtable().available)(color.as_raw(), 2, &mut avail).is_ok()
+                    && avail != 0);
             Ok(Reading {
                 hdr: kind == 2,
+                hdr_available,
                 white_nits: nits(color.vtable().white)?,
                 peak_nits: nits(color.vtable().peak)?,
                 sustained_nits: nits(color.vtable().sustained)?,

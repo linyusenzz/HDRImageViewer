@@ -157,9 +157,13 @@ impl Viewer {
         if self.motion_settings.is_none() {
             self.motion_settings = windows::UI::ViewManagement::UISettings::new().ok();
         }
+        self.animations_enabled_cached()
+    }
+
+    pub(super) fn animations_enabled_cached(&self) -> bool {
         self.motion_settings
             .as_ref()
-            .is_some_and(|settings| settings.AnimationsEnabled().unwrap_or(false))
+            .is_none_or(|settings| settings.AnimationsEnabled().unwrap_or(false))
     }
 
     pub(super) fn finish_zoom(&mut self) {
@@ -401,6 +405,15 @@ impl Viewer {
                 .on_click(ctx.callback(move |()| Message::Action(action)))
                 .tooltip(label)
         };
+        let zoom_tip = if !loaded {
+            tr!(ViewerZoom)
+        } else {
+            match self.magnification {
+                Zoom::Fit => tr!(ZoomModeFit),
+                Zoom::Fill => tr!(ZoomModeFill),
+                Zoom::Pixels(_) | Zoom::Relative(_) => tr!(ViewerZoom),
+            }
+        };
         let mut tools = vec![
             button(
                 "\u{e9a6}",
@@ -413,7 +426,7 @@ impl Viewer {
                 .is_enabled(loaded)
                 .width(104.)
                 .height(32.)
-                .automation_name(format!("{} {label}", tr!(ViewerZoom)))
+                .automation_name(format!("{}: {label}", tr!(ViewerZoom)))
                 .automation_id("ZoomMenuButton")
                 .content(
                     TextBlock::new()
@@ -421,7 +434,8 @@ impl Viewer {
                         .text(label)
                         .font_size(12.),
                 )
-                .menu(menu),
+                .menu(menu)
+                .tooltip(zoom_tip),
         ];
         let width = self.chrome.width;
         if width >= 560. {
@@ -452,7 +466,7 @@ impl Viewer {
                             ctx.callback(|v: f64| Message::ZoomSlider(v as f32 / 100.)),
                         ),
                 )
-                .into(),
+                .tooltip(tr!(ViewerZoom)),
             );
         }
         if width >= 560. {

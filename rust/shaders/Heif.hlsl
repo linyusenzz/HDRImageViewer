@@ -8,10 +8,12 @@ float4 DecodeStorage(float4 rgba)
     float4 decoded = 0.0;
     [branch] if (IsNarrowRgb())
         decoded = LinearStorage(rgba);
+    else if (ViewerTools.w > 1.001f)
+        decoded = saturate(rgba * ViewerTools.w);
     else if (SourceEncoding.x > 3.5f)
         decoded = float4(SanitizeFinite3(rgba.rgb), saturate(rgba.a));
     else
-        decoded = saturate(rgba * ViewerTools.w);
+        decoded = saturate(rgba);
     return decoded;
 }
 
@@ -48,6 +50,61 @@ float4 AreaSample(float2 uv, float2 dimensions, float2 footprint)
     return float4(accum.rgb / max(accum.a, 1e-8f), saturate(accum.a / (area.x * area.y)));
 }
 
+// Fallback to Heif.hlsl when filtering a single-layer image that is neither
+// mipmapped nor eligible for tiled Linear preview (e.g., over-budget transparent
+// Srgb/ScRgb or strips). For magnified views, AreaSample handles downscaling
+// while straight-alpha/nonlinear magnification is linearized per tap in Heif.hlsl.
+float4 ReadLinearTexel(int2 texel)
+{
+    return LinearStorage(SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0))));
+}
+
+float4 MagnifyLinear(float2 uv, float2 dimensions, float texelsPerPixel)
+{
+    int2 maxTexel = int2((int)dimensions.x - 1, (int)dimensions.y - 1);
+    float2 pos = (uv * dimensions) - 0.5f;
+    float2 basePos = floor(pos);
+    float2 f = pos - basePos;
+    int2 baseTexel = int2(basePos);
+
+    float4 wx = ComputeCatmullRomWeights(f.x);
+    float4 wy = ComputeCatmullRomWeights(f.y);
+    float wxArr[4] = { wx.x, wx.y, wx.z, wx.w };
+    float wyArr[4] = { wy.x, wy.y, wy.z, wy.w };
+
+    float4 catmull = 0.0f;
+    float4 c00 = 0.0f, c10 = 0.0f, c01 = 0.0f, c11 = 0.0f;
+    [unroll]
+    for (int jy = 0; jy < 4; ++jy)
+    {
+        int iy = clamp(baseTexel.y + jy - 1, 0, maxTexel.y);
+        float4 rowSum = 0.0f;
+        [unroll]
+        for (int jx = 0; jx < 4; ++jx)
+        {
+            int ix = clamp(baseTexel.x + jx - 1, 0, maxTexel.x);
+            float4 tap = ReadLinearTexel(int2(ix, iy));
+            float4 premul = float4(tap.rgb * tap.a, tap.a);
+            rowSum += premul * wxArr[jx];
+            if (jy == 1 && jx == 1) c00 = premul;
+            if (jy == 1 && jx == 2) c10 = premul;
+            if (jy == 2 && jx == 1) c01 = premul;
+            if (jy == 2 && jx == 2) c11 = premul;
+        }
+        catmull += rowSum * wyArr[jy];
+    }
+    float4 min2x2 = min(min(c00, c10), min(c01, c11));
+    float4 max2x2 = max(max(c00, c10), max(c01, c11));
+    catmull = clamp(catmull, min2x2, max2x2);
+
+    float2 fSharp = saturate(((f - 0.5f) / max(texelsPerPixel, 0.0001f)) + 0.5f);
+    float4 pixelGrid = lerp(lerp(c00, c10, fSharp.x), lerp(c01, c11, fSharp.x), fSharp.y);
+    float gridBlend = smoothstep(0.20f, 0.09f, texelsPerPixel);
+    float4 filtered = lerp(catmull, pixelGrid, gridBlend);
+    float alpha = saturate(filtered.a);
+    return float4(alpha > 0.00001f ? (filtered.rgb / alpha) : 0.0f, alpha);
+}
+
 float4 HeifPSMain(VertexOutput input) : SV_TARGET
 {
     float2 rawUv = ComputeRawImageUv(input.TexCoord);
@@ -59,16 +116,21 @@ float4 HeifPSMain(VertexOutput input) : SV_TARGET
     PrimaryTexture.GetDimensions(width, height);
     float2 dimensions = float2(width, height);
     float2 footprint = (abs(dx) + abs(dy)) * dimensions;
+    float texelsPerPixel = max(length(dx * dimensions), length(dy * dimensions));
     float4 rgba;
     [branch]
     if (max(footprint.x, footprint.y) > 1.001f)
     {
         rgba = AreaSample(fit.xy, dimensions, footprint);
     }
+    else if (texelsPerPixel < 0.999f)
+    {
+        rgba = MagnifyLinear(fit.xy, dimensions, texelsPerPixel);
+    }
     else
     {
-        float4 sample = SampleTextureFiltered(PrimaryTexture, fit.xy, dx, dy, true);
-        rgba = LinearStorage(SanitizeFinite4(sample));
+        int2 texel = clamp(int2(fit.xy * dimensions), int2(0, 0), int2((int)width - 1, (int)height - 1));
+        rgba = ReadLinearTexel(texel);
     }
 
     // As in the mip and wide passes, apply HLG system gamma and the display

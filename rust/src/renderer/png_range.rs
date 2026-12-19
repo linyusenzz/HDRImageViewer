@@ -10,7 +10,13 @@ use png::{BitDepth, ColorType, Encoder, chunk};
 use std::fs::File;
 
 fn fixture(transfer: u8, narrow: bool, high: bool) -> Image {
-    let path = std::env::temp_dir().join(format!("hdr-rgb-range-{}.png", std::process::id()));
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "hdr-rgb-range-{}-{}.png",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut png = Encoder::new(File::create_new(&path).unwrap(), 32, 8);
     png.set_color(ColorType::Rgba);
     png.set_depth(if high {

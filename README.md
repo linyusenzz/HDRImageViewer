@@ -1,5 +1,7 @@
 # HDR Image Viewer
 
+[Rust 版开发进度](PROGRESS.md) · [已完成功能](PROGRESS.md#已完成) · [性能实测](PROGRESS.md#性能实测) · [未完成与下一步](PROGRESS.md#未完成与下一步)
+
 > 本分支包含独立的 [Rust + Windows Reactor 预览版](rust/README.md)。已接入 HDR PNG、浮点 TIFF、OpenEXR、JPEG XL、HEIF 和 GPU 增益图合成，可[查看功能差距与性能对照](rust/PARITY.md)。下文介绍原有的 C# 应用。
 
 HDR Image Viewer 是一个面向 Windows 的 WinUI 3 图片查看器，重点支持 HDR 静态图片、gain map 图片和常见 HDR 容器的探测/预览。项目仍在快速开发中，当前目标是把 Ultra HDR、HEIF/AVIF、JPEG XL、OpenEXR 等格式的打开、显示、裁剪和导出流程逐步做完整。

@@ -99,6 +99,7 @@ pub struct Controls {
     pub headroom: Headroom,
     pub peak_nits: Option<f32>,
     pub white_nits: Option<f32>,
+    pub white_saved: Option<f32>,
 }
 
 impl Controls {
@@ -185,7 +186,7 @@ impl Preferences {
                 "pinch" => result.pinch = value != "false",
                 "wheel_zoom" => result.wheel_zoom = value == "true",
                 "filmstrip" => result.filmstrip = value != "false",
-                "inspector" => result.inspector = value == "true",
+                "inspector" => result.inspector = value != "false",
                 _ => {}
             }
         }
@@ -285,6 +286,9 @@ mod tests {
         assert_eq!(Preferences::parse("radius=999").loading.radius, MAX_RADIUS);
         assert_eq!(Preferences::parse("radius=0").loading.radius, 1);
         assert!(Preferences::parse("skip_cloud=corrupt").loading.skip_cloud);
+        assert!(Preferences::parse("inspector=corrupt").inspector);
+        assert!(!Preferences::parse("inspector=false").inspector);
+        assert_eq!(Controls::default().white_saved, None);
         Preferences::default().write(&path).unwrap();
         prefs.write(&path).unwrap();
         assert_eq!(

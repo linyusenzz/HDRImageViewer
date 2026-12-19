@@ -9,6 +9,7 @@ use std::{
 };
 
 mod encode;
+mod profile;
 mod properties;
 pub use encode::{avif, heic};
 
@@ -83,6 +84,8 @@ crate::native::native_api! {
     heif_image_handle_get_height(Handle) -> i32;
     heif_image_handle_get_luma_bits_per_pixel(Handle) -> i32;
     heif_image_handle_get_nclx_color_profile(Handle, *mut *mut Nclx) -> Error;
+    heif_image_handle_get_raw_color_profile_size(Handle) -> usize;
+    heif_image_handle_get_raw_color_profile(Handle, *mut c_void) -> Error;
     heif_decode_image(Handle, *mut Handle, i32, i32, Handle) -> Error;
     heif_image_release(Handle);
     heif_image_get_width(Handle, i32) -> i32;
@@ -127,12 +130,16 @@ pub struct Plane {
     stride: u32,
     pub bits: u32,
     nclx: Option<[i32; 4]>,
+    icc: bool,
     pub pq: bool,
     pub hlg: bool,
     pub rec709: bool,
     pub bt2020: bool,
     pub p3: bool,
+    #[cfg(test)]
     bt709: bool,
+    gamut: Option<f32>,
+    linear: bool,
 }
 
 // SAFETY: decoding and metadata access finish before handoff. Each plane
@@ -141,6 +148,19 @@ pub struct Plane {
 unsafe impl Send for Plane {}
 
 impl Plane {
+    #[cfg(test)]
+    fn base_gamut(&self) -> Option<f32> {
+        self.gamut
+    }
+
+    pub fn profile_gamut(&self) -> Option<f32> {
+        self.gamut
+    }
+
+    pub fn is_linear(&self) -> bool {
+        self.linear
+    }
+
     pub fn width(&self) -> u32 {
         self.width
     }
@@ -171,16 +191,21 @@ fn dimensions(w: i32, h: i32, pixel_size: usize, stride: usize) -> Result<(), St
 
 #[cfg(test)]
 pub fn decode(path: &Path) -> Result<Image, String> {
-    read(path, None, &mut Origin::default(), None)?
+    read(path, None, &mut Origin::default(), Request::Full(None))?
         .ready()
         .ok_or_else(|| tr!(LoadingCancelled).into())
+}
+
+pub enum Request {
+    Full(Option<u64>),
+    Filmstrip,
 }
 
 pub fn decode_for_view(
     path: &Path,
     input: std::io::BufReader<std::fs::File>,
     origin: &mut Origin,
-    limit: Option<u64>,
+    request: Request,
 ) -> Result<Load<Image>, String> {
     use std::io::Read;
     // Reuse the probe handle for small stills. Keep large and motion-photo
@@ -195,17 +220,17 @@ pub fn decode_for_view(
         if bytes.len() != len as usize {
             return Err(tr!(FileChanged).into());
         }
-        return read(path, Some(bytes), origin, limit);
+        return read(path, Some(bytes), origin, request);
     }
     drop(input);
-    read(path, None, origin, limit)
+    read(path, None, origin, request)
 }
 
 fn read(
     path: &Path,
     bytes: Option<Vec<u8>>,
     origin: &mut Origin,
-    limit: Option<u64>,
+    request: Request,
 ) -> Result<Load<Image>, String> {
     let api = Api::get()?;
     let input = bytes.map(Arc::new);
@@ -233,6 +258,10 @@ fn read(
         let mut raw = ptr::null_mut();
         (api.heif_context_get_primary_image_handle)(context.0, &mut raw).check()?;
         let handle = Owned::new(raw, api.heif_image_handle_release)?;
+        let limit = match request {
+            Request::Full(limit) => limit,
+            Request::Filmstrip => None,
+        };
         let primary = match decode_plane(api, handle, &input, limit)? {
             Load::Ready(image) => image,
             skipped => return Ok(skipped),
@@ -244,31 +273,71 @@ fn read(
         *origin = Origin::Heif {
             primary: id,
             nclx: base.nclx,
+            icc: base.icc,
             map: None,
             tmap: None,
         };
-        if !base.pq
-            && !base.hlg
-            && let Some((map, mut meta, map_id, tmap)) = decode_map(api, &context, base, path)
-        {
+        // The filmstrip uses only the base plane and its transfer. An unknown
+        // SDR gamut still needs auxiliary detection for Apple's Display P3 fallback.
+        let gamut = base.profile_gamut();
+        let hdr_base = base.pq || base.hlg;
+        if matches!(request, Request::Filmstrip) && (hdr_base || gamut.is_some()) {
+            return Ok(Load::Ready(primary));
+        }
+        let map_pair = if hdr_base {
+            decode_tmap(api, &context, base, path, true)
+        } else {
+            decode_map(api, &context, base, path)
+        };
+        if let Some((map, mut meta, map_id, tmap)) = map_pair {
             *origin = Origin::Heif {
                 primary: id,
                 nclx: base.nclx,
+                icc: base.icc,
                 map: Some(map_id),
                 tmap,
             };
-            meta.base_gamut = if base.bt2020 {
-                2.0
-            } else if base.p3 || (meta.apple && !base.bt709) {
-                1.0
-            } else {
-                0.0
-            };
+            meta.base_gamut = gamut.unwrap_or(if meta.apple { 1. } else { 0. });
             meta.rec709 = base.rec709;
             return Ok(Load::Ready(crate::gain::Pair::combine(primary, map, meta)));
         }
         Ok(Load::Ready(primary))
     }
+}
+
+fn should_attach_gain_map(hdr_base: bool, meta: &crate::gain::Metadata) -> bool {
+    !hdr_base || meta.headroom[0] > meta.headroom[1]
+}
+
+fn decode_tmap(
+    api: &Api,
+    context: &Owned,
+    base: &Plane,
+    path: &Path,
+    hdr_base: bool,
+) -> Option<(Image, crate::gain::Metadata, u32, Option<u32>)> {
+    // SAFETY: the primary handle remains live for all tmap/auxiliary lookups.
+    // The auxiliary plane retains its own handle and shared input.
+    unsafe {
+        let (item, id, mut meta) = tmap(api, context, &base.handle)?;
+        if !should_attach_gain_map(hdr_base, &meta) {
+            return None;
+        }
+        let mut raw = ptr::null_mut();
+        if (api.heif_context_get_image_handle)(context.0, id, &mut raw).code == 0
+            && let Ok(aux) = Owned::new(raw, api.heif_image_handle_release)
+            && let Ok(Load::Ready(map)) = decode_plane(api, aux, &base.input, None)
+        {
+            if !meta.use_base
+                && let Some(gamut) =
+                    properties::alternate(path, base.input.as_deref().map(Vec::as_slice), item)
+            {
+                meta.alternate_gamut = gamut;
+            }
+            return Some((map, meta, id, Some(item)));
+        }
+    }
+    None
 }
 
 fn decode_map(
@@ -277,24 +346,13 @@ fn decode_map(
     base: &Plane,
     path: &Path,
 ) -> Option<(Image, crate::gain::Metadata, u32, Option<u32>)> {
+    if let Some(found) = decode_tmap(api, context, base, path, false) {
+        return Some(found);
+    }
     let primary = &base.handle;
     // SAFETY: the primary handle remains live for all auxiliary lookups.
     // Either type of auxiliary plane retains its own handle and shared input.
     unsafe {
-        if let Some((item, id, mut meta)) = tmap(api, context, primary) {
-            let mut raw = ptr::null_mut();
-            if (api.heif_context_get_image_handle)(context.0, id, &mut raw).code == 0
-                && let Ok(aux) = Owned::new(raw, api.heif_image_handle_release)
-                && let Ok(Load::Ready(map)) = decode_plane(api, aux, &base.input, None)
-            {
-                if !meta.use_base
-                    && let Some(gamut) = properties::alternate(path, item)
-                {
-                    meta.alternate_gamut = gamut;
-                }
-                return Some((map, meta, id, Some(item)));
-            }
-        }
         let mut ids = [0; 32];
         let n = (api.heif_image_handle_get_list_of_auxiliary_image_IDs)(
             primary.0,
@@ -302,70 +360,264 @@ fn decode_map(
             ids.as_mut_ptr(),
             ids.len() as i32,
         );
-        for &id in ids.get(..n as usize)? {
+        let count = usize::try_from(n).unwrap_or(0).min(ids.len());
+        let mut primary_mime = None;
+        for &id in &ids[..count] {
             let mut raw = ptr::null_mut();
             if (api.heif_image_handle_get_auxiliary_image_handle)(primary.0, id, &mut raw).code != 0
             {
                 continue;
             }
-            let aux = Owned::new(raw, api.heif_image_handle_release).ok()?;
+            let Ok(aux) = Owned::new(raw, api.heif_image_handle_release) else {
+                continue;
+            };
             let mut kind = ptr::null();
             if (api.heif_image_handle_get_auxiliary_type)(aux.0, &mut kind).code != 0
                 || kind.is_null()
             {
                 continue;
             }
-            let apple = CStr::from_ptr(kind)
-                .to_bytes()
-                .eq_ignore_ascii_case(crate::apple::AUX);
+            let aux_kind = classify_aux_type(CStr::from_ptr(kind).to_bytes());
             (api.heif_image_handle_release_auxiliary_type)(aux.0, &mut kind);
-            if apple {
-                let ratio = apple_headroom(api, primary)
-                    .or_else(|| apple_headroom(api, &aux))
-                    .unwrap_or(8.0);
-                return Some((
-                    decode_plane(api, aux, &base.input, None).ok()?.ready()?,
-                    crate::apple::metadata(ratio),
-                    id,
-                    None,
-                ));
+            let Some(is_apple_aux) = aux_kind else {
+                continue;
+            };
+            let primary_xmp =
+                primary_mime.get_or_insert_with(|| read_metadata_blocks(api, primary, c"mime"));
+            let aux_xmp = read_metadata_blocks(api, &aux, c"mime");
+            let Some(mut meta) = resolve_aux_metadata(
+                is_apple_aux,
+                primary_xmp.iter().map(Vec::as_slice),
+                aux_xmp.iter().map(Vec::as_slice),
+                || find_metadata(api, primary, c"Exif", crate::apple::maker),
+                || find_metadata(api, &aux, c"Exif", crate::apple::maker),
+            ) else {
+                continue;
+            };
+            if let Ok(Load::Ready(map)) = decode_plane(api, aux, &base.input, None) {
+                if !meta.use_base
+                    && let Pixels::Heif(p) = &map.pixels
+                    && let Some(gamut) = p.profile_gamut()
+                {
+                    meta.alternate_gamut = gamut;
+                }
+                return Some((map, meta, id, None));
             }
         }
     }
     None
 }
 
-fn apple_headroom(api: &Api, handle: &Owned) -> Option<f32> {
-    // Read only bounded XMP and Exif blocks. libheif writes exactly the
-    // advertised metadata size into the supplied output.
+fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn classify_aux_type(aux_type: &[u8]) -> Option<bool> {
+    if contains_ascii_ignore_case(aux_type, crate::apple::AUX) {
+        Some(true)
+    } else if contains_ascii_ignore_case(aux_type, b"gain") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn resolve_aux_metadata<'a>(
+    is_apple_aux: bool,
+    primary_mime: impl IntoIterator<Item = &'a [u8]>,
+    aux_mime: impl IntoIterator<Item = &'a [u8]>,
+    primary_exif: impl FnOnce() -> Option<f32>,
+    aux_exif: impl FnOnce() -> Option<f32>,
+) -> Option<crate::gain::Metadata> {
+    let mut apple_xmp = None;
+    for block in primary_mime.into_iter().chain(aux_mime) {
+        if let Some(meta) = xmp_gain_metadata(block) {
+            return Some(meta);
+        }
+        if apple_xmp.is_none() {
+            apple_xmp = crate::apple::xmp(block);
+        }
+    }
+    if let Some(ratio) = apple_xmp {
+        return Some(crate::apple::metadata(ratio));
+    }
+    if is_apple_aux {
+        let ratio = primary_exif().or_else(aux_exif).unwrap_or(8.0);
+        return Some(crate::apple::metadata(ratio));
+    }
+    None
+}
+
+fn xmp_gain_metadata(bytes: &[u8]) -> Option<crate::gain::Metadata> {
+    const ISO_NS: &str = "http://ns.iso.org/iso21496-1/1.0/";
+    const ADOBE_NS: &str = "http://ns.adobe.com/hdr-gain-map/1.0/";
+    let slice = crate::apple::xmp_slice(bytes)?;
+    let text = String::from_utf8_lossy(slice);
+    let doc = roxmltree::Document::parse(text.trim_end_matches('\0')).ok()?;
+    for ns in [ISO_NS, ADOBE_NS] {
+        if let Some(meta) = parse_xmp_namespace(&doc, ns) {
+            return Some(meta);
+        }
+    }
+    None
+}
+
+fn parse_xmp_namespace(doc: &roxmltree::Document<'_>, ns: &str) -> Option<crate::gain::Metadata> {
+    let field = |keys: &[&str]| {
+        keys.iter().find_map(|&key| {
+            doc.descendants().find_map(|n| {
+                if let Some(v) = n.attribute((ns, key)) {
+                    return Some(v.to_owned());
+                }
+                n.has_tag_name((ns, key)).then(|| {
+                    n.descendants()
+                        .filter(|n| n.is_text())
+                        .filter_map(|n| n.text())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+            })
+        })
+    };
+    // A primary XMP packet with only Version is not reconstruction metadata.
+    field(&["GainMapMax"])?;
+    let number = |keys: &[&str], default: f32| {
+        field(keys).map_or(Some(default), |s| s.trim().parse::<f32>().ok())
+    };
+    let flag = |keys: &[&str], default: bool| {
+        field(keys).map_or(default, |s| {
+            s.trim().eq_ignore_ascii_case("true") || s.trim() == "1"
+        })
+    };
+    let specs: [(&[&str], f32); 5] = [
+        (&["GainMapMin"], 0.0),
+        (&["GainMapMax"], 1.0),
+        (&["Gamma"], 1.0),
+        (&["OffsetSDR", "OffsetSdr"], 1.0 / 64.0),
+        (&["OffsetHDR", "OffsetHdr"], 1.0 / 64.0),
+    ];
+    let mut params = [[0.0; 4]; 5];
+    for (row, (keys, default)) in params.iter_mut().zip(specs) {
+        let Some(values) = field(keys) else {
+            row[..3].fill(default);
+            continue;
+        };
+        let channels = values
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<f32>())
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        match channels.as_slice() {
+            [v] => row[..3].fill(*v),
+            [_, _, _] => row[..3].copy_from_slice(&channels),
+            _ => return None,
+        }
+    }
+    let headroom = [
+        number(&["HDRCapacityMin", "HdrCapacityMin"], 0.0)?,
+        number(&["HDRCapacityMax", "HdrCapacityMax"], params[1][0])?,
+    ];
+    let [a, b] = headroom;
+    let valid = params
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite() && v.abs() <= 64.0)
+        && (0..3).all(|i| params[2][i] > 0.0 && params[0][i] <= params[1][i])
+        && (0.0..=64.0).contains(&a)
+        && (0.0..=64.0).contains(&b);
+    if !valid {
+        return None;
+    }
+    let mut result = crate::gain::Metadata {
+        params,
+        headroom,
+        apple: false,
+        use_base: flag(&["UseBaseColorSpace"], true),
+        base_gamut: 0.0,
+        alternate_gamut: 1.0,
+        rec709: false,
+        base_managed: false,
+    };
+    if flag(&["BaseRenditionIsHDR", "BaseRenditionIsHdr"], false) {
+        result.headroom.reverse();
+        result.params.swap(3, 4);
+        // The same map now describes the inverse transform.
+        for row in &mut result.params[..2] {
+            for v in row {
+                *v = -*v;
+            }
+        }
+    }
+    Some(result)
+}
+
+fn read_metadata_blocks(api: &Api, handle: &Owned, kind: &CStr) -> Vec<Vec<u8>> {
+    const MAX_TOTAL: usize = 16 * 1024 * 1024;
+    let mut blocks = Vec::new();
+    let mut total = 0usize;
+    // SAFETY: handle is live; libheif writes exactly the advertised metadata
+    // size into each output buffer.
     unsafe {
-        for kind in [c"mime", c"Exif"] {
-            let mut ids = [0; 16];
-            let n = (api.heif_image_handle_get_list_of_metadata_block_IDs)(
-                handle.0,
-                kind.as_ptr(),
-                ids.as_mut_ptr(),
-                ids.len() as i32,
-            );
-            for &id in ids.get(..n as usize)? {
-                let size = (api.heif_image_handle_get_metadata_size)(handle.0, id);
-                if !(1..=4 * 1024 * 1024).contains(&size) {
-                    continue;
-                }
-                let mut data = vec![0u8; size];
-                if (api.heif_image_handle_get_metadata)(handle.0, id, data.as_mut_ptr().cast()).code
-                    != 0
-                {
-                    continue;
-                }
-                let ratio = if kind == c"mime" {
-                    crate::apple::xmp(&data)
-                } else {
-                    crate::apple::maker(&data)
-                };
-                if ratio.is_some() {
-                    return ratio;
-                }
+        let mut ids = [0; 16];
+        let n = (api.heif_image_handle_get_list_of_metadata_block_IDs)(
+            handle.0,
+            kind.as_ptr(),
+            ids.as_mut_ptr(),
+            ids.len() as i32,
+        );
+        let count = usize::try_from(n).unwrap_or(0).min(ids.len());
+        for &id in &ids[..count] {
+            let size = (api.heif_image_handle_get_metadata_size)(handle.0, id);
+            if !(1..=4 * 1024 * 1024).contains(&size) || total + size > MAX_TOTAL {
+                continue;
+            }
+            let mut data = vec![0u8; size];
+            if (api.heif_image_handle_get_metadata)(handle.0, id, data.as_mut_ptr().cast()).code
+                != 0
+            {
+                continue;
+            }
+            total += size;
+            blocks.push(data);
+        }
+    }
+    blocks
+}
+
+fn find_metadata<T>(
+    api: &Api,
+    handle: &Owned,
+    kind: &CStr,
+    mut parse: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<T> {
+    // SAFETY: handle is live; libheif writes exactly the advertised metadata
+    // size into the output buffer.
+    unsafe {
+        let mut ids = [0; 16];
+        let n = (api.heif_image_handle_get_list_of_metadata_block_IDs)(
+            handle.0,
+            kind.as_ptr(),
+            ids.as_mut_ptr(),
+            ids.len() as i32,
+        );
+        let count = usize::try_from(n).unwrap_or(0).min(ids.len());
+        for &id in &ids[..count] {
+            let size = (api.heif_image_handle_get_metadata_size)(handle.0, id);
+            if !(1..=4 * 1024 * 1024).contains(&size) {
+                continue;
+            }
+            let mut data = vec![0u8; size];
+            if (api.heif_image_handle_get_metadata)(handle.0, id, data.as_mut_ptr().cast()).code
+                != 0
+            {
+                continue;
+            }
+            if let Some(found) = parse(&data) {
+                return Some(found);
             }
         }
     }
@@ -477,7 +729,8 @@ fn decode_plane(
 
         let mut profile = ptr::null_mut();
         let mut status = (api.heif_image_handle_get_nclx_color_profile)(handle.0, &mut profile);
-        if status.code != 0 {
+        let from_handle = status.code == 0 && !profile.is_null();
+        if !from_handle {
             status = (api.heif_image_get_nclx_color_profile)(image.0, &mut profile);
         }
         let nclx = if status.code == 0 && !profile.is_null() {
@@ -492,23 +745,29 @@ fn decode_plane(
         } else {
             None
         };
-        let [primaries, transfer, ..] = nclx.unwrap_or([2, 2, 2, 0]);
+        let resolved = profile::resolve(api, &handle, nclx, from_handle);
         let plane = Plane {
             _image: image,
             handle,
             input: input.clone(),
-            nclx,
+            // Never label libheif's inferred stream defaults as a box
+            // supplied by the container in the diagnostic panel.
+            nclx: if from_handle { nclx } else { None },
+            icc: resolved.icc,
             data,
             width: width as u32,
             height: height as u32,
             stride: stride as u32,
             bits: bits as u32,
-            pq: transfer == 16,
-            hlg: transfer == 18,
-            rec709: matches!(transfer, 1 | 6),
-            bt2020: primaries == 9,
-            p3: primaries == 12,
-            bt709: primaries == 1,
+            pq: resolved.transfer == 16,
+            hlg: resolved.transfer == 18,
+            rec709: matches!(resolved.transfer, 1 | 6 | 14 | 15),
+            bt2020: resolved.gamut == Some(2.0),
+            p3: resolved.gamut == Some(1.0),
+            #[cfg(test)]
+            bt709: resolved.gamut == Some(0.0),
+            gamut: resolved.gamut,
+            linear: resolved.transfer == 8,
         };
         Ok(Load::Ready(Image {
             width: plane.width(),
@@ -583,6 +842,189 @@ mod tests {
     }
 
     #[test]
+    fn aux_type_classification_and_xmp_precedence() {
+        assert_eq!(classify_aux_type(crate::apple::AUX), Some(true));
+        assert_eq!(
+            classify_aux_type(b"URN:COM:APPLE:PHOTO:2020:AUX:HDRGAINMAP"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_aux_type(b"urn:com:adobe:photo:2023:aux:hdrgainmap"),
+            Some(false)
+        );
+        assert_eq!(classify_aux_type(b"urn:example:aux:GainMap"), Some(false));
+        assert_eq!(
+            classify_aux_type(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"),
+            None
+        );
+        assert_eq!(classify_aux_type(b""), None);
+
+        let adobe = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
+                hdrgm:Version="1.0" hdrgm:GainMapMin="-0.5" hdrgm:GainMapMax="3.0"
+                hdrgm:Gamma="1.5" hdrgm:OffsetSDR="0.015625" hdrgm:OffsetHDR="0.03125"
+                hdrgm:HDRCapacityMin="0" hdrgm:HDRCapacityMax="3.0" hdrgm:UseBaseColorSpace="false"/>
+            </rdf:RDF></x:xmpmeta>"#;
+        let iso = br#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:iso="http://ns.iso.org/iso21496-1/1.0/"
+                iso:Version="1.0" iso:OffsetSdr="0.01" iso:OffsetHdr="0.02"
+                iso:HdrCapacityMin="0.25" iso:HdrCapacityMax="2.5">
+                <iso:GainMapMax><rdf:Seq><rdf:li>1.5</rdf:li><rdf:li>2.0</rdf:li><rdf:li>2.5</rdf:li></rdf:Seq></iso:GainMapMax>
+            </rdf:Description></rdf:RDF>"#;
+        let version_only =
+            br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:Version="1.0"/>"#;
+        let apple_aux_xmp =
+            br#"<x xmlns:a="http://ns.apple.com/HDRGainMap/1.0/" a:HDRGainMapHeadroom="4"/>"#;
+
+        let parsed_adobe = xmp_gain_metadata(adobe).unwrap();
+        assert!(!parsed_adobe.apple);
+        assert!(!parsed_adobe.use_base);
+        assert_eq!(parsed_adobe.params[0][0], -0.5);
+        assert_eq!(parsed_adobe.params[1][0], 3.0);
+        assert_eq!(parsed_adobe.params[2][0], 1.5);
+        assert_eq!(parsed_adobe.headroom, [0.0, 3.0]);
+
+        let parsed_iso = xmp_gain_metadata(iso).unwrap();
+        assert!(!parsed_iso.apple);
+        assert!(parsed_iso.use_base);
+        assert_eq!(parsed_iso.params[1], [1.5, 2.0, 2.5, 0.0]);
+        assert_eq!(parsed_iso.params[3][0], 0.01);
+        assert_eq!(parsed_iso.params[4][0], 0.02);
+        assert_eq!(parsed_iso.headroom, [0.25, 2.5]);
+
+        assert!(xmp_gain_metadata(version_only).is_none());
+
+        // Aux mime XMP beats primary Exif MakerNote (HDR-18).
+        let from_aux_xmp = resolve_aux_metadata(
+            true,
+            std::iter::empty(),
+            [apple_aux_xmp.as_slice()],
+            || Some(7.37),
+            || Some(6.0),
+        )
+        .unwrap();
+        assert!(from_aux_xmp.apple);
+        assert_eq!(from_aux_xmp.headroom, [0.0, 2.0]);
+
+        // Adobe/ISO XMP beats Apple aux linear fallback even on Apple auxC (HDR-12).
+        let adobe_on_apple = resolve_aux_metadata(
+            true,
+            [apple_aux_xmp.as_slice()],
+            [iso.as_slice()],
+            || Some(7.37),
+            || None,
+        )
+        .unwrap();
+        assert!(!adobe_on_apple.apple);
+        assert_eq!(adobe_on_apple.headroom, [0.25, 2.5]);
+
+        // Generic "gain" auxC accepts valid Adobe/ISO XMP and rejects missing/version-only XMP.
+        let generic_ok = resolve_aux_metadata(
+            false,
+            [adobe.as_slice()],
+            std::iter::empty(),
+            || Some(7.37),
+            || None,
+        )
+        .unwrap();
+        assert!(!generic_ok.apple);
+        assert_eq!(generic_ok.headroom, [0.0, 3.0]);
+
+        assert!(
+            resolve_aux_metadata(
+                false,
+                [version_only.as_slice()],
+                std::iter::empty(),
+                || Some(7.37),
+                || Some(5.0),
+            )
+            .is_none()
+        );
+
+        // Apple auxC falls back to primary Exif -> aux Exif -> 8.0 when no XMP is present.
+        let from_primary_exif = resolve_aux_metadata(
+            true,
+            std::iter::empty(),
+            std::iter::empty(),
+            || Some(4.0),
+            || Some(2.0),
+        )
+        .unwrap();
+        assert!(from_primary_exif.apple);
+        assert_eq!(from_primary_exif.headroom, [0.0, 2.0]);
+
+        let from_default = resolve_aux_metadata(
+            true,
+            std::iter::empty(),
+            std::iter::empty(),
+            || None,
+            || None,
+        )
+        .unwrap();
+        assert!(from_default.apple);
+        assert_eq!(from_default.headroom, [0.0, 3.0]);
+    }
+
+    #[test]
+    fn pq_and_hlg_base_attach_only_inverse_tmap_gain_maps() {
+        let iso_meta = |base_headroom: u32, alt_headroom: u32, min_n: i32, max_n: i32| {
+            let mut bytes = vec![0, 0, 0, 0, 0x40];
+            for n in [base_headroom, alt_headroom] {
+                bytes.extend(n.to_be_bytes());
+                bytes.extend(1u32.to_be_bytes());
+            }
+            for n in [min_n, max_n, 1, 0, 0] {
+                bytes.extend(n.to_be_bytes());
+                bytes.extend(1u32.to_be_bytes());
+            }
+            crate::gain::Metadata::iso(&bytes).unwrap()
+        };
+        let forward = iso_meta(0, 2, 0, 2);
+        let inverse = iso_meta(2, 0, -2, 0);
+        let equal = iso_meta(1, 1, 0, 0);
+
+        assert!(!inverse.base_managed);
+        assert!(inverse.headroom[0] > inverse.headroom[1]);
+        // SDR base accepts forward, inverse, and equal gain maps.
+        assert!(should_attach_gain_map(false, &forward));
+        assert!(should_attach_gain_map(false, &inverse));
+        assert!(should_attach_gain_map(false, &equal));
+        // PQ / HLG base attaches ONLY inverse gain maps (headroom[0] > headroom[1]).
+        assert!(!should_attach_gain_map(true, &forward));
+        assert!(should_attach_gain_map(true, &inverse));
+        assert!(!should_attach_gain_map(true, &equal));
+    }
+
+    #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
+    fn filmstrip_needs_only_the_color_tagged_base_of_a_gain_pair() {
+        let root = Path::new(&std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
+        for kind in ["Rgb", "Monochrome"] {
+            for extension in ["avif", "heic"] {
+                let path = root.join(format!("gainmap-{kind}.{extension}"));
+                let still = crate::decode::preview(&path).unwrap();
+                let Pixels::Heif(plane) = &still.pixels else {
+                    panic!("unexpected auxiliary decode for {path:?}")
+                };
+                let full = crate::decode::load(&path).unwrap();
+                let Pixels::Gain(pair) = &full.pixels else {
+                    panic!("missing gain map for {path:?}")
+                };
+                assert_eq!(
+                    (still.width, still.height),
+                    (pair.base.width, pair.base.height)
+                );
+                assert_eq!(plane.base_gamut(), Some(pair.meta.base_gamut));
+                assert_eq!(plane.rec709, pair.meta.rec709);
+                assert!(!plane.pq && !plane.hlg);
+                assert_eq!(still.texture_bytes(), pair.base.texture_bytes());
+                assert!(still.texture_bytes() < full.texture_bytes());
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
     fn rejected_prefetch_never_decodes_the_primary_payload() {
         let dir = Path::new(&std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
@@ -604,7 +1046,14 @@ mod tests {
                     break;
                 }
             }
-            let damaged = |limit| read(&path, Some(bytes.clone()), &mut Origin::default(), limit);
+            let damaged = |limit| {
+                read(
+                    &path,
+                    Some(bytes.clone()),
+                    &mut Origin::default(),
+                    Request::Full(limit),
+                )
+            };
             assert!(
                 matches!(
                     damaged(Some(required - 1)), Ok(Load::OverBudget(n)) if n == required
@@ -656,10 +1105,15 @@ mod tests {
         for base_first in [false, true] {
             let bytes = std::fs::read(&gain).unwrap();
             let address = bytes.as_ptr();
-            let image = read(&gain, Some(bytes), &mut Origin::default(), None)
-                .unwrap()
-                .ready()
-                .unwrap();
+            let image = read(
+                &gain,
+                Some(bytes),
+                &mut Origin::default(),
+                Request::Full(None),
+            )
+            .unwrap()
+            .ready()
+            .unwrap();
             let Pixels::Gain(pair) = image.pixels else {
                 panic!("missing gain map")
             };
@@ -688,10 +1142,15 @@ mod tests {
             let direct = decode(&path).unwrap();
             let image = std::thread::spawn(move || {
                 let data = std::fs::read(&path).unwrap();
-                read(&path, Some(data), &mut Origin::default(), None)
-                    .unwrap()
-                    .ready()
-                    .unwrap()
+                read(
+                    &path,
+                    Some(data),
+                    &mut Origin::default(),
+                    Request::Full(None),
+                )
+                .unwrap()
+                .ready()
+                .unwrap()
             })
             .join()
             .unwrap();

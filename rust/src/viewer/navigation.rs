@@ -118,8 +118,28 @@ impl Navigation {
         }
     }
 
-    pub fn overlay(&self, canvas: Border, ctx: &ViewContext<Viewer>, enabled: bool) -> View {
+    pub fn overlay(
+        &self,
+        canvas: Border,
+        ctx: &ViewContext<Viewer>,
+        enabled: bool,
+        light: bool,
+        animate: bool,
+    ) -> View {
         let mut content = vec![View::from(canvas)];
+        let (bg, border, fg) = if light {
+            (
+                Color::argb(215, 249, 249, 249),
+                Color::argb(28, 0, 0, 0),
+                Color::argb(228, 0, 0, 0),
+            )
+        } else {
+            (
+                Color::argb(205, 38, 38, 40),
+                Color::argb(32, 255, 255, 255),
+                Color::argb(255, 255, 255, 255),
+            )
+        };
         for (i, alignment, icon, label, id) in [
             (
                 0,
@@ -145,32 +165,30 @@ impl Navigation {
                 .height(48.)
                 .padding(0.)
                 .is_enabled(self.visible)
-                .background(Color::argb(205, 38, 38, 40))
+                .background(bg)
                 .automation_id(id)
                 .automation_name(label)
-                .content(
-                    FontIcon::new()
-                        .glyph(icon)
-                        .foreground(Color::argb(255, 255, 255, 255))
-                        .font_size(16.),
-                )
+                .content(FontIcon::new().glyph(icon).foreground(fg).font_size(16.))
                 .on_click(ctx.callback(move |()| Message::Action(Action::Step(step))))
                 .tooltip(label);
-            content.push(
-                Border::new()
-                    .margin(Thickness::xy(20., 0.))
-                    .horizontal_alignment(alignment)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .opacity(if self.visible { 1. } else { 0. })
-                    .opacity_transition(FADE)
-                    .is_hit_test_visible(self.visible)
-                    .on_got_focus(ctx.callback(|e: FocusEventInfo| {
-                        Message::ArrowFocus(e.state == ElementFocusState::Keyboard)
-                    }))
-                    .on_lost_focus(ctx.callback(|_: FocusEventInfo| Message::ArrowFocus(false)))
-                    .content(button)
-                    .into(),
-            );
+            let mut holder = Border::new()
+                .margin(Thickness::xy(20., 0.))
+                .horizontal_alignment(alignment)
+                .vertical_alignment(VerticalAlignment::Center)
+                .corner_radius(4.)
+                .border_brush(border)
+                .border_thickness(1.)
+                .opacity(if self.visible { 1. } else { 0. })
+                .is_hit_test_visible(self.visible)
+                .on_got_focus(ctx.callback(|e: FocusEventInfo| {
+                    Message::ArrowFocus(e.state == ElementFocusState::Keyboard)
+                }))
+                .on_lost_focus(ctx.callback(|_: FocusEventInfo| Message::ArrowFocus(false)))
+                .content(button);
+            if animate {
+                holder = holder.opacity_transition(FADE);
+            }
+            content.push(holder.into());
         }
 
         // Pointer events may arrive hundreds of times a second. Record the

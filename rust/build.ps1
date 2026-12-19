@@ -28,18 +28,39 @@ $runtime = @(
 if (-not $SkipCodecs) {
     $native = Join-Path $repo 'native\HdrImageViewer.Native\build\x64\Release'
     $bridge = Join-Path $native 'HdrImageViewer.Native.dll'
-    # The release CLI links libultrahdr statically. Stage the corresponding
-    # shared build to keep high-resolution float data in memory.
-    $lock = Get-Content -Raw -LiteralPath (Join-Path $repo 'eng\codecs.lock.json') | ConvertFrom-Json
-    $revision = ($lock.sources | Where-Object name -eq 'libultrahdr').revision.Substring(0,12)
-    $uhdr = Join-Path $repo "external\_deps\codec-upgrade\build-ultrahdr-$revision\libuhdr.dll"
-    if (!(Test-Path -LiteralPath $uhdr -PathType Leaf)) {
-        throw "Missing $uhdr. Build the pinned shared library with python eng/build-codecs.py."
-    }
     $hashes = $null
     $bundle = Join-Path $codecs 'codec-manifest.json'
     if (Test-Path -LiteralPath $bundle -PathType Leaf) {
         $hashes = (Get-Content -Raw -LiteralPath $bundle | ConvertFrom-Json).files.encoders
+    }
+    # Prefer the bundled libuhdr.dll under external/encoders/x64 so clean
+    # checkouts do not depend on untracked external/_deps build artifacts.
+    $bundledUhdr = Join-Path $codecs 'libuhdr.dll'
+    $fallbackUhdr = $null
+    $lockPath = Join-Path $repo 'eng\codecs.lock.json'
+    if (Test-Path -LiteralPath $lockPath -PathType Leaf) {
+        $lock = Get-Content -Raw -LiteralPath $lockPath | ConvertFrom-Json
+        $uhdrEntry = $lock.sources | Where-Object { $_.name -eq 'libultrahdr' } | Select-Object -First 1
+        if ($uhdrEntry -and $uhdrEntry.revision -and $uhdrEntry.revision.Length -ge 12) {
+            $revision = $uhdrEntry.revision.Substring(0, 12)
+            $fallbackUhdr = Join-Path $repo "external\_deps\codec-upgrade\build-ultrahdr-$revision\libuhdr.dll"
+        }
+    }
+    if (Test-Path -LiteralPath $bundledUhdr -PathType Leaf) {
+        $uhdr = $bundledUhdr
+    } elseif ($fallbackUhdr -and (Test-Path -LiteralPath $fallbackUhdr -PathType Leaf)) {
+        $uhdr = $fallbackUhdr
+    } else {
+        $searched = if ($fallbackUhdr) { "$bundledUhdr or $fallbackUhdr" } else { $bundledUhdr }
+        throw "Missing libuhdr.dll (checked $searched). Build or restore the pinned shared library with python eng/build-codecs.py --apply or use -SkipCodecs."
+    }
+    if ($hashes) {
+        $uhdrHashProp = $hashes.PSObject.Properties['libuhdr.dll']
+        if ($uhdrHashProp -and $uhdrHashProp.Value) {
+            if ((Get-FileHash -LiteralPath $uhdr -Algorithm SHA256).Hash -ne $uhdrHashProp.Value) {
+                throw "Codec checksum mismatch for libuhdr.dll ($uhdr). Restore the pinned codec bundle."
+            }
+        }
     }
     foreach ($name in $runtime) {
         $path = Join-Path $codecs $name
@@ -76,10 +97,11 @@ if ($CompileShader) {
     $shader = Join-Path $PSScriptRoot 'shaders\Export.PS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /Gfa /T ps_5_0 /E ExportPSMain /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'HDR output shader compilation failed.' }
-    $source = Join-Path $repo 'Rendering\Shaders\GainMap.hlsl'
+    $source = Join-Path $PSScriptRoot 'shaders\Gain.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Gain.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /D NATIVE_GAIN_PLANES=1 /T ps_5_0 /E PSMain /Fo $shader $source | Out-Host
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E GainPSMain /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Gain map shader compilation failed.' }
+    $source = Join-Path $repo 'Rendering\Shaders\GainMap.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\LinearDisplay.PS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E BaseImagePSMain /Fo $shader /D LINEAR_VIEW=1 $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Linear display shader compilation failed.' }

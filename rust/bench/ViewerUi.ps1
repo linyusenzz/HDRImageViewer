@@ -1,4 +1,4 @@
-# Shared by the desktop smoke tests. Scope all inputs to the launched PID.
+﻿# Shared by the desktop smoke tests. Scope all inputs to the launched PID.
 function Start-TestViewer([string]$Image, [string]$Also, [string]$Third) {
     $script:canvasActivationUsed = $false
     $start = @{ FilePath = $exe; WindowStyle = 'Hidden'; PassThru = $true }
@@ -99,16 +99,44 @@ function Assert-ViewerText([string]$Expected, [switch]$Absent) {
     throw "Expected '$Expected' (absent = $($Absent.IsPresent)). Last tree: $tree"
 }
 
-function Invoke-ViewerInput {
-    if ($process.HasExited) { throw "Test viewer exited before $($args[0])." }
-    if (![ViewerForeground]::Matches($process.Id)) {
-        # Focus only this test process. Never send global keys to activate a window.
-        $shell = New-Object -ComObject WScript.Shell
-        [void]$shell.AppActivate([int]$process.Id)
-        Start-Sleep -Milliseconds 200
-        if (![ViewerForeground]::Matches($process.Id)) {
-            throw "Cannot activate test viewer PID $($process.Id) before $($args[0])."
+function Test-ViewerInputNeedsForeground([object[]]$InputArgs) {
+    if (!$InputArgs -or $InputArgs.Count -eq 0) { return $false }
+    $verb = ([string]$InputArgs[0]).ToLowerInvariant()
+    if ($verb -in @('click', 'key', 'keys', 'send-keys', 'drag', 'hover', 'touch')) {
+        return $true
+    }
+    if ($verb -eq 'scroll') {
+        foreach ($arg in $InputArgs) {
+            if ($arg -in @('--wheel', '--wheel-horizontal')) { return $true }
         }
+    }
+    return $false
+}
+
+function Assert-ViewerForeground([string]$Action) {
+    $process.Refresh()
+    if ($process.HasExited) { throw "Test viewer exited before $Action." }
+    if ([ViewerForeground]::Matches($process.Id)) { return }
+    # Focus only this test process. Never send global keys to activate a window.
+    $shell = New-Object -ComObject WScript.Shell
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $process.Refresh()
+        if ($process.HasExited) { throw "Test viewer exited before $Action." }
+        [void]$shell.AppActivate([int]$process.Id)
+        Start-Sleep -Milliseconds 150
+        if ([ViewerForeground]::Matches($process.Id)) { return }
+    }
+    throw "Cannot activate test viewer PID $($process.Id) before $Action."
+}
+
+function Invoke-ViewerInput {
+    $process.Refresh()
+    if ($process.HasExited) { throw "Test viewer exited before $($args[0])." }
+    # Pure UIA pattern and read-only actions (invoke, toggle, select, value,
+    # set-value, scroll-into-view, inspect, etc.) work without foreground ownership;
+    # only gate physical pointer/keyboard actions on foreground activation.
+    if (Test-ViewerInputNeedsForeground $args) {
+        Assert-ViewerForeground ([string]$args[0])
     }
     $output = winapp ui @args -a $process.Id 2>&1
     if ($LASTEXITCODE) { throw "Input failed for $args on PID $($process.Id) - $output" }

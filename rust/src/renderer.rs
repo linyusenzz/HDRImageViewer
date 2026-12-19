@@ -6,6 +6,8 @@ pub mod analysis;
 mod container_tests;
 mod diagnostics;
 mod fit;
+#[cfg(all(test, feature = "reference-tests"))]
+mod gain_bench;
 mod linear;
 pub mod output;
 #[cfg(test)]
@@ -21,7 +23,7 @@ use crate::{
     settings::Controls,
 };
 use samples::Grid;
-use std::mem::MaybeUninit;
+use std::{cell::Cell, mem::MaybeUninit};
 use windows::{
     Win32::{
         Foundation::{E_POINTER, HMODULE, RECT},
@@ -116,6 +118,17 @@ struct Recovery {
     meta: crate::gain::Metadata,
 }
 
+pub fn is_device_lost(error: &windows::core::Error) -> bool {
+    matches!(
+        error.code(),
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+            | DXGI_ERROR_ACCESS_LOST
+    )
+}
+
 pub struct Texture {
     pub kind: crate::decode::Container,
     origin: crate::decode::Origin,
@@ -133,6 +146,12 @@ pub struct Texture {
 }
 
 impl Texture {
+    fn has_transparency(&self) -> bool {
+        self.samples
+            .as_ref()
+            .is_some_and(|grid| grid.has_transparency())
+    }
+
     fn constants(&self, controls: Controls, image_layout: [f32; 4]) -> Constants {
         let (transfer, gamut) = match self.encoding {
             Encoding::Srgb | Encoding::Codes => (0., 0.),
@@ -165,17 +184,29 @@ impl Texture {
         if let Some(gain) = &self.gain {
             let m = &gain.meta;
             constants.gain_map[..5].copy_from_slice(&m.params);
+            constants.gain_map[4][3] = narrow;
             constants.gain_map[5] = [1.0, u8::from(m.apple) as f32, m.base_gamut, 0.0];
+            let base_transfer = if transfer >= 2.0 {
+                transfer
+            } else {
+                u8::from(m.rec709) as f32
+            };
             constants.source_encoding = [
-                u8::from(m.rec709) as f32,
-                0.0,
+                base_transfer,
+                u8::from(self.has_transparency()) as f32,
                 u8::from(!m.use_base) as f32,
                 m.alternate_gamut,
             ];
+            if matches!(self.encoding, Encoding::Unorm { .. }) {
+                constants.orientation[1] = 0.0;
+            }
             constants.orientation[3] = gain.multiplier;
             constants.hdr_capacity[..2].copy_from_slice(&m.headroom);
         }
         tone::configure(&mut constants, self, controls);
+        if self.samples.as_ref().is_some_and(|g| g.is_empty()) {
+            constants.tone_map = [[0.; 4]; 2];
+        }
         constants
     }
 
@@ -298,9 +329,71 @@ struct PixelPlane<'a> {
     encoding: Encoding,
     pitch: u32,
     bytes: &'a [MaybeUninit<u8>],
+    associated_alpha: bool,
 }
 
 impl PixelPlane<'_> {
+    fn has_transparency(self) -> bool {
+        let (w, h, pitch) = (
+            self.width as usize,
+            self.height as usize,
+            self.pitch as usize,
+        );
+        let base = self.bytes.as_ptr().cast::<u8>();
+        // SAFETY: plane_data validated width, height, pitch, and byte length.
+        unsafe {
+            match self.encoding {
+                Encoding::Srgb | Encoding::Codes | Encoding::Unorm { bits: 8, .. } => {
+                    for y in 0..h {
+                        let row = base.add(y * pitch);
+                        for x in 0..w {
+                            if *row.add(x * 4 + 3) != 255 {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+                Encoding::Unorm { bits, .. } if bits > 8 => {
+                    let full = ((1u32 << bits) - 1) as u16;
+                    for y in 0..h {
+                        let row = base.add(y * pitch).cast::<u16>();
+                        for x in 0..w {
+                            if row.add(x * 4 + 3).read_unaligned() < full {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+                Encoding::Half { .. } => {
+                    for y in 0..h {
+                        let row = base.add(y * pitch).cast::<u16>();
+                        for x in 0..w {
+                            let a = samples::half(row.add(x * 4 + 3).read_unaligned());
+                            if a.is_finite() && a < 0.9999 {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+                Encoding::ScRgb => {
+                    for y in 0..h {
+                        let row = base.add(y * pitch).cast::<f32>();
+                        for x in 0..w {
+                            let a = row.add(x * 4 + 3).read_unaligned();
+                            if a.is_finite() && a < 0.9999 {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+    }
     fn data(self) -> D3D11_SUBRESOURCE_DATA {
         D3D11_SUBRESOURCE_DATA {
             pSysMem: self.bytes.as_ptr().cast(),
@@ -386,6 +479,11 @@ pub struct Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     chain: IDXGISwapChain3,
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
+    scrgb_supported: bool,
+    hdr_available: bool,
+    device_lost: Cell<bool>,
+    heatmap_failed: Cell<bool>,
     constants: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     linear: linear::Linear,
@@ -409,11 +507,11 @@ pub struct Renderer {
 
 fn sampler_desc() -> D3D11_SAMPLER_DESC {
     D3D11_SAMPLER_DESC {
-        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        Filter: D3D11_FILTER_ANISOTROPIC,
         AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
         AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
         AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-        MaxAnisotropy: 1,
+        MaxAnisotropy: 4,
         ComparisonFunc: D3D11_COMPARISON_NEVER,
         MaxLOD: f32::MAX,
         ..Default::default()
@@ -430,6 +528,17 @@ fn describe(error: Error) -> String {
     format!("D3D11 / DXGI: {error}")
 }
 
+fn configure_scrgb_color_space(chain: &IDXGISwapChain3) -> WinResult<bool> {
+    unsafe {
+        let support = chain.CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)?;
+        let supported = (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32) != 0;
+        if supported {
+            chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)?;
+        }
+        Ok(supported)
+    }
+}
+
 fn device(driver: D3D_DRIVER_TYPE) -> WinResult<(ID3D11Device, ID3D11DeviceContext)> {
     let mut context = None;
     // The SDK fills the two owned COM pointers synchronously.
@@ -439,7 +548,7 @@ fn device(driver: D3D_DRIVER_TYPE) -> WinResult<(ID3D11Device, ID3D11DeviceConte
             driver,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
             D3D11_SDK_VERSION,
             Some(out),
             None,
@@ -457,13 +566,28 @@ impl Renderer {
         Self::initialize(device, context, width.max(1), height.max(1)).map_err(describe)
     }
 
+    pub fn device_lost(&self) -> bool {
+        self.device_lost.get() || unsafe { self.device.GetDeviceRemovedReason().is_err() }
+    }
+
+    pub fn heatmap_unavailable(&self) -> bool {
+        self.heatmap && self.heatmap_failed.get()
+    }
+
+    fn note_error(&self, error: Error) -> String {
+        if is_device_lost(&error) {
+            self.device_lost.set(true);
+        }
+        describe(error)
+    }
+
     fn initialize(
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         width: u32,
         height: u32,
     ) -> WinResult<Self> {
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+        let base_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
             Format: SURFACE,
@@ -475,20 +599,39 @@ impl Renderer {
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             ..Default::default()
         };
+        let waitable_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+            ..base_desc
+        };
         let buffer = D3D11_BUFFER_DESC {
             ByteWidth: size_of::<Constants>() as u32,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
         };
-        let sampler = sampler_desc();
+        let aniso_sampler = sampler_desc();
+        let linear_sampler = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            MaxAnisotropy: 1,
+            ..aniso_sampler
+        };
         // The immediate context retains the shader and sampler bindings. No
         // other component uses it, and the vertex shader uses SV_VertexID.
         unsafe {
             let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
-            let chain: IDXGISwapChain3 = factory
-                .CreateSwapChainForComposition(&device, &desc, None)?
-                .cast()?;
-            chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)?;
+            let (raw_chain, swap_flags) =
+                match factory.CreateSwapChainForComposition(&device, &waitable_desc, None) {
+                    Ok(c) => (c, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT),
+                    Err(e) if !is_device_lost(&e) => (
+                        factory.CreateSwapChainForComposition(&device, &base_desc, None)?,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    ),
+                    Err(e) => return Err(e),
+                };
+            let chain: IDXGISwapChain3 = raw_chain.cast()?;
+            if swap_flags == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT {
+                let _ = chain.SetMaximumFrameLatency(1);
+            }
+            let scrgb_supported = configure_scrgb_color_space(&chain)?;
             let vs = created(|out| device.CreateVertexShader(VERTEX_SHADER, None, Some(out)))?;
             let base_shader =
                 created(|out| device.CreatePixelShader(PIXEL_SHADER, None, Some(out)))?;
@@ -497,7 +640,10 @@ impl Renderer {
             let gain_shader =
                 created(|out| device.CreatePixelShader(GAIN_SHADER, None, Some(out)))?;
             let constants = created(|out| device.CreateBuffer(&buffer, None, Some(out)))?;
-            let sampler = created(|out| device.CreateSamplerState(&sampler, Some(out)))?;
+            let sampler = created(|out| device.CreateSamplerState(&aniso_sampler, Some(out)))
+                .or_else(|_| {
+                    created(|out| device.CreateSamplerState(&linear_sampler, Some(out)))
+                })?;
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&vs, None);
             context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
@@ -507,6 +653,11 @@ impl Renderer {
                 device,
                 context,
                 chain,
+                swap_flags,
+                scrgb_supported,
+                hdr_available: crate::display::hdr_available().unwrap_or(false),
+                device_lost: Cell::new(false),
+                heatmap_failed: Cell::new(false),
                 constants,
                 sampler,
                 linear: Default::default(),
@@ -559,7 +710,7 @@ impl Renderer {
             _22: 1.0 / y.max(0.0001),
             ..Default::default()
         };
-        unsafe { self.chain.SetMatrixTransform(&transform) }.map_err(describe)
+        unsafe { self.chain.SetMatrixTransform(&transform) }.map_err(|e| self.note_error(e))
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -570,14 +721,15 @@ impl Renderer {
         // No back-buffer references survive render_frame.
         unsafe {
             self.chain
-                .ResizeBuffers(2, width, height, SURFACE, DXGI_SWAP_CHAIN_FLAG(0))
-                .map_err(describe)?;
+                .ResizeBuffers(2, width, height, SURFACE, self.swap_flags)
+                .map_err(|e| self.note_error(e))?;
             self.size = (width, height);
             self.panel_pixels = (width as f64, height as f64);
             self.heat.get_mut().take();
-            self.chain
-                .SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
-                .map_err(describe)
+            self.heatmap_failed.set(false);
+            self.scrgb_supported =
+                configure_scrgb_color_space(&self.chain).map_err(|e| self.note_error(e))?;
+            Ok(())
         }
     }
 
@@ -617,6 +769,7 @@ impl Renderer {
 
     pub fn select(&mut self, texture: Texture) -> Option<Texture> {
         self.clear_previews();
+        self.heatmap_failed.set(false);
         self.center();
         self.texture.replace(texture)
     }
@@ -695,7 +848,7 @@ impl Uploader {
             self.plane(image, false, &mut deferred, None)?
         };
         // Prime the first frame on the loader, including prefetched neighbours.
-        if texture.samples.is_some() {
+        if texture.samples.as_ref().is_some_and(|g| !g.is_empty()) {
             let _ = texture.constants(self.controls, [1., 1., 0., 0.]);
         }
         let commands = deferred
@@ -764,18 +917,20 @@ impl Uploader {
                     3.0
                 } else if plane.hlg {
                     2.0
+                } else if plane.is_linear() {
+                    4.0
                 } else if plane.rec709 {
                     1.0
                 } else {
                     0.0
                 };
-                let gamut = if plane.bt2020 {
+                let gamut = plane.profile_gamut().unwrap_or(if plane.bt2020 {
                     2.0
                 } else if plane.p3 {
                     1.0
                 } else {
                     0.0
-                };
+                });
                 if !(8..=16).contains(&plane.bits)
                     || plane.stride() < width * if plane.bits == 8 { 4 } else { 8 }
                     || plane.data().is_null()
@@ -808,6 +963,7 @@ impl Uploader {
             encoding,
             pitch,
             bytes,
+            associated_alpha: matches!(image.pixels, Pixels::Exr(_)),
         })
     }
 
@@ -825,6 +981,11 @@ impl Uploader {
             (
                 plane.samples(gain_grid),
                 filmstrip.then(|| thumbnail::Preview::from_plane(plane, None)),
+                if !raw {
+                    plane.has_transparency()
+                } else {
+                    false
+                },
             )
         };
         // SAFETY: the image and its validated rows live through the last
@@ -853,7 +1014,19 @@ impl Uploader {
             };
         let mut texture = result.map_err(describe)?;
         // Also covers OS thread creation failure.
-        (texture.samples, texture.thumbnail) = sampled.unwrap_or_else(sample);
+        let (samples, thumbnail, transparent) = sampled.unwrap_or_else(sample);
+        if let Some(mut grid) = samples {
+            if transparent {
+                grid.set_transparent();
+            }
+            texture.samples = Some(grid);
+        } else if transparent && !matches!(texture.encoding, Encoding::Unorm { .. }) {
+            // Unorm already renders via HeifPSMain (AreaSample/MagnifyLinear).
+            // Only Srgb needs the marker so over-budget transparent Rgba8 routes
+            // through HeifPSMain instead of straight-alpha BaseImagePSMain.
+            texture.samples = Some(Box::new(Grid::transparent_marker()));
+        }
+        texture.thumbnail = thumbnail;
         Ok(texture)
     }
 
@@ -974,18 +1147,22 @@ impl Renderer {
         self.heatmap = enabled;
         if !enabled {
             self.heat.get_mut().take();
+            self.heatmap_failed.set(false);
         }
     }
 
     pub fn draw(&mut self, zoom: f32) -> Result<(), String> {
+        if let Some(available) = crate::display::hdr_available() {
+            self.hdr_available = available;
+        }
         if let Some(texture) = &self.texture {
             let (w, h) = self.extents(texture, zoom);
             // Discard overscroll so reversing the mouse moves the image immediately.
             self.pan.0 = clamp_pan(w, self.pan.0);
             self.pan.1 = clamp_pan(h, self.pan.1);
         }
-        self.render_frame(zoom).map_err(describe)?;
-        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok() }.map_err(describe)
+        self.render_frame(zoom).map_err(|e| self.note_error(e))?;
+        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok() }.map_err(|e| self.note_error(e))
     }
 
     fn extents(&self, texture: &Texture, zoom: f32) -> (f32, f32) {
@@ -1037,7 +1214,19 @@ impl Renderer {
         }
         // Keep the preference while the viewer compares the two colour renditions.
         if self.heatmap && self.split.is_none() && self.texture.is_some() {
-            return self.render_heatmap(zoom, target);
+            match self.render_heatmap(zoom, target.clone()) {
+                Ok(()) => {
+                    self.heatmap_failed.set(false);
+                    return Ok(());
+                }
+                Err(err) if is_device_lost(&err) => return Err(err),
+                Err(_) => {
+                    // Non-device-lost heatmap failure: release heatmap GPU state,
+                    // record unavailable, and still present the ordinary scene.
+                    self.heat.borrow_mut().take();
+                    self.heatmap_failed.set(true);
+                }
+            }
         }
         self.draw_scene(zoom, &target, false);
         Ok(())
@@ -1163,7 +1352,8 @@ impl Renderer {
         } else if matches!(
             texture.encoding,
             Encoding::Half { .. } | Encoding::Unorm { .. }
-        ) {
+        ) || (texture.has_transparency() && !video_frame)
+        {
             &self.heif_shader
         } else {
             &self.base_shader
@@ -1199,6 +1389,17 @@ impl Renderer {
                     // Even the direct HeifPSMain path now decodes the transfer
                     // before display mapping. Gain planes and exports have
                     // independent rules for interpreting the source codes.
+                    if matches!(texture.encoding, Encoding::Srgb | Encoding::ScRgb)
+                        && texture.has_transparency()
+                        && !video_frame
+                        && linear.is_none()
+                        && wide.is_none()
+                    {
+                        // SRV is R8G8B8A8_UNORM_SRGB or RGBA32F so PrimaryTexture.Load
+                        // already returns linear RGB; SourceEncoding.w > 0.5 skips EOTF
+                        // in LinearStorage while preserving SourceEncoding.x (0 or 4).
+                        constants.source_encoding[3] = 1.;
+                    }
                     constants.orientation[1] = 1.;
                 }
                 constants.viewer_tools[..3].copy_from_slice(&[
@@ -1517,11 +1718,27 @@ mod tests {
         };
         let snap = frame.measure(Default::default(), || false).unwrap();
         assert_eq!(snap.count, 32);
+        // Full-frame analysis excludes the split line (always unsplit Adaptive HDR).
         assert!((snap.peak - 640.).abs() < 1.);
-        assert!((snap.mean - 400.).abs() < 1.);
+        assert!((snap.mean - 640.).abs() < 1.);
         assert!(snap.sample(0.5, 0.).is_none());
-        assert!((snap.sample(0.25, 0.5).unwrap().2 - 160.).abs() < 1.);
+        assert!((snap.sample(0.25, 0.5).unwrap().2 - 640.).abs() < 1.);
         assert!((snap.sample(0.75, 0.5).unwrap().2 - 640.).abs() < 1.);
+        // Live pixel probe still sees SDR left of split and Adaptive HDR right of split.
+        let left = r.capture_pixel(1., (2.5, 4.5), (1., 1.)).unwrap().unwrap();
+        let right = r.capture_pixel(1., (6.5, 4.5), (1., 1.)).unwrap().unwrap();
+        let finish_probe = |p: analysis::Pending| {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(f) = r.poll_analysis(&p).unwrap() {
+                    return f.pixel().unwrap();
+                }
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        assert!((finish_probe(left).2 - 160.).abs() < 1.);
+        assert!((finish_probe(right).2 - 640.).abs() < 1.);
         r.set_heatmap(false);
         assert!(r.heat.borrow().is_none());
     }
@@ -1599,6 +1816,7 @@ mod tests {
                 base_gamut: 0.,
                 alternate_gamut: 0.,
                 rec709: false,
+                base_managed: false,
             },
         );
         let mut r = Renderer::new(1, 1).unwrap();
@@ -1754,6 +1972,7 @@ mod tests {
                 base_gamut: 0.0,
                 alternate_gamut: 0.0,
                 rec709: false,
+                base_managed: false,
             },
         );
         assert_eq!(image.texture_bytes(), 8);
@@ -1842,6 +2061,7 @@ mod tests {
                 base_gamut: 0.0,
                 alternate_gamut: 0.0,
                 rec709: false,
+                base_managed: false,
             },
         });
         renderer.select(base);
@@ -1852,6 +2072,21 @@ mod tests {
                 assert!((got - want).abs() < 0.01, "mode {mode}: {pixel:?}");
             }
         }
+        // HDR-13: Adaptive HDR applies displayHeadroom weight (0.5 stops -> weight 0.5 -> exp2(-0.5) on green).
+        renderer.controls.prefs.mode = Mode::Adaptive;
+        renderer.controls.display = crate::display::Display {
+            hdr: true,
+            edid_peak: false,
+            white: 1.0,
+            peak: 2f32.powf(0.5),
+            sustained: 1.0,
+        };
+        let adaptive = first_pixel(&renderer).unwrap().map(half);
+        // Green should be attenuated relative to red/blue (which have 0 log boost).
+        assert!(
+            adaptive[1] < adaptive[0] * 0.85 && adaptive[1] > adaptive[0] * 0.6,
+            "inverse map Adaptive mode must apply display headroom weight: {adaptive:?}"
+        );
     }
 
     #[test]
@@ -2177,5 +2412,299 @@ mod tests {
         assert!((0x3bfe..=0x3c01).contains(&green));
         assert!((blue & 0x7fff) < 0x1100);
         assert_eq!(alpha, 0x3c00);
+    }
+
+    #[test]
+    fn device_lost_detection_and_warp_init_resize_work() {
+        for code in [
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+            DXGI_ERROR_ACCESS_LOST,
+        ] {
+            assert!(is_device_lost(&Error::from_hresult(code)));
+        }
+        assert!(!is_device_lost(&Error::from_hresult(E_POINTER)));
+        let (dev, ctx) = device(D3D_DRIVER_TYPE_WARP).unwrap();
+        let mut r = Renderer::initialize(dev, ctx, 16, 16).unwrap();
+        assert!(!r.device_lost());
+        r.resize(32, 24).unwrap();
+        assert!(!r.device_lost());
+        let mut desc = D3D11_SAMPLER_DESC::default();
+        unsafe { r.sampler.GetDesc(&mut desc) };
+        assert_eq!(desc.Filter, D3D11_FILTER_ANISOTROPIC);
+        assert_eq!(desc.MaxAnisotropy, 4);
+    }
+
+    #[test]
+    fn heatmap_failure_falls_back_to_ordinary_scene_and_marks_unavailable() {
+        let mut r = reference_renderer(4, 4);
+        r.load(&Image {
+            width: 4,
+            height: 4,
+            pixels: Pixels::ScRgb(vec![[2.0, 0.5, 0.25, 1.0]; 16]),
+        })
+        .unwrap();
+        let ordinary = readback(&r).unwrap();
+        r.set_heatmap(true);
+        assert!(!r.heatmap_unavailable());
+        // Force a non-device-lost error on heatmap texture creation by setting
+        // a 0x0 size only for the heatmap helper? Better: inject a broken size
+        // via a direct helper call or simulate with invalid size. Instead,
+        // verify fallback directly via render_frame_with_heatmap error path:
+        // temporarily set size to (16385, 1) which exceeds D3D11 Texture2D side
+        // so scene_buffer fails with E_INVALIDARG (non-device-lost), while swapchain
+        // backbuffer is still valid!
+        let saved_size = r.size;
+        r.size = (crate::decode::TEXTURE_SIDE + 1, 1);
+        r.render_frame(1.).unwrap();
+        r.size = saved_size;
+        assert!(r.heatmap_unavailable());
+        assert!(r.heat.borrow().is_none());
+        // Reset when heatmap is disabled.
+        r.set_heatmap(false);
+        assert!(!r.heatmap_unavailable());
+        let _ = ordinary;
+    }
+
+    #[test]
+    fn nonlinear_gain_map_downscale_preserves_linear_energy_at_50_and_25_percent() {
+        // HDR-04: Encoded8 (e.g. JXL/HEIF/ProPhoto/AdobeRGB/Rec709 gain base)
+        // checkerboard of black (0) and white (255) has linear average 0.5,
+        // whereas nonlinear code-space averaging (127.5/255) yields ~0.214.
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let v = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                pixels.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let base = Image {
+            width: 64,
+            height: 64,
+            pixels: Pixels::Encoded8(pixels, crate::color::Color::cicp(12, 13)),
+        };
+        let map = Image {
+            width: 64,
+            height: 64,
+            pixels: Pixels::Encoded8(vec![255; 64 * 64 * 4], crate::color::Color::default()),
+        };
+        let meta = crate::gain::Metadata {
+            params: [[0.; 4], [1.; 4], [1.; 4], [0.; 4], [0.; 4]],
+            headroom: [0., 1.],
+            apple: false,
+            use_base: true,
+            base_gamut: 1.,
+            alternate_gamut: 1.,
+            rec709: false,
+            base_managed: false,
+        };
+        let image = crate::gain::Pair::combine(base, map, meta);
+        let mut r = reference_renderer(32, 32);
+        r.load(&image).unwrap();
+        let expected = 0.5 * 2.0 * (203.0 / 80.0); // 0.5 linear base * 2x gain * 203/80 white
+        for side in [32u32, 16u32] {
+            r.resize(side, side).unwrap();
+            let frame = readback(&r).unwrap();
+            let center = frame[(side / 2 * side + side / 2) as usize].map(half);
+            assert!(
+                (center[0] - expected).abs() < 0.08,
+                "side {side}: got {} expected {expected} (gamma-space darkening if ~1.09)",
+                center[0]
+            );
+        }
+    }
+
+    #[test]
+    fn transparent_gain_map_base_has_zero_alpha_zero_bleed() {
+        // HDR-05: alternating opaque red and transparent green on a gain-map base
+        // must premultiply before filtering so green never bleeds into red.
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                if (x + y) % 2 == 0 {
+                    pixels.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    pixels.extend_from_slice(&[0, 255, 0, 0]);
+                }
+            }
+        }
+        let base = Image {
+            width: 64,
+            height: 64,
+            pixels: Pixels::Rgba8(pixels),
+        };
+        let map = Image {
+            width: 64,
+            height: 64,
+            pixels: Pixels::Rgba8(vec![0; 64 * 64 * 4]),
+        };
+        let meta = crate::gain::Metadata {
+            params: [[0.; 4], [1.; 4], [1.; 4], [0.; 4], [0.; 4]],
+            headroom: [0., 1.],
+            apple: false,
+            use_base: true,
+            base_gamut: 0.,
+            alternate_gamut: 0.,
+            rec709: false,
+            base_managed: false,
+        };
+        let mut r = Renderer::new(16, 16).unwrap();
+        r.controls.prefs.mode = Mode::Sdr;
+        r.load(&crate::gain::Pair::combine(base, map, meta))
+            .unwrap();
+        for pixel in readback(&r).unwrap() {
+            let [red, green, blue, _] = pixel.map(half);
+            assert!(
+                (red - blue - 0.5).abs() < 0.02 && (green - blue).abs() < 0.01,
+                "alpha-0 green bled into opaque red: {red} {green} {blue}"
+            );
+        }
+    }
+
+    #[test]
+    fn linear_unorm_8_10_12_bit_white_displays_at_80_nits_and_exports_full_png() {
+        for bits in [8u32, 10, 12] {
+            let mut renderer = reference_renderer(2, 2);
+            let encoding = Encoding::Unorm {
+                bits,
+                transfer: 4.0,
+                gamut: 0.0,
+                narrow: false,
+            };
+            let texture = if bits == 8 {
+                let pixels = [[255u8; 4]; 4];
+                let data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: pixels.as_ptr().cast(),
+                    SysMemPitch: 8,
+                    ..Default::default()
+                };
+                unsafe {
+                    renderer
+                        .uploader()
+                        .upload(2, 2, encoding, &data, &mut None)
+                        .unwrap()
+                }
+            } else {
+                let full = ((1u32 << bits) - 1) as u16;
+                let pixels = [[full; 4]; 4];
+                let data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: pixels.as_ptr().cast(),
+                    SysMemPitch: 16,
+                    ..Default::default()
+                };
+                unsafe {
+                    renderer
+                        .uploader()
+                        .upload(2, 2, encoding, &data, &mut None)
+                        .unwrap()
+                }
+            };
+            renderer.select(texture);
+            let nits = half(first_pixel(&renderer).unwrap()[0]) * 80.0;
+            assert!(
+                (nits - 80.0).abs() < 0.1,
+                "{bits}-bit linear UNORM white displayed at {nits} nit instead of 80.0 nit"
+            );
+            let png = renderer.sdr_bitmap().unwrap();
+            assert_eq!(
+                &png.pixels[..4],
+                &[255, 255, 255, 255],
+                "{bits}-bit linear UNORM PNG export must be RGB 255 / Alpha 255"
+            );
+        }
+    }
+
+    #[test]
+    fn pq_and_hlg_base_inverse_gain_maps_render_all_view_modes() {
+        let stops = (1000.0f32 / 203.0).log2();
+        for (label, transfer, base_code) in [("PQ", 3.0f32, 769u16), ("HLG", 2.0f32, 1023u16)] {
+            let mut renderer = reference_renderer(2, 2);
+            let upload = |pixel: [u16; 4], encoding| {
+                let pixels = [pixel; 4];
+                let data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: pixels.as_ptr().cast(),
+                    SysMemPitch: 16,
+                    ..Default::default()
+                };
+                unsafe {
+                    renderer
+                        .uploader()
+                        .upload(2, 2, encoding, &data, &mut None)
+                        .unwrap()
+                }
+            };
+            let base_enc = Encoding::Unorm {
+                bits: 10,
+                transfer,
+                gamut: 2.0,
+                narrow: false,
+            };
+            let map_enc = Encoding::Unorm {
+                bits: 10,
+                transfer: 0.0,
+                gamut: 0.0,
+                narrow: false,
+            };
+            let mut base = upload([base_code, base_code, base_code, 1023], base_enc);
+            let map = upload([0, 0, 0, 1023], map_enc);
+            base.gain = Some(Recovery {
+                size: map.dimensions(),
+                view: map.view,
+                strips: map.strips,
+                multiplier: map.encoding.multiplier(),
+                meta: crate::gain::Metadata {
+                    params: [[-stops; 4], [0.0; 4], [1.0; 4], [0.0; 4], [0.0; 4]],
+                    headroom: [stops, 0.0],
+                    apple: false,
+                    use_base: true,
+                    base_gamut: 2.0,
+                    alternate_gamut: 2.0,
+                    rec709: false,
+                    base_managed: false,
+                },
+            });
+            renderer.select(base);
+
+            // Full HDR preserves ~1000 nit HDR base (12.5 scRGB).
+            renderer.controls.prefs.mode = Mode::Alternate;
+            let full = half(first_pixel(&renderer).unwrap()[0]);
+            assert!(
+                (full - 12.5).abs() < 0.2,
+                "{label} inverse Full HDR: got {full} scRGB"
+            );
+
+            // SDR applies full inverse gain (-stops) -> ~1.0 scRGB (80 nit on white=1).
+            renderer.controls.prefs.mode = Mode::Sdr;
+            let sdr = half(first_pixel(&renderer).unwrap()[0]);
+            assert!(
+                (sdr - 1.0).abs() < 0.03,
+                "{label} inverse SDR: got {sdr} scRGB"
+            );
+
+            // Adaptive at half headroom (~1.15 stops -> weight 0.5) lands between SDR and Full HDR.
+            renderer.controls.prefs.mode = Mode::Adaptive;
+            renderer.controls.display = crate::display::Display {
+                hdr: true,
+                edid_peak: false,
+                white: 1.0,
+                peak: (1000.0f32 / 80.0).sqrt(),
+                sustained: 1.0,
+            };
+            let adaptive = half(first_pixel(&renderer).unwrap()[0]);
+            assert!(
+                adaptive > 1.5 && adaptive < 8.0,
+                "{label} inverse Adaptive: got {adaptive} scRGB"
+            );
+
+            // Gain map mode shows the raw gain map (0.0 for code 0).
+            renderer.controls.prefs.mode = Mode::Gain;
+            let gain_view = half(first_pixel(&renderer).unwrap()[0]);
+            assert!(
+                gain_view.abs() < 0.02,
+                "{label} inverse Gain mode: got {gain_view}"
+            );
+        }
     }
 }

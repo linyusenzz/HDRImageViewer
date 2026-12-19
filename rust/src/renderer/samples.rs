@@ -6,11 +6,26 @@ use std::{cell::RefCell, sync::OnceLock};
 
 type Rgb = [f32; 3];
 
+enum GainSamples {
+    Raw(Vec<Rgb>),
+    Byte {
+        codes: Vec<[u8; 3]>,
+        curves: Box<[Rgb; 256]>,
+    },
+}
+
+impl Default for GainSamples {
+    fn default() -> Self {
+        Self::Raw(Vec::new())
+    }
+}
+
 pub(super) struct Grid {
     size: (usize, usize),
     primary: Vec<Rgb>,
-    map: Vec<Rgb>,
+    map: GainSamples,
     measured: RefCell<Option<Measurements>>,
+    transparent: bool,
 }
 
 struct Measurements {
@@ -102,12 +117,41 @@ pub(super) fn half(bits: u16) -> f32 {
     let mantissa = u32::from(bits & 1023);
     match exponent {
         0 => f32::from_bits(sign | (127 << 23)) * mantissa as f32 / 16777216.,
+        31 if mantissa == 0 => {
+            if sign != 0 {
+                -65504.0
+            } else {
+                65504.0
+            }
+        }
         31 => f32::NAN,
         _ => f32::from_bits(sign | ((u32::from(exponent) + 112) << 23) | (mantissa << 13)),
     }
 }
 
 impl Grid {
+    pub(super) fn transparent_marker() -> Self {
+        Self {
+            size: (0, 0),
+            primary: Vec::new(),
+            map: GainSamples::default(),
+            measured: RefCell::default(),
+            transparent: true,
+        }
+    }
+
+    pub(super) fn set_transparent(&mut self) {
+        self.transparent = true;
+    }
+
+    pub(super) fn has_transparency(&self) -> bool {
+        self.transparent
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.primary.is_empty()
+    }
+
     /// Safety: data describes the validated plane passed to CreateTexture2D.
     /// Read exactly three channels from each sampled pixel, respecting row padding.
     pub(super) unsafe fn capture(
@@ -195,8 +239,9 @@ impl Grid {
         let mut grid = Self {
             size,
             primary,
-            map: Vec::new(),
+            map: GainSamples::default(),
             measured: RefCell::default(),
+            transparent: false,
         };
         if gain_grid.is_none() && codes.is_none() {
             grid.decode(encoding, None);
@@ -207,9 +252,37 @@ impl Grid {
     pub(super) fn decode(&mut self, encoding: Encoding, gain: Option<(Metadata, Encoding, Grid)>) {
         if let Some((meta, aux_encoding, aux)) = gain {
             debug_assert_eq!(self.size, aux.size);
-            self.map = aux.primary;
-            let decode_base = |v: f32| match encoding {
+            let narrow = encoding.narrow_scale();
+            let pq_lut = matches!(encoding, Encoding::Unorm { transfer: 3., .. }).then(pq_table);
+            let hlg_weights = match meta.base_gamut as u8 {
+                0 => BT709,
+                1 => [0.228975, 0.691739, 0.079287],
+                _ => [0.2627, 0.678, 0.0593],
+            };
+            let decode_base_channel = |v: f32| match encoding {
                 Encoding::Srgb => srgb(v),
+                Encoding::Half { white, .. } => v * white * (80. / 203.),
+                Encoding::ScRgb => v,
+                Encoding::Unorm { transfer: 3., .. } => {
+                    let code = if narrow != 0. {
+                        (v * narrow - 16.) / 219.
+                    } else {
+                        v
+                    };
+                    let scrgb = if narrow != 0. {
+                        pq(code.abs()).copysign(code)
+                    } else {
+                        interpolate_pq(pq_lut.unwrap(), code)
+                    };
+                    scrgb * (80. / 203.)
+                }
+                Encoding::Unorm { transfer, .. } if transfer >= 4. => {
+                    if narrow != 0. {
+                        (v * narrow - 16.) / 219.
+                    } else {
+                        v
+                    }
+                }
                 Encoding::Unorm { .. } if meta.base_gamut > 3.5 => v.powf(563. / 256.),
                 Encoding::Unorm { .. } if meta.base_gamut > 2.5 => {
                     if v < 0.03125 {
@@ -234,29 +307,55 @@ impl Grid {
             // capture() stores byte codes divided by 255. For a large grid,
             // evaluate each curve once per distinct input instead of per sample.
             // The base and auxiliary can have different bit depths.
+            let is_hlg_base = matches!(encoding, Encoding::Unorm { transfer: 2., .. });
             let use_table = |e: Encoding| e.bytes_per_pixel() == 4 && self.primary.len() >= 512;
-            let primary: Option<[f32; 256]> =
-                use_table(encoding).then(|| std::array::from_fn(|v| decode_base(v as f32 / 255.)));
-            let gains: Option<[Rgb; 256]> = use_table(aux_encoding).then(|| {
-                std::array::from_fn(|v| std::array::from_fn(|i| decode_gain(v as f32 / 255., i)))
-            });
-            let index = |v: f32| (v * 255. + 0.5) as usize;
-            for (base, map) in self.primary.iter_mut().zip(&mut self.map) {
-                *base = match &primary {
-                    Some(table) => base.map(|v| table[index(v)]),
-                    None => base.map(decode_base),
+            let primary: Option<[f32; 256]> = (!is_hlg_base && use_table(encoding))
+                .then(|| std::array::from_fn(|v| decode_base_channel(v as f32 / 255.)));
+            let index = |v: f32| (v * 255. + 0.5) as u8;
+            // Store exact byte indices instead of expanding a log gain for
+            // each sample. A new display weight needs only 256 exp2 calls
+            // per channel, even when the viewer moves between displays.
+            let mut map = aux.primary;
+            self.map = if use_table(aux_encoding) {
+                let curves = Box::new(std::array::from_fn(|v| {
+                    std::array::from_fn(|i| decode_gain(v as f32 / 255., i))
+                }));
+                GainSamples::Byte {
+                    codes: map.iter().map(|pixel| pixel.map(index)).collect(),
+                    curves,
+                }
+            } else {
+                for pixel in &mut map {
+                    *pixel = std::array::from_fn(|i| decode_gain(pixel[i], i));
+                }
+                GainSamples::Raw(map)
+            };
+            for base in &mut self.primary {
+                *base = if is_hlg_base {
+                    let scene = base.map(|v| {
+                        let code = if narrow != 0. {
+                            (v * narrow - 16.) / 219.
+                        } else {
+                            v
+                        };
+                        hlg(code.max(0.))
+                    });
+                    let luma = dot(scene, hlg_weights).max(1e-6);
+                    let factor = luma.powf(0.2) * (1000. / 203.);
+                    scene.map(|v| v * factor)
+                } else {
+                    match &primary {
+                        Some(table) => base.map(|v| table[index(v) as usize]),
+                        None => base.map(decode_base_channel),
+                    }
                 };
-                if !meta.use_base && !meta.apple && meta.headroom[0] <= meta.headroom[1] {
+                if !meta.use_base && !meta.apple {
                     *base = convert(
                         convert(*base, meta.base_gamut, false),
                         meta.alternate_gamut,
                         true,
                     );
                 }
-                *map = match &gains {
-                    Some(table) => std::array::from_fn(|i| table[index(map[i])][i]),
-                    None => std::array::from_fn(|i| decode_gain(map[i], i)),
-                };
             }
         } else if let Encoding::Unorm { transfer, .. } = encoding {
             let scale = encoding.narrow_scale();
@@ -295,6 +394,13 @@ impl Grid {
         clip: bool,
         viewport: Option<[f32; 4]>,
     ) -> Stats {
+        if self.primary.is_empty() {
+            return Stats {
+                peak: 0.,
+                percentile: 0.,
+                average: 0.,
+            };
+        }
         // parameter is either gain weight, HLG target peak, or zero for
         // display-independent linear/PQ. Reference white is applied afterwards.
         let mut cached = self.measured.borrow_mut();
@@ -316,9 +422,35 @@ impl Grid {
                 Some(m) if m.apple => m.params[1][0].max(1.).powf(parameter) - 1.,
                 _ => parameter,
             };
+            let factors = |boost: Rgb, m: Metadata| {
+                if m.apple {
+                    boost.map(|v| 1. + weight * v)
+                } else {
+                    boost.map(|v| (v * weight).exp2())
+                }
+            };
+            let lookup = match (&self.map, meta) {
+                (GainSamples::Byte { codes, curves }, Some(m)) => {
+                    Some((codes, curves.map(|v| factors(v, m))))
+                }
+                _ => None,
+            };
             for (i, &base) in self.primary.iter().enumerate() {
                 let mut rgb = if let Some(m) = meta {
-                    reconstruct(base, self.map[i], m, weight)
+                    let scale = if let Some((codes, table)) = &lookup {
+                        let [r, g, b] = codes[i];
+                        [
+                            table[r as usize][0],
+                            table[g as usize][1],
+                            table[b as usize][2],
+                        ]
+                    } else {
+                        let GainSamples::Raw(values) = &self.map else {
+                            unreachable!()
+                        };
+                        factors(values[i], m)
+                    };
+                    reconstruct(base, scale, m)
                 } else {
                     let value = if parameter > 0. {
                         let scale = dot(base, weights).max(1e-6).powf(gamma - 1.) * parameter;
@@ -396,19 +528,16 @@ fn dot([r, g, b]: Rgb, w: Rgb) -> f32 {
     r * w[0] + g * w[1] + b * w[2]
 }
 
-fn reconstruct(base: Rgb, boost: Rgb, m: Metadata, weight: f32) -> Rgb {
-    if m.headroom[0] > m.headroom[1] {
-        return convert(base, m.base_gamut, false);
-    }
+fn reconstruct(base: Rgb, scale: Rgb, m: Metadata) -> Rgb {
     if m.apple {
         return convert(
-            std::array::from_fn(|i| base[i] * (1. + weight * boost[i])),
+            std::array::from_fn(|i| base[i] * scale[i]),
             m.base_gamut,
             false,
         );
     }
     let hdr = std::array::from_fn(|i| {
-        let value = (base[i] + m.params[3][i]) * (boost[i] * weight).exp2() - m.params[4][i];
+        let value = (base[i] + m.params[3][i]) * scale[i] - m.params[4][i];
         if m.use_base { value.max(0.) } else { value }
     });
     convert(
@@ -526,8 +655,9 @@ mod tests {
                     })
                 })
                 .collect(),
-            map: Vec::new(),
+            map: GainSamples::default(),
             measured: RefCell::default(),
+            transparent: false,
         };
         let encoding = |bits| Encoding::Unorm {
             bits,
@@ -551,7 +681,19 @@ mod tests {
                     let scalar = decode(256);
                     let fast = decode(512);
                     assert_eq!(&fast.primary[..256], scalar.primary);
-                    assert_eq!(&fast.map[..256], scalar.map);
+                    for weight in [0., 0.125, 0.45, 1.] {
+                        for clip in [false, true] {
+                            let stats = |g: &Grid| g.stats(Some(meta), gamut, weight, clip, None);
+                            let a = stats(&scalar);
+                            let b = stats(&fast);
+                            assert_eq!(a.peak, b.peak);
+                            assert_eq!(a.average, b.average);
+                            let samples = scalar.measured.borrow();
+                            let expected = &samples.as_ref().unwrap().luma;
+                            let expanded = fast.measured.borrow();
+                            assert_eq!(&expanded.as_ref().unwrap().luma[..256], expected);
+                        }
+                    }
                 }
             }
         }
@@ -681,8 +823,9 @@ mod tests {
         let mut grid = Grid {
             size: (3, 1),
             primary: vec![[0.; 3], [0.5080784; 3], [0.7518271; 3]],
-            map: Vec::new(),
+            map: GainSamples::default(),
             measured: RefCell::default(),
+            transparent: false,
         };
         grid.decode(
             Encoding::Unorm {
@@ -700,8 +843,9 @@ mod tests {
         let mut grid = Grid {
             size: (1, 1),
             primary: vec![[0.75; 3]],
-            map: Vec::new(),
+            map: GainSamples::default(),
             measured: RefCell::default(),
+            transparent: false,
         };
         grid.decode(
             Encoding::Unorm {
@@ -714,5 +858,138 @@ mod tests {
         );
         assert!((grid.stats(None, 2., 12.5, false, None).peak - 203. / 80.).abs() < 0.01);
         assert!(grid.stats(None, 2., 5., false, None).peak < 2.);
+    }
+
+    #[test]
+    fn half_decodes_infinities_distinct_from_nan_and_inverse_map_uses_weight() {
+        assert_eq!(half(0x7c00), 65504.0);
+        assert_eq!(half(0xfc00), -65504.0);
+        assert!(half(0x7e00).is_nan());
+        assert!(half(0xfe01).is_nan());
+
+        let meta = Metadata {
+            params: [[-1.0; 4], [0.0; 4], [1.0; 4], [0.0; 4], [0.0; 4]],
+            headroom: [1.0, 0.0],
+            apple: false,
+            use_base: true,
+            base_gamut: 0.0,
+            alternate_gamut: 0.0,
+            rec709: false,
+            base_managed: false,
+        };
+        let mut grid = Grid {
+            size: (1, 1),
+            primary: vec![[1.0; 3]],
+            map: GainSamples::default(),
+            measured: RefCell::default(),
+            transparent: false,
+        };
+        let aux = Grid {
+            size: (1, 1),
+            primary: vec![[0.0; 3]],
+            map: GainSamples::default(),
+            measured: RefCell::default(),
+            transparent: false,
+        };
+        let enc = Encoding::Unorm {
+            bits: 10,
+            transfer: 0.,
+            gamut: 0.,
+            narrow: false,
+        };
+        grid.decode(enc, Some((meta, enc, aux)));
+        // weight 0.0 -> HDR base (1.0), weight 0.5 -> exp2(-0.5), weight 1.0 -> 0.5
+        let full = grid.stats(Some(meta), 0., 0.0, false, None).peak;
+        let mid = grid.stats(Some(meta), 0., 0.5, false, None).peak;
+        let sdr = grid.stats(Some(meta), 0., 1.0, false, None).peak;
+        assert!((full - 1.0).abs() < 1e-5, "{full}");
+        assert!((mid - 2f32.powf(-0.5)).abs() < 1e-5, "{mid}");
+        assert!((sdr - 0.5).abs() < 1e-5, "{sdr}");
+    }
+
+    #[test]
+    fn pq_and_hlg_base_inverse_gain_maps_meter_in_iso_reference_units() {
+        let stops = (1000.0f32 / 203.0).log2();
+        let meta = Metadata {
+            params: [[-stops; 4], [0.0; 4], [1.0; 4], [0.0; 4], [0.0; 4]],
+            headroom: [stops, 0.0],
+            apple: false,
+            use_base: true,
+            base_gamut: 2.0,
+            alternate_gamut: 2.0,
+            rec709: false,
+            base_managed: false,
+        };
+        let aux_enc = Encoding::Unorm {
+            bits: 10,
+            transfer: 0.,
+            gamut: 0.,
+            narrow: false,
+        };
+        // 10-bit PQ code 769 / 1023 ~= 1000 nits -> 1000/203 ISO units at weight 0, 1.0 at weight 1.
+        let mut pq_grid = Grid {
+            size: (1, 1),
+            primary: vec![[769. / 1023.; 3]],
+            map: GainSamples::default(),
+            measured: RefCell::default(),
+            transparent: false,
+        };
+        let pq_aux = Grid {
+            size: (1, 1),
+            primary: vec![[0.0; 3]],
+            map: GainSamples::default(),
+            measured: RefCell::default(),
+            transparent: false,
+        };
+        pq_grid.decode(
+            Encoding::Unorm {
+                bits: 10,
+                transfer: 3.,
+                gamut: 2.,
+                narrow: false,
+            },
+            Some((meta, aux_enc, pq_aux)),
+        );
+        let pq_full = pq_grid.stats(Some(meta), 2., 0.0, false, None).peak;
+        let pq_mid = pq_grid.stats(Some(meta), 2., 0.5, false, None).peak;
+        let pq_sdr = pq_grid.stats(Some(meta), 2., 1.0, false, None).peak;
+        assert!((pq_full - 1000. / 203.).abs() < 0.05, "pq_full={pq_full}");
+        assert!(
+            (pq_mid - (1000. / 203.0f32).sqrt()).abs() < 0.05,
+            "pq_mid={pq_mid}"
+        );
+        assert!((pq_sdr - 1.0).abs() < 0.02, "pq_sdr={pq_sdr}");
+
+        // 10-bit HLG peak 1.0 -> 1000/203 ISO units at weight 0, 1.0 at weight 1.
+        let mut hlg_grid = Grid {
+            size: (1, 1),
+            primary: vec![[1.0; 3]],
+            map: GainSamples::default(),
+            measured: RefCell::default(),
+            transparent: false,
+        };
+        let hlg_aux = Grid {
+            size: (1, 1),
+            primary: vec![[0.0; 3]],
+            map: GainSamples::default(),
+            measured: RefCell::default(),
+            transparent: false,
+        };
+        hlg_grid.decode(
+            Encoding::Unorm {
+                bits: 10,
+                transfer: 2.,
+                gamut: 2.,
+                narrow: false,
+            },
+            Some((meta, aux_enc, hlg_aux)),
+        );
+        let hlg_full = hlg_grid.stats(Some(meta), 2., 0.0, false, None).peak;
+        let hlg_sdr = hlg_grid.stats(Some(meta), 2., 1.0, false, None).peak;
+        assert!(
+            (hlg_full - 1000. / 203.).abs() < 0.05,
+            "hlg_full={hlg_full}"
+        );
+        assert!((hlg_sdr - 1.0).abs() < 0.02, "hlg_sdr={hlg_sdr}");
     }
 }

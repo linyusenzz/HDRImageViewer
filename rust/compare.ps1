@@ -1,12 +1,14 @@
 # -Images compares full-resolution decode and texture submission time.
 # -Integration compares FP16 output, with no timing or desktop presentation.
 # -GainImage compares all four modes of one gain-map photo at its native size.
+# -HeifProfiles compares generated ICC-only AVIF and HEIC stills.
 # -ClipboardImages compares unpublished SDR bitmap streams. The clipboard stays untouched.
 [CmdletBinding(DefaultParameterSetName='Timing')]
 param(
     [Parameter(Mandatory, ParameterSetName='Timing')][string[]]$Images,
     [Parameter(Mandatory, ParameterSetName='Frames')][string]$Integration,
     [Parameter(Mandatory, ParameterSetName='Photo')][string]$GainImage,
+    [Parameter(Mandatory, ParameterSetName='Profiles')][switch]$HeifProfiles,
     [Parameter(Mandatory, ParameterSetName='Clipboard')][string[]]$ClipboardImages,
     [string]$Portable = (Join-Path $PSScriptRoot '..\artifacts\HdrImageViewer-1.0.50-win-x64-portable.zip'),
     [string]$Toolchain = '1.100.1',
@@ -42,7 +44,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Clipboard') {
     $bench = Join-Path $stage 'ClipboardReference.dll'
     $source = Join-Path $PSScriptRoot 'bench\ClipboardReference.cs.txt'
     $refs += @("/r:$stage\WinRT.Runtime.dll","/r:$stage\Microsoft.Windows.SDK.NET.dll")
-} elseif ($PSCmdlet.ParameterSetName -in 'Frames','Photo') {
+} elseif ($PSCmdlet.ParameterSetName -in 'Frames','Photo','Profiles') {
     $bench = Join-Path $stage 'HdrImageViewer.IntegrationTests.dll'
     $source = Join-Path $PSScriptRoot 'bench\PreviewReference.cs.txt'
 } else {
@@ -80,12 +82,17 @@ if ($PSCmdlet.ParameterSetName -eq 'Clipboard') {
         $env:HDR_VIEWER_CLIPBOARD_CASES = $old
     }
 }
-if ($PSCmdlet.ParameterSetName -in 'Frames','Photo') {
+if ($PSCmdlet.ParameterSetName -in 'Frames','Photo','Profiles') {
     $dir = New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\frames-' + [guid]::NewGuid().ToString('N')))
     $generated = New-Item -ItemType Directory -Path (Join-Path $dir 'generated')
     Write-Output "Reference captures in $dir"
     $options = @()
-    if ($PSCmdlet.ParameterSetName -eq 'Photo') {
+    if ($HeifProfiles) {
+        & python -X utf8 (Join-Path $PSScriptRoot 'bench\heif-profiles.py') $generated.FullName
+        if ($LASTEXITCODE) { throw 'Creating HEIF profiles failed.' }
+        $options = @('--heif-profiles')
+        $Integration = $dir.FullName
+    } elseif ($PSCmdlet.ParameterSetName -eq 'Photo') {
         $file = Get-Item -LiteralPath $GainImage
         if ($file.PSIsContainer -or $file.Extension -notin '.heic','.heif','.avif','.jpg','.jpeg','.jxl') {
             throw 'Expected a gain-map image file.'
@@ -122,6 +129,10 @@ if ($PSCmdlet.ParameterSetName -in 'Frames','Photo') {
         }
         & python -X utf8 (Join-Path $PSScriptRoot 'bench\compare-frames.py') $dir.FullName
         if ($LASTEXITCODE) { throw 'Comparison failed.' }
+        if ($HeifProfiles) {
+            & python -X utf8 (Join-Path $PSScriptRoot 'bench\heif-profiles.py') $dir.FullName --check
+            if ($LASTEXITCODE) { throw 'ICC block centre comparison failed.' }
+        }
     } finally {
         $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_REFERENCE_DIR,$env:HDR_VIEWER_INTEGRATION = $old
     }

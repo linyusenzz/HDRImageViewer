@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # Run on an interactive desktop. winapp sends input to the test window.
 param(
     [Parameter(Mandatory)][string]$Integration,
@@ -94,13 +94,13 @@ try {
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+RIGHT'
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
-    Assert-ViewerText '缩放 100%'
+    Assert-ViewerText '缩放: 100%'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'ALT+0'
-    Assert-ViewerText '缩放 100%'
+    Assert-ViewerText '缩放: 100%'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+0'
-    Assert-ViewerText '缩放 100%'
+    Assert-ViewerText '缩放: 100%'
     Invoke-ViewerInput send-keys --target ZoomInButton --via send-input 'CTRL+0'
-    Assert-ViewerText '缩放 100%' -Absent
+    Assert-ViewerText '缩放: 100%' -Absent
     Invoke-ViewerInput invoke DiagnosticsExpander
     Assert-ViewerText 'RenderStatusTextBox'
     Invoke-ViewerInput send-keys --target RenderStatusTextBox --via send-input 'vk=0x2e'
@@ -228,7 +228,7 @@ try {
     # When the image moves with the pointer the sampled source pixel should
     # stay at the centre, even after the delayed histogram capture completes.
     Invoke-ViewerInput set-value ZoomSlider 500
-    Assert-ViewerText '缩放 500%'
+    Assert-ViewerText '缩放: 500%'
     $tree = winapp ui inspect -a $process.Id --depth 16 | Out-String -Width 500
     if ($tree -notmatch '图片查看区"[^\r\n]*?\((-?\d+),(-?\d+)\s+(\d+)x(\d+)\)') { throw 'Canvas bounds missing' }
     $x = [int]$Matches[1] + [int]([int]$Matches[3] * 0.58)
@@ -249,20 +249,20 @@ try {
     Assert-ViewerText '峰值亮度来源'
     Invoke-ViewerInput invoke '滚轮缩放'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
-    Assert-ViewerText '缩放 100%'
+    Assert-ViewerText '缩放: 100%'
     Invoke-ViewerInput touch '图片查看区' --gesture stretch --distance 180 --duration-ms 450
-    Assert-ViewerText '缩放 100%' -Absent
+    Assert-ViewerText '缩放: 100%' -Absent
     Invoke-ViewerInput touch '图片查看区' --gesture pinch --distance 180 --duration-ms 450
-    Assert-ViewerText '缩放 800%' -Absent
+    Assert-ViewerText '缩放: 800%' -Absent
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
-    Assert-ViewerText '缩放 100%'
+    Assert-ViewerText '缩放: 100%'
     Invoke-ViewerInput scroll '图片查看区' --wheel 1
-    Assert-ViewerText '缩放 106%'
+    Assert-ViewerText '缩放: 106%'
     Invoke-ViewerInput scroll '峰值亮度来源' --wheel -1
     Start-Sleep -Milliseconds 350
-    Assert-ViewerText '缩放 106%'
+    Assert-ViewerText '缩放: 106%'
     Invoke-ViewerInput set-value ZoomSlider 325
-    Assert-ViewerText '缩放 325%'
+    Assert-ViewerText '缩放: 325%'
     Invoke-ViewerInput invoke MoreButton
     Assert-ViewerText 'Button "设置"'
     Invoke-ViewerInput invoke SettingsNavigationItem --type Button
@@ -284,9 +284,9 @@ try {
         if ($setting -notin $prefs) { throw "Missing setting $setting" }
     }
     Invoke-ViewerInput invoke SettingsBackButton
-    Assert-ViewerText '缩放 325%'
+    Assert-ViewerText '缩放: 325%'
     Invoke-ViewerInput touch '图片查看区' --gesture stretch --distance 180 --duration-ms 450
-    Assert-ViewerText '缩放 325%'
+    Assert-ViewerText '缩放: 325%'
     Invoke-ViewerInput invoke '切换 HDR 模式'
     Assert-ViewerText '峰值亮度来源' -Absent
     Invoke-ViewerInput invoke '切换 HDR 模式'
@@ -309,9 +309,9 @@ try {
     Assert-ViewerText '16 bit · PQ'
     # Exercise the first flyout before changing files, with keyboard input only.
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+F10'
-    Assert-ViewerText '复制为路径    Ctrl+Shift+C'
-    Assert-ViewerText '在文件资源管理器中显示    Ctrl+E'
-    Assert-ViewerText '文件信息    Alt+Enter'
+    Assert-ViewerText 'CopyPathMenuItem MenuItem "复制为路径"'
+    Assert-ViewerText 'ShowInExplorerMenuItem MenuItem "在文件资源管理器中显示"'
+    Assert-ViewerText 'FileInfoMenuItem MenuItem "文件信息"'
     Invoke-ViewerInput send-keys --via send-input 'ESC'
     Assert-ViewerText '复制为路径' -Absent
     Invoke-ViewerInput invoke FilmstripItem2
@@ -329,8 +329,8 @@ try {
     Invoke-ViewerInput send-keys --via send-input 'ESC'
     Assert-ViewerText '复制为路径' -Absent
     Invoke-ViewerInput click '图片查看区' --right
-    Assert-ViewerText '复制为路径'
-    Assert-ViewerText '文件信息    Alt+Enter'
+    Assert-ViewerText 'CopyPathMenuItem MenuItem "复制为路径"'
+    Assert-ViewerText 'FileInfoMenuItem MenuItem "文件信息"'
     Invoke-ViewerInput send-keys --via send-input 'ESC'
     Assert-ViewerText '复制为路径' -Absent
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton

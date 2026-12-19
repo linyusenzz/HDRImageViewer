@@ -17,9 +17,13 @@ struct PlaneMut {
 // planes allocated by libavif/libheif for the same dimensions as the bitmap.
 unsafe fn unpack(image: Bitmap, planes: [PlaneMut; 3]) -> Result<[u16; 2], String> {
     let width = image.width as usize;
-    if !(1..=16384).contains(&width)
-        || !(1..=16384).contains(&image.height)
-        || image.pixels.len() != width * image.height as usize * 8
+    let height = image.height as usize;
+    if !(1..=65_535).contains(&width)
+        || !(1..=65_535).contains(&height)
+        || width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(8))
+            .is_none_or(|bytes| bytes > 1 << 30 || image.pixels.len() != bytes)
     {
         return Err(tr!(YuvSize).into());
     }
@@ -127,6 +131,8 @@ pub fn heic(out: &mut impl Write, image: Bitmap, transfer: u8) -> Result<(), Str
     // HEVC chroma subsampling and preset match heif-enc.
     unsafe {
         let ctx = Owned::new((api.heif_context_alloc)(), api.heif_context_free)?;
+        let limit = image.width.max(image.height).clamp(16384, 65_535) as i32;
+        (api.heif_context_set_maximum_image_size_limit)(ctx.0, limit);
         let mut raw = ptr::null_mut();
         (enc.heif_context_get_encoder_for_format)(ctx.0, 1, &mut raw).check()?;
         let encoder = Owned::new(raw, enc.heif_encoder_release)?;
@@ -166,5 +172,55 @@ pub fn heic(out: &mut impl Write, image: Bitmap, transfer: u8) -> Result<(), Str
             return Err(e);
         }
         result.check()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::output::{Codec, ExportFormat};
+
+    fn packed_yuv_bitmap(width: u32, height: u32, format: ExportFormat) -> Bitmap {
+        // Packed 10-bit neutral gray (Y=512, Cb=512, Cr=512, peak=100 nits).
+        let words: [u16; 4] = [512, 512, 512, 100];
+        let pixel: [u8; 8] = words
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 8);
+        for _ in 0..(width as usize * height as usize) {
+            pixels.extend_from_slice(&pixel);
+        }
+        Bitmap {
+            format,
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn heic_and_avif_encode_wide_panoramas_up_to_17000() {
+        for (width, height) in [(8_192, 64), (17_000, 64)] {
+            let mut heic_out = Vec::new();
+            heic(
+                &mut heic_out,
+                packed_yuv_bitmap(width, height, ExportFormat::Pq(Codec::Heic)),
+                16,
+            )
+            .unwrap_or_else(|e| panic!("HEIC {width}x{height} failed: {e}"));
+            assert!(!heic_out.is_empty());
+
+            let mut avif_out = Vec::new();
+            avif(
+                &mut avif_out,
+                packed_yuv_bitmap(width, height, ExportFormat::Hlg(Codec::Avif, 1000)),
+                18,
+            )
+            .unwrap_or_else(|e| panic!("AVIF {width}x{height} failed: {e}"));
+            assert!(!avif_out.is_empty());
+        }
     }
 }

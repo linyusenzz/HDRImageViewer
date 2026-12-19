@@ -51,14 +51,16 @@ impl FocusKind {
             return matches!(action, Action::Escape);
         }
         match action {
-            // Space belongs to the focused button. The canvas handles it locally.
-            Action::PlayMotion => false,
+            // Space toggles Live Photo playback unless a button/slider/combo/tab/text control has focus.
+            Action::PlayMotion => matches!(self, Self::Ordinary | Self::Selectable),
             Action::Escape => true,
             Action::Step(_) => matches!(self, Self::Ordinary | Self::Selectable),
             Action::Scale(_) | Action::Zoom(_) => {
                 matches!(self, Self::Ordinary | Self::Selectable | Self::Tabs)
             }
-            Action::File(actions::Command::Copy) => !matches!(self, Self::Selectable | Self::Text),
+            // Selectable TextBlocks only block Ctrl+C when text is actually selected
+            // (checked dynamically at dispatch time via FocusManager).
+            Action::File(actions::Command::Copy) => self != Self::Text,
             _ => self != Self::Text,
         }
     }
@@ -107,6 +109,11 @@ pub enum Message {
     Scheme(ColorScheme),
     Window(isize),
     SyncCommands,
+    SyncContextMenu,
+    StyleDeleteDialog,
+    ScrollInspectorTop,
+    AttachRestartAction,
+    StyleRenderStatus,
     Crop(crop::Update),
     File(actions::Update),
     Size(WindowSize),
@@ -115,7 +122,7 @@ pub enum Message {
     ExifExpanded(bool),
     DetailExpanded(&'static str, bool),
     Exif(Key, String),
-    Wheel(i32, bool, windows::Foundation::Point),
+    Wheel(wheel::WheelEvent),
     Display(Option<Display>),
     Surface(SwapChainPanelEvent),
     Attached(Result<(), String>),
@@ -140,6 +147,13 @@ pub enum Message {
     Drag(Contact),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SurfaceBinding {
+    Panel(SwapChainPanelBinding),
+    #[cfg(test)]
+    Mock(u64),
+}
+
 #[derive(Default)]
 pub struct Viewer {
     pending_key: Rc<Cell<Option<Arc<AtomicBool>>>>,
@@ -150,7 +164,9 @@ pub struct Viewer {
     canvas: ElementRef<Border>,
     inspector_toggle: ElementRef<ToggleButton>,
     settings_switches: pages::Switches,
-    binding: Option<SwapChainPanelBinding>,
+    binding: Option<SurfaceBinding>,
+    pending_binding: Option<SurfaceBinding>,
+    attaching: bool,
     _observation: Option<ElementObservation>,
     visuals: WindowVisuals,
     scheme: ColorScheme,
@@ -177,7 +193,16 @@ pub struct Viewer {
     overflow: Option<crate::overflow::Subscription>,
     native_commands: bool,
     command_state: Option<chrome::CommandState>,
+    restart_action_attached: bool,
+    restart_action_attempts: u8,
+    restart_action_in_flight: bool,
+    render_status_styled: bool,
+    render_status_fg_styled: bool,
+    render_status_attempts: u8,
+    render_status_in_flight: bool,
+    render_status_light: Option<bool>,
     focus_timer: Option<ComponentTimer>,
+    context_menu_synced: bool,
     idle: Option<ComponentTimer>,
     restore: fit::Restore,
     last_draw: Option<std::time::Instant>,
@@ -200,6 +225,7 @@ pub struct Viewer {
     status: String,
     format: String,
     decoder: String,
+    pub(super) last_export_status: Option<String>,
     exif_open: bool,
     exif: Option<String>,
     exif_job: Option<ComponentTask>,
@@ -240,6 +266,9 @@ impl Action {
         )
     }
 }
+
+const MAX_RESTART_ACTION_ATTEMPTS: u8 = 2;
+const MAX_RENDER_STATUS_STYLE_ATTEMPTS: u8 = 2;
 
 impl Viewer {
     fn shortcut_scope(&self, kind: FocusKind, control: impl Into<View>) -> Border {
@@ -283,7 +312,7 @@ impl Viewer {
         )
     }
 
-    fn draw(&mut self) -> Result<(), String> {
+    fn draw_inner(&mut self, mark_analysis_dirty: bool) -> Result<(), String> {
         let zoom = self.zoom();
         if let Some(renderer) = &mut self.renderer {
             renderer.controls = self.controls;
@@ -301,9 +330,268 @@ impl Viewer {
                 crop.present(layout, self.viewport, self.viewport_scale);
             }
             self.last_draw = Some(std::time::Instant::now());
-            self.tools.dirty = true;
+            if mark_analysis_dirty {
+                self.tools.dirty = true;
+            }
         }
         Ok(())
+    }
+
+    fn draw(&mut self) -> Result<(), String> {
+        self.draw_inner(true)
+    }
+
+    pub(super) fn draw_preserving_analysis(&mut self) -> Result<(), String> {
+        self.draw_inner(false)
+    }
+
+    fn reset_for_device_lost(&mut self) -> (Option<SurfaceBinding>, Option<PathBuf>) {
+        self.cancel_worker();
+        if let Some(job) = self.neighbours.take() {
+            job.cancel();
+        }
+        self.restore.cancel();
+        self.live.reset();
+        self.strip.stop();
+        self.queue.clear();
+        self.settle_jump = None;
+        self.idle = None;
+        self.zoom_motion = None;
+        self.crop = None;
+        self.cache = Cache::default();
+        self.tools.clear();
+        self.loading = false;
+        self.opening_at_launch = false;
+        self.attaching = false;
+        let requested_path = self.requested.take().map(|k| k.path);
+        let resume_path = self
+            .pending
+            .take()
+            .or(requested_path)
+            .or_else(|| self.current.as_ref().map(|k| k.path.clone()));
+        let previous_binding = self.binding.take().or_else(|| self.pending_binding.take());
+        self.renderer = None;
+        (previous_binding, resume_path)
+    }
+
+    fn apply_device_lost_recovery<T>(
+        &mut self,
+        rebuild: impl FnOnce(u32, u32) -> Option<T>,
+        commit: impl FnOnce(&mut Self, T),
+    ) -> bool {
+        let w = (self.viewport.0 * self.viewport_scale.0 as f64)
+            .round_ties_even()
+            .max(1.0) as u32;
+        let h = (self.viewport.1 * self.viewport_scale.1 as f64)
+            .round_ties_even()
+            .max(1.0) as u32;
+        let (previous_binding, resume_path) = self.reset_for_device_lost();
+        self.pending_binding = previous_binding;
+        let Some(rebuilt) = rebuild(w, h) else {
+            self.pending = None;
+            self.reload = false;
+            return false;
+        };
+        commit(self, rebuilt);
+        self.attaching = true;
+        if let Some(path) = resume_path {
+            self.reload = true;
+            self.pending = Some(path);
+        } else {
+            self.reload = false;
+        }
+        self.error = None;
+        true
+    }
+
+    fn recover_device_lost(&mut self, ctx: &ComponentContext<Self>) -> bool {
+        if !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
+            return false;
+        }
+        let viewport = self.viewport;
+        let scale = self.viewport_scale;
+        let panel = self.panel.clone();
+        self.apply_device_lost_recovery(
+            move |w, h| {
+                let mut renderer = Renderer::new(w, h).ok()?;
+                renderer.set_panel(viewport, scale.0, scale.1).ok()?;
+                let sender = ctx.sender();
+                if !panel.request_set_swap_chain(renderer.swap_chain(), move |result| {
+                    _ = sender.send(Message::Attached(
+                        result.map_err(|e| format!("{} · {e:?}", tr!(SurfaceHdrHost))),
+                    ));
+                }) {
+                    return None;
+                }
+                Some(renderer)
+            },
+            |viewer, renderer| viewer.renderer = Some(renderer),
+        )
+    }
+
+    fn has_viewport(&self) -> bool {
+        self.viewport.0 > 0.0
+            && self.viewport.1 > 0.0
+            && self.viewport_scale.0 > 0.0
+            && self.viewport_scale.1 > 0.0
+    }
+
+    fn apply_rebuild_renderer<T>(
+        &mut self,
+        rebuild: impl FnOnce(u32, u32) -> Result<T, String>,
+        commit: impl FnOnce(&mut Self, T),
+    ) -> Result<(), String> {
+        if !self.has_viewport() {
+            return Err(tr!(ExceptionImageDisplayAreaNotReady).into());
+        }
+        let (width, height) = self.viewport;
+        let (scale_x, scale_y) = self.viewport_scale;
+        let w = (width * scale_x as f64).round_ties_even().max(1.0) as u32;
+        let h = (height * scale_y as f64).round_ties_even().max(1.0) as u32;
+        let rebuilt = rebuild(w, h)?;
+        commit(self, rebuilt);
+        if let Some(binding) = self.binding.take() {
+            self.pending_binding = Some(binding);
+        }
+        self.attaching = true;
+        Ok(())
+    }
+
+    fn rebuild_renderer(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        let viewport = self.viewport;
+        let (scale_x, scale_y) = self.viewport_scale;
+        let panel = self.panel.clone();
+        self.apply_rebuild_renderer(
+            move |w, h| {
+                let mut renderer = Renderer::new(w, h)?;
+                renderer.set_panel(viewport, scale_x, scale_y)?;
+                let sender = ctx.sender();
+                if !panel.request_set_swap_chain(renderer.swap_chain(), move |result| {
+                    _ = sender.send(Message::Attached(
+                        result.map_err(|e| format!("{} · {e:?}", tr!(SurfaceHdrHost))),
+                    ));
+                }) {
+                    return Err(tr!(ExceptionImageDisplayAreaNotReady).into());
+                }
+                Ok(renderer)
+            },
+            |viewer, renderer| viewer.renderer = Some(renderer),
+        )
+    }
+
+    fn finish_attached(&mut self, result: Result<(), String>) -> Result<Option<PathBuf>, String> {
+        self.attaching = false;
+        if let Err(e) = result {
+            if let Some(binding) = self.binding.take() {
+                self.pending_binding = Some(binding);
+            }
+            return Err(e);
+        }
+        if self.binding.is_none() {
+            self.binding = self.pending_binding.take();
+        } else {
+            self.pending_binding = None;
+        }
+        if !self.loading {
+            Ok(self.pending.take())
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn reset_restart_action(&mut self) {
+        self.restart_action_attached = false;
+        self.restart_action_attempts = 0;
+        self.restart_action_in_flight = false;
+    }
+
+    fn restart_banner_visible(&self) -> bool {
+        self.page == Page::Settings
+            && self.controls.prefs.language != crate::i18n::preference()
+            && !self.chrome.restart_dismissed
+    }
+
+    fn next_restart_action_attempt(&mut self, has_root: bool) -> bool {
+        if !self.restart_banner_visible() {
+            self.reset_restart_action();
+            return false;
+        }
+        if !self.restart_action_attached
+            && !self.restart_action_in_flight
+            && self.restart_action_attempts < MAX_RESTART_ACTION_ATTEMPTS
+            && has_root
+        {
+            self.restart_action_in_flight = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_restart_action_attempt(&mut self, attached: bool) {
+        self.restart_action_in_flight = false;
+        if attached {
+            self.restart_action_attached = true;
+        } else {
+            self.restart_action_attempts = self.restart_action_attempts.saturating_add(1);
+        }
+    }
+
+    fn matches_system_theme(&self) -> bool {
+        match self.controls.prefs.theme {
+            WindowTheme::System => true,
+            WindowTheme::Light => self.scheme == ColorScheme::Light,
+            WindowTheme::Dark => self.scheme != ColorScheme::Light,
+        }
+    }
+
+    fn render_status_visible(&self) -> bool {
+        self.page == Page::Image
+            && !self.opening_at_launch
+            && self.crop.is_none()
+            && self.inspector_visible()
+            && self.tab == 0
+            && self.diagnostics_open
+    }
+
+    fn reset_render_status_style(&mut self) {
+        self.render_status_styled = false;
+        self.render_status_fg_styled = false;
+        self.render_status_attempts = 0;
+        self.render_status_in_flight = false;
+        self.render_status_light = None;
+    }
+
+    fn next_render_status_style_attempt(&mut self, has_root: bool) -> bool {
+        if !self.render_status_visible() {
+            self.reset_render_status_style();
+            return false;
+        }
+        let light = self.light();
+        if self.render_status_light.is_some_and(|prev| prev != light) {
+            self.reset_render_status_style();
+        }
+        if !self.render_status_styled
+            && !self.render_status_in_flight
+            && self.render_status_attempts < MAX_RENDER_STATUS_STYLE_ATTEMPTS
+            && has_root
+        {
+            self.render_status_in_flight = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_render_status_style_attempt(&mut self, styled: bool, fg_styled: bool) {
+        self.render_status_in_flight = false;
+        if styled {
+            self.render_status_styled = true;
+            self.render_status_fg_styled = fg_styled;
+            self.render_status_light = Some(self.light());
+        } else {
+            self.render_status_attempts = self.render_status_attempts.saturating_add(1);
+        }
     }
 
     fn surface(
@@ -332,14 +620,15 @@ impl Viewer {
         self.viewport_scale = (scale_x, scale_y);
         let w = (width * scale_x as f64).round_ties_even().max(1.0) as u32;
         let h = (height * scale_y as f64).round_ties_even().max(1.0) as u32;
-        if self.renderer.is_none() {
-            self.renderer = Some(Renderer::new(w, h)?);
-        }
-        let renderer = self.renderer.as_mut().unwrap();
+        let renderer = match &mut self.renderer {
+            Some(renderer) => renderer,
+            None => self.renderer.insert(Renderer::new(w, h)?),
+        };
         renderer.set_panel(self.viewport, scale_x, scale_y)?;
         if resized && matches!(self.magnification, Zoom::Fit | Zoom::Fill) {
             renderer.center();
         }
+        let binding = SurfaceBinding::Panel(binding);
         if self.binding != Some(binding) {
             let sender = ctx.sender();
             if !self
@@ -353,23 +642,53 @@ impl Viewer {
                 return Err(tr!(ExceptionImageDisplayAreaNotReady).into());
             }
             self.binding = Some(binding);
+            self.pending_binding = None;
+            self.attaching = true;
         }
         self.draw()
     }
 
-    fn open_files(&mut self, ctx: &ComponentContext<Self>, paths: Vec<PathBuf>) {
-        if let Some(path) = paths.first().cloned() {
-            // An explicit open can target the current image again.
-            // Reload it and reset zoom even when its file key matches.
-            self.reload = true;
-            self.explicit = (paths.len() > 1).then(|| Arc::from(paths));
-            self.steps = 0;
-            self.skipped.clear();
-            if self.loading || self.binding.is_none() {
-                self.pending = Some(path);
-            } else {
-                self.start(ctx, path, 0);
+    fn apply_open_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        has_renderer: bool,
+        rebuild: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Option<PathBuf> {
+        let path = paths.first().cloned()?;
+        // An explicit open can target the current image again.
+        // Reload it and reset zoom even when its file key matches.
+        self.reload = true;
+        self.explicit = (paths.len() > 1).then(|| Arc::from(paths));
+        self.steps = 0;
+        self.skipped.clear();
+        if (!has_renderer || (self.binding.is_none() && !self.attaching)) && self.has_viewport() {
+            match rebuild(self) {
+                Ok(()) => {
+                    self.pending = Some(path);
+                    self.error = None;
+                }
+                Err(e) => {
+                    self.pending = None;
+                    self.reload = false;
+                    self.error = Some(e);
+                }
             }
+            return None;
+        }
+        if self.loading || self.binding.is_none() || !has_renderer {
+            self.pending = Some(path);
+            None
+        } else {
+            Some(path)
+        }
+    }
+
+    fn open_files(&mut self, ctx: &ComponentContext<Self>, paths: Vec<PathBuf>) {
+        let has_renderer = self.renderer.is_some();
+        if let Some(path) =
+            self.apply_open_files(paths, has_renderer, |viewer| viewer.rebuild_renderer(ctx))
+        {
+            self.start(ctx, path, 0);
         }
     }
 
@@ -406,13 +725,27 @@ impl Viewer {
         }
     }
 
-    fn upload(&mut self, ctx: &ComponentContext<Self>, key: Key, prefetch: bool) {
+    fn upload(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        key: Key,
+        prefetch: bool,
+    ) -> Result<(), String> {
         // Promote an in-progress neighbour instead of decoding the same file twice.
         if self.worker.as_ref().is_some_and(|(k, _)| k == &key) {
-            return;
+            return Ok(());
         }
         self.cancel_worker();
-        let device = self.renderer.as_ref().expect("surface attached").uploader();
+        let Some(renderer) = self.renderer.as_ref() else {
+            if prefetch {
+                self.queue.clear();
+                return Ok(());
+            }
+            self.loading = false;
+            self.requested = None;
+            return Err(tr!(ExceptionImageDisplayAreaNotReady).into());
+        };
+        let device = renderer.uploader();
         let limit = prefetch.then(|| {
             (
                 self.cache.available_for(&self.queue),
@@ -421,7 +754,7 @@ impl Viewer {
         });
         if matches!(limit, Some((0, _))) {
             self.queue.clear();
-            return;
+            return Ok(());
         }
         let target = key.clone();
         let task = ctx.spawn_background(move |cancel| {
@@ -429,9 +762,10 @@ impl Viewer {
             Message::Ready(target, result)
         });
         self.worker = Some((key, task));
+        Ok(())
     }
 
-    fn prefetch(&mut self, ctx: &ComponentContext<Self>) {
+    fn next_prefetch_key(&mut self) -> Option<Key> {
         if self.page == Page::Image
             && !self.loading
             && self.worker.is_none()
@@ -440,10 +774,21 @@ impl Viewer {
         {
             while let Some(key) = self.queue.pop() {
                 if !self.cache.contains(&key) && self.cache.fits(&key, &self.queue) {
-                    self.upload(ctx, key, true);
-                    break;
+                    return Some(key);
                 }
             }
+        }
+        None
+    }
+
+    fn record_prefetch_over_budget(&mut self, key: &Key, bytes: u64) {
+        // Remember only the oversized neighbour so smaller queued neighbours still prefetch.
+        self.cache.remember_size(key, bytes);
+    }
+
+    fn prefetch(&mut self, ctx: &ComponentContext<Self>) {
+        if let Some(key) = self.next_prefetch_key() {
+            _ = self.upload(ctx, key, true);
         }
         self.load_strip(ctx);
     }
@@ -500,6 +845,7 @@ impl Viewer {
             job.cancel();
         }
         self.exif = None;
+        self.last_export_status = None;
         self.kind = texture.kind;
         let (label, decoder) = self.kind.description(&key.path);
         self.decoder = decoder;
@@ -531,8 +877,12 @@ impl Viewer {
         self.draw()?;
         if let (Some(old), Some(mut previous)) = (old, last)
             && self.controls.prefs.loading.preload
-            && old.path != path
-            && old.path.parent() == path.parent()
+            && !crate::files::index::same_path(&old.path, &path)
+            && old
+                .path
+                .parent()
+                .zip(path.parent())
+                .is_some_and(|(a, b)| crate::files::index::same_path(a, b))
         {
             // Present the destination first. Keep the previous fit and
             // actual-size views without displacing the next full upload.
@@ -552,8 +902,14 @@ impl Viewer {
             self.cache.leave(old, previous);
         }
         self.schedule_neighbours(ctx, path);
-        self.live
-            .probe(ctx, self.current.as_ref().unwrap().clone(), self.kind);
+        self.live.probe(
+            ctx,
+            self.current.as_ref().unwrap().clone(),
+            self.kind,
+            self.controls.prefs.loading.skip_cloud,
+        );
+        self.context_menu_synced = false;
+        _ = ctx.run_window(|_| Message::SyncContextMenu);
         if let Some(last) = self.skipped.last() {
             self.error = Some(tr!(
                 SkippedImages,
@@ -589,7 +945,7 @@ impl Viewer {
             return self
                 .idle_mode
                 .unwrap_or(self.controls.prefs.mode)
-                .effective(true, false);
+                .effective(true, true);
         }
         self.controls.prefs.mode.effective(self.hdr, self.has_gain)
     }
@@ -650,12 +1006,16 @@ impl Viewer {
             Message::PanelFrame => self.panel_tick(),
             Message::ZoomSlider(_) | Message::ZoomSliderStep(_)
                 if self.page != Page::Image || self.file_actions.modal() => {}
-            Message::ZoomSlider(value) => self.slide_zoom(value)?,
+            Message::ZoomSlider(value) => {
+                self.navigation.show(ctx);
+                self.slide_zoom(value)?;
+            }
             // Read the current value on dispatch so key repeats accumulate.
             Message::ZoomSliderStep(delta) => {
                 let percent = self.zoom_percent().clamp(1., 800.);
                 let next = (percent + delta as f64).clamp(1., 800.);
                 if next != percent {
+                    self.navigation.show(ctx);
                     self.slide_zoom(next as f32 / 100.)?;
                 }
             }
@@ -668,6 +1028,22 @@ impl Viewer {
             }
             Message::Shortcut(action, allowed) => {
                 if allowed.load(Ordering::Relaxed) && !self.file_actions.modal() {
+                    if matches!(action, Action::File(actions::Command::Copy))
+                        && self
+                            .overflow
+                            .as_ref()
+                            .is_some_and(|menu| menu.focused_has_selected_text())
+                    {
+                        return Ok(());
+                    }
+                    if matches!(action, Action::PlayMotion)
+                        && self
+                            .overflow
+                            .as_ref()
+                            .is_some_and(|menu| menu.focused_consumes_space())
+                    {
+                        return Ok(());
+                    }
                     return self.handle(Message::Action(action), ctx);
                 }
             }
@@ -786,10 +1162,8 @@ impl Viewer {
                 .ok();
                 self.window = window;
                 let completion = ctx.completion();
-                let sub = wheel::subscribe(move |delta, ctrl, position| {
-                    _ = completion
-                        .clone()
-                        .complete(Message::Wheel(delta, ctrl, position));
+                let sub = wheel::subscribe(move |event| {
+                    _ = completion.clone().complete(Message::Wheel(event));
                 });
                 self.wheel = sub.ok();
                 let completion = ctx.completion();
@@ -801,42 +1175,60 @@ impl Viewer {
                 .ok();
                 self.refresh(ctx);
             }
-            Message::Wheel(delta, ctrl, position) => {
-                if self.file_actions.modal() {
+            Message::Wheel(event) => {
+                if self.file_actions.modal()
+                    || self.overflow.as_ref().is_some_and(|menu| menu.is_open())
+                {
                     return Ok(());
                 }
+                let narrow_inspector = (self.chrome.width - 32.).clamp(240., 324.) + 12.;
                 if self.inspector_visible()
                     && !self.chrome.wide()
-                    && f64::from(position.X) >= self.viewport.0 - 352.
+                    && f64::from(event.position.X) >= self.viewport.0 - narrow_inspector
                 {
                     return Ok(());
                 }
                 if self.strip_visible()
+                    && !event.horizontal
                     && let Some((_, y)) = self.navigation.local_point(
-                        position,
+                        event.position,
                         (self.viewport.0, self.viewport.1 + filmstrip::HEIGHT),
                     )
                     && y >= self.viewport.1
                 {
-                    self.strip.wheel(delta);
+                    self.strip.wheel(event.delta);
                     return Ok(());
                 }
-                let Some(point) = self.navigation.local_point(position, self.viewport) else {
+                let Some(point) = self.navigation.local_point(event.position, self.viewport) else {
                     return Ok(());
                 };
                 if self.current.is_none() {
                     return Ok(());
                 }
-                self.navigation.show(ctx);
-                match self
-                    .navigation
-                    .wheel(delta, ctrl, self.controls.prefs.wheel_zoom)
-                {
-                    navigation::Wheel::Zoom => self.wheel_zoom(ctx, delta, point)?,
-                    navigation::Wheel::Step(steps) => {
-                        self.handle(Message::Action(Action::Step(steps)), ctx)?
+                match gesture::classify_wheel(event, self.controls.prefs.pinch, self.zoom() > 1.) {
+                    gesture::TouchpadAction::Ignore => {}
+                    gesture::TouchpadAction::Pinch(delta) => {
+                        self.navigation.show(ctx);
+                        self.wheel_zoom(ctx, delta, point)?;
                     }
-                    navigation::Wheel::Pending => {}
+                    gesture::TouchpadAction::Pan(dx, dy) => {
+                        self.navigation.show(ctx);
+                        self.pan_touchpad(dx, dy)?;
+                    }
+                    gesture::TouchpadAction::MouseWheel => {
+                        self.navigation.show(ctx);
+                        match self.navigation.wheel(
+                            event.delta,
+                            event.ctrl,
+                            self.controls.prefs.wheel_zoom,
+                        ) {
+                            navigation::Wheel::Zoom => self.wheel_zoom(ctx, event.delta, point)?,
+                            navigation::Wheel::Step(steps) => {
+                                self.handle(Message::Action(Action::Step(steps)), ctx)?
+                            }
+                            navigation::Wheel::Pending => {}
+                        }
+                    }
                 }
             }
             Message::DiagnosticsExpanded(open) => self.diagnostics_open = open,
@@ -859,7 +1251,64 @@ impl Viewer {
             Message::WindowEvent(display::WindowEvent::CloseDialog) => {
                 self.file_actions.close_with_window(ctx);
             }
-            Message::SyncCommands => self.sync_commands(ctx),
+            Message::SyncCommands => {
+                self.sync_commands(ctx);
+                if !self.context_menu_synced
+                    && self.current.is_some()
+                    && let Some(menu) = &self.overflow
+                    && menu.has_root()
+                {
+                    menu.enhance_context_menu(&Self::context_menu_specs());
+                    self.context_menu_synced = true;
+                }
+            }
+            Message::SyncContextMenu => {
+                if self.current.is_some()
+                    && let Some(menu) = &self.overflow
+                    && menu.has_root()
+                {
+                    menu.enhance_context_menu(&Self::context_menu_specs());
+                    self.context_menu_synced = true;
+                }
+            }
+            Message::StyleDeleteDialog => {
+                if let Some(menu) = &self.overflow {
+                    menu.style_delete_dialog();
+                }
+            }
+            Message::ScrollInspectorTop => {
+                if let Some(menu) = &self.overflow {
+                    menu.scroll_inspector_top();
+                }
+            }
+            Message::AttachRestartAction => {
+                if self.restart_banner_visible()
+                    && !self.restart_action_attached
+                    && let Some(menu) = &self.overflow
+                {
+                    let sink = ctx.completion();
+                    let attached =
+                        menu.attach_restart_action(tr!(SettingsRestartNow_Content), move || {
+                            _ = sink.clone().complete(Message::Restart);
+                        });
+                    self.finish_restart_action_attempt(attached);
+                } else {
+                    self.restart_action_in_flight = false;
+                }
+            }
+            Message::StyleRenderStatus => {
+                if self.render_status_visible()
+                    && (!self.render_status_styled
+                        || self.render_status_light != Some(self.light()))
+                    && let Some(menu) = &self.overflow
+                {
+                    let (styled, fg_styled) =
+                        menu.style_render_status(self.light(), self.matches_system_theme());
+                    self.finish_render_status_style_attempt(styled, fg_styled);
+                } else {
+                    self.render_status_in_flight = false;
+                }
+            }
             Message::WindowEvent(display::WindowEvent::HostFocus) => {
                 self.focus_timer = None;
                 // If focus is still parked on the host after WinUI processes
@@ -869,13 +1318,17 @@ impl Viewer {
                     && !self.file_actions.modal()
                     && display::host_has_focus(self.window)
                 {
-                    // The button can still own the pointer here. Moving focus
-                    // before release cancels the click and prevents More opening.
+                    // Never steal focus back to the canvas during a click in the
+                    // title bar (e.g. MoreButton) or while any popup/flyout is open
+                    // or opening. Wait for pointer release and verify no popup opened.
                     if display::primary_pressed() {
                         self.focus_timer = Some(ctx.set_timeout(
-                            std::time::Duration::from_millis(32),
+                            std::time::Duration::from_millis(48),
                             Message::WindowEvent(display::WindowEvent::HostFocus),
                         ));
+                    } else if crate::overflow::cursor_in_title_bar(self.window) {
+                        // A fast click on MoreButton can release before CommandBar.IsOpen
+                        // flips. Leave titlebar focus alone so WinUI opens More cleanly.
                     } else if !self
                         .overflow
                         .as_ref()
@@ -903,14 +1356,10 @@ impl Viewer {
             }
             Message::Surface(event) => self.surface(event, ctx)?,
             Message::Attached(result) => {
-                if let Err(e) = result {
-                    self.binding = None;
-                    return Err(e);
-                }
-                if !self.loading
-                    && let Some(path) = self.pending.take()
-                {
+                if let Some(path) = self.finish_attached(result)? {
                     self.start(ctx, path, 0);
+                } else {
+                    self.draw()?;
                 }
             }
             Message::Action(Action::PlayMotion) => self.toggle_live(ctx)?,
@@ -965,11 +1414,22 @@ impl Viewer {
                 _ = self.canvas.request_focus();
             }
             Message::Action(Action::Reload) => {
-                if !self.loading && self.current.is_some() {
+                if !self.loading
+                    && let Some(path) = self.current.as_ref().map(|k| k.path.clone())
+                {
                     self.cancel_worker();
-                    self.reload = true;
                     self.cache = Cache::default();
-                    self.start(ctx, self.current.as_ref().unwrap().path.clone(), 0);
+                    if self.renderer.is_none() || (self.binding.is_none() && !self.attaching) {
+                        self.rebuild_renderer(ctx)?;
+                        self.reload = true;
+                        self.pending = Some(path);
+                    } else if self.binding.is_none() {
+                        self.reload = true;
+                        self.pending = Some(path);
+                    } else {
+                        self.reload = true;
+                        self.start(ctx, path, 0);
+                    }
                 }
             }
             Message::Action(Action::Step(direction)) => {
@@ -1030,7 +1490,7 @@ impl Viewer {
                     self.show(ctx, key, texture)?;
                 } else {
                     self.requested = Some(key.clone());
-                    self.upload(ctx, key, false);
+                    self.upload(ctx, key, false)?;
                 }
             }
             Message::ChromeHover(v) => {
@@ -1055,7 +1515,15 @@ impl Viewer {
                         return Ok(());
                     }
                     filmstrip::Update::Jump(path) => {
-                        if !self.loading && self.current.as_ref().is_some_and(|k| k.path == path) {
+                        if self.file_actions.modal() {
+                            return Ok(());
+                        }
+                        if !self.loading
+                            && self
+                                .current
+                                .as_ref()
+                                .is_some_and(|k| crate::files::index::same_path(&k.path, &path))
+                        {
                             return Ok(());
                         }
                         self.steps = 0;
@@ -1192,19 +1660,22 @@ impl Viewer {
                         // The active request overtook a prefetch with a smaller budget.
                         self.loading = true;
                         self.requested = Some(key.clone());
-                        self.upload(ctx, key, false);
+                        self.upload(ctx, key, false)?;
                         return Ok(());
                     };
-                    let texture = self.renderer.as_ref().unwrap().finish(*prepared);
+                    let renderer = self
+                        .renderer
+                        .as_ref()
+                        .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
+                    let texture = renderer.finish(*prepared);
                     self.show(ctx, key, texture)?;
                 } else {
                     if let Ok(Load::OverBudget(bytes)) = result {
-                        self.cache.remember_size(&key, bytes);
-                        // Stop at the first neighbour that exceeds the texture budget.
-                        self.queue.clear();
+                        self.record_prefetch_over_budget(&key, bytes);
                     }
-                    if let Ok(Load::Ready(prepared)) = result {
-                        let renderer = self.renderer.as_ref().unwrap();
+                    if let Ok(Load::Ready(prepared)) = result
+                        && let Some(renderer) = self.renderer.as_ref()
+                    {
                         let mut texture = renderer.finish(*prepared);
                         // If a large prefetch would evict a recent view, fit
                         // it once on the GPU before admitting it to the cache.
@@ -1277,13 +1748,13 @@ impl Viewer {
                         }
                     }
                     Action::Tab(tab) if self.inspector_visible() => self.tab = tab,
-                    Action::GainMode if self.hdr => {
+                    Action::GainMode if self.current.is_some() && self.hdr => {
                         self.controls.prefs.mode = mode.next(self.has_gain)
                     }
                     Action::Mode(Some(index)) if self.hdr || self.current.is_none() => {
                         if let Some(&choice) = Mode::ALL.get(index)
                             && choice != mode
-                            && (choice != Mode::Gain || self.has_gain)
+                            && (choice != Mode::Gain || self.has_gain || self.current.is_none())
                         {
                             if self.current.is_none() {
                                 // A selection in the empty window is temporary.
@@ -1300,7 +1771,12 @@ impl Viewer {
                             _ => Headroom::System,
                         };
                     }
-                    Action::White(nits) if mode.uses_white() => self.controls.white_nits = nits,
+                    Action::White(nits) if mode.uses_white() => {
+                        if let Some(v) = nits.or(self.controls.white_nits) {
+                            self.controls.white_saved = Some(v);
+                        }
+                        self.controls.white_nits = nits;
+                    }
                     Action::Target(nits)
                         if mode == Mode::Adaptive && previous.headroom == Headroom::Manual =>
                     {
@@ -1491,8 +1967,12 @@ fn preview_shortcuts_respect_editing_and_page_focus() {
     assert!(Adjust.allows(Action::File(actions::Command::Copy), true));
     assert!(!Tabs.allows(Action::Step(1), true));
     assert!(Tabs.allows(Action::Scale(Zoom::Fit), true));
-    assert!(!Selectable.allows(Action::File(actions::Command::Copy), true));
-    assert!(!Ordinary.allows(Action::PlayMotion, true));
+    assert!(Selectable.allows(Action::File(actions::Command::Copy), true));
+    assert!(Ordinary.allows(Action::PlayMotion, true));
+    assert!(Selectable.allows(Action::PlayMotion, true));
+    assert!(!Adjust.allows(Action::PlayMotion, true));
+    assert!(!Tabs.allows(Action::PlayMotion, true));
+    assert!(!Text.allows(Action::PlayMotion, true));
     assert!(Text.allows(Action::Escape, false));
 }
 
@@ -1502,6 +1982,305 @@ fn absolute_jump_supersedes_pending_steps_and_keeps_retry_direction() {
     assert_eq!(queued_step(-1, i32::MAX), i32::MAX);
     assert_eq!(queued_step(i32::MAX, i32::MIN), i32::MIN);
     assert_eq!(queued_step(i32::MIN, 1), i32::MIN);
+}
+
+#[test]
+fn device_lost_recovery_failure_clears_loading_and_avoids_stuck_state() {
+    let exe = std::env::current_exe().unwrap();
+    let key = Key::read(exe.clone()).unwrap();
+    let mut viewer = Viewer {
+        viewport: (1280., 720.),
+        viewport_scale: (1.5, 1.5),
+        current: Some(key.clone()),
+        requested: Some(key.clone()),
+        pending: Some(exe.clone()),
+        queue: vec![key],
+        loading: true,
+        opening_at_launch: true,
+        reload: true,
+        error: Some("stale".into()),
+        ..Viewer::default()
+    };
+
+    let mut seen_dims = None;
+    let recovered = viewer.apply_device_lost_recovery(
+        |w, h| {
+            seen_dims = Some((w, h));
+            None::<()>
+        },
+        |_, _| unreachable!(),
+    );
+
+    assert!(!recovered);
+    assert_eq!(seen_dims, Some((1920, 1080)));
+    assert!(viewer.renderer.is_none());
+    assert!(viewer.binding.is_none());
+    assert!(viewer.pending_binding.is_none());
+    assert!(!viewer.loading);
+    assert!(!viewer.opening_at_launch);
+    assert!(viewer.requested.is_none());
+    assert!(viewer.pending.is_none());
+    assert!(!viewer.reload);
+    assert!(viewer.crop.is_none());
+    assert!(viewer.queue.is_empty());
+    // Draw with renderer == None must succeed as a no-op without panicking.
+    assert!(viewer.draw().is_ok());
+}
+
+#[test]
+fn device_lost_recovery_success_triggers_reload_on_attached_and_handles_attach_error() {
+    let exe = std::env::current_exe().unwrap();
+    let key = Key::read(exe.clone()).unwrap();
+    let mut viewer = Viewer {
+        viewport: (800., 600.),
+        viewport_scale: (1.0, 1.0),
+        current: Some(key),
+        loading: true,
+        opening_at_launch: true,
+        error: Some("DXGI_ERROR_DEVICE_REMOVED".into()),
+        ..Viewer::default()
+    };
+
+    let mut committed = false;
+    let recovered = viewer.apply_device_lost_recovery(
+        |w, h| {
+            assert_eq!((w, h), (800, 600));
+            Some(())
+        },
+        |_, ()| committed = true,
+    );
+
+    assert!(recovered);
+    assert!(committed);
+    assert!(!viewer.loading);
+    assert!(!viewer.opening_at_launch);
+    assert!(viewer.reload);
+    assert_eq!(viewer.pending.as_ref(), Some(&exe));
+    assert!(viewer.error.is_none());
+
+    // Attached(Ok(())) must pop the pending reload path because loading was cleared.
+    let reload_path = viewer.finish_attached(Ok(())).unwrap();
+    assert_eq!(reload_path.as_ref(), Some(&exe));
+    assert!(viewer.pending.is_none());
+
+    // Attached(Err(_)) clears active binding and surfaces the host error.
+    let err = viewer
+        .finish_attached(Err("attach failed".into()))
+        .unwrap_err();
+    assert_eq!(err, "attach failed");
+    assert!(viewer.binding.is_none());
+    assert!(viewer.pending_binding.is_none());
+}
+
+#[test]
+fn device_lost_failed_rebuild_preserves_binding_for_later_open_and_subsequent_opens() {
+    let exe = std::env::current_exe().unwrap();
+    let second = exe.with_file_name("second.png");
+    let third = exe.with_file_name("third.png");
+    let key = Key::read(exe.clone()).unwrap();
+    let initial_binding = SurfaceBinding::Mock(42);
+    let mut viewer = Viewer {
+        viewport: (1280., 720.),
+        viewport_scale: (1.0, 1.0),
+        binding: Some(initial_binding),
+        current: Some(key),
+        loading: false,
+        ..Viewer::default()
+    };
+
+    // Step 1 & 2: GPU device lost and the first automatic rebuild fails.
+    // The previous binding token must remain in pending_binding rather than being dropped.
+    let recovered = viewer.apply_device_lost_recovery(|_, _| None::<()>, |_, _| unreachable!());
+    assert!(!recovered);
+    assert!(viewer.binding.is_none());
+    assert_eq!(viewer.pending_binding, Some(initial_binding));
+    assert!(!viewer.attaching);
+
+    // Step 3: User opens an image again -> rebuild_renderer succeeds, then Attached(Ok(())) fires.
+    let mut has_renderer = false;
+    let mut rebuilt_dims = None;
+    let started = viewer.apply_open_files(vec![second.clone()], false, |v| {
+        v.apply_rebuild_renderer(
+            |w, h| {
+                rebuilt_dims = Some((w, h));
+                Ok(())
+            },
+            |_, ()| has_renderer = true,
+        )
+    });
+    assert!(started.is_none());
+    assert!(has_renderer);
+    assert_eq!(rebuilt_dims, Some((1280, 720)));
+    assert!(viewer.attaching);
+    assert!(viewer.binding.is_none());
+    assert_eq!(viewer.pending_binding, Some(initial_binding));
+    assert_eq!(viewer.pending.as_ref(), Some(&second));
+
+    // Attached(Ok(())) restores self.binding from pending_binding and pops the pending image.
+    let resumed = viewer.finish_attached(Ok(())).unwrap();
+    assert_eq!(resumed.as_ref(), Some(&second));
+    assert_eq!(viewer.binding, Some(initial_binding));
+    assert!(viewer.pending_binding.is_none());
+    assert!(!viewer.attaching);
+    assert!(viewer.pending.is_none());
+
+    // Step 4: Opening a subsequent image starts loading immediately instead of hanging in pending.
+    let next_started = viewer.apply_open_files(vec![third.clone()], has_renderer, |_| {
+        unreachable!("renderer is already rebuilt and attached")
+    });
+    assert_eq!(next_started.as_ref(), Some(&third));
+    assert!(viewer.binding.is_some());
+    assert!(viewer.pending.is_none());
+
+    // Attached(Err(_)) clears active binding but preserves the token in pending_binding so a
+    // subsequent open can rebuild, reattach, and restore binding without hanging.
+    let err = viewer
+        .finish_attached(Err("host attach error".into()))
+        .unwrap_err();
+    assert_eq!(err, "host attach error");
+    assert!(viewer.binding.is_none());
+    assert_eq!(viewer.pending_binding, Some(initial_binding));
+    assert!(!viewer.attaching);
+
+    let mut rebuilt_after_err = false;
+    let retry_started = viewer.apply_open_files(vec![third.clone()], has_renderer, |v| {
+        v.apply_rebuild_renderer(|_, _| Ok(()), |_, ()| rebuilt_after_err = true)
+    });
+    assert!(retry_started.is_none());
+    assert!(rebuilt_after_err);
+    assert!(viewer.attaching);
+    assert_eq!(viewer.pending.as_ref(), Some(&third));
+
+    let retry_resumed = viewer.finish_attached(Ok(())).unwrap();
+    assert_eq!(retry_resumed.as_ref(), Some(&third));
+    assert_eq!(viewer.binding, Some(initial_binding));
+    assert!(viewer.pending_binding.is_none());
+    assert!(!viewer.attaching);
+}
+
+#[test]
+fn settings_restart_action_stops_after_bounded_attempts_and_resets_on_context_change() {
+    let mut viewer = Viewer {
+        page: Page::Settings,
+        ..Viewer::default()
+    };
+    let initial = crate::i18n::preference();
+    let alt = (0..=16)
+        .filter_map(crate::i18n::Language::choice)
+        .find(|&lang| lang != initial)
+        .expect("at least one alternate language");
+    viewer.controls.prefs.language = alt;
+
+    // Without a XAML root, nothing is scheduled yet.
+    assert!(!viewer.next_restart_action_attempt(false));
+
+    // Attempt 1 scheduled; while in-flight, repeated update ticks must not double-schedule.
+    assert!(viewer.next_restart_action_attempt(true));
+    assert!(!viewer.next_restart_action_attempt(true));
+    viewer.finish_restart_action_attempt(false);
+    assert!(!viewer.restart_action_attached);
+
+    // Attempt 2 scheduled and fails -> stops permanently while keeping fallback button visible.
+    assert!(viewer.next_restart_action_attempt(true));
+    viewer.finish_restart_action_attempt(false);
+    assert!(!viewer.restart_action_attached);
+    assert!(!viewer.next_restart_action_attempt(true));
+    assert!(!viewer.next_restart_action_attempt(true));
+
+    // Leaving Settings resets the retry budget cleanly.
+    viewer.page = Page::Image;
+    assert!(!viewer.next_restart_action_attempt(true));
+    assert_eq!(viewer.restart_action_attempts, 0);
+
+    // Returning to Settings allows fresh attempts and stops immediately once attached.
+    viewer.page = Page::Settings;
+    assert!(viewer.next_restart_action_attempt(true));
+    viewer.finish_restart_action_attempt(true);
+    assert!(viewer.restart_action_attached);
+    assert!(!viewer.next_restart_action_attempt(true));
+
+    // Changing language or dismissing the banner resets attachment state.
+    viewer.reset_restart_action();
+    assert!(!viewer.restart_action_attached);
+    assert_eq!(viewer.restart_action_attempts, 0);
+    assert!(viewer.next_restart_action_attempt(true));
+    viewer.finish_restart_action_attempt(false);
+    viewer.chrome.restart_dismissed = true;
+    assert!(!viewer.next_restart_action_attempt(true));
+    assert_eq!(viewer.restart_action_attempts, 0);
+}
+
+#[test]
+fn prefetch_over_budget_skips_oversized_neighbour_and_continues_to_next() {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let p_minus = dir.join(format!("hdr_viewer_prefetch_minus_{pid}.tmp"));
+    let p_plus = dir.join(format!("hdr_viewer_prefetch_plus_{pid}.tmp"));
+    std::fs::write(&p_minus, b"small").unwrap();
+    std::fs::write(&p_plus, b"large").unwrap();
+    let k_minus = Key::read(p_minus.clone()).unwrap();
+    let k_plus = Key::read(p_plus.clone()).unwrap();
+
+    let mut viewer = Viewer {
+        // Queue pops from the back: +1 is tried first, -1 second.
+        queue: vec![k_minus.clone(), k_plus.clone()],
+        ..Viewer::default()
+    };
+    viewer.controls.prefs.loading.preload = true;
+
+    assert_eq!(viewer.next_prefetch_key(), Some(k_plus.clone()));
+    viewer.record_prefetch_over_budget(&k_plus, cache::BUDGET + 1);
+
+    // +1 is remembered as oversized, but -1 remains queued and is dispatched next.
+    assert!(!viewer.cache.fits(&k_plus, &[]));
+    assert_eq!(viewer.next_prefetch_key(), Some(k_minus));
+    assert!(viewer.next_prefetch_key().is_none());
+
+    let _ = std::fs::remove_file(p_minus);
+    let _ = std::fs::remove_file(p_plus);
+}
+
+#[test]
+fn render_status_styling_is_bounded_and_resets_on_visibility_or_theme_change() {
+    let mut viewer = Viewer {
+        diagnostics_open: true,
+        tab: 0,
+        ..Viewer::default()
+    };
+    viewer.chrome.width = 1305.;
+    viewer.controls.prefs.inspector = true;
+
+    // Bounded attempts when styling fails (e.g. control not realized yet).
+    assert!(viewer.next_render_status_style_attempt(true));
+    assert!(!viewer.next_render_status_style_attempt(true));
+    viewer.finish_render_status_style_attempt(false, false);
+    assert!(viewer.next_render_status_style_attempt(true));
+    viewer.finish_render_status_style_attempt(false, false);
+    assert!(!viewer.next_render_status_style_attempt(true));
+    assert!(!viewer.render_status_fg_styled);
+
+    // Collapsing DiagnosticsExpander resets attempts cleanly.
+    viewer.diagnostics_open = false;
+    assert!(!viewer.next_render_status_style_attempt(true));
+    assert_eq!(viewer.render_status_attempts, 0);
+
+    // Expanding again succeeds once and stops scheduling.
+    viewer.diagnostics_open = true;
+    assert!(viewer.next_render_status_style_attempt(true));
+    viewer.finish_render_status_style_attempt(true, true);
+    assert!(viewer.render_status_styled);
+    assert!(viewer.render_status_fg_styled);
+    assert!(!viewer.next_render_status_style_attempt(true));
+
+    // Switching Light/Dark theme re-triggers styling once to refresh secondary brush.
+    viewer.controls.prefs.theme = if viewer.light() {
+        WindowTheme::Dark
+    } else {
+        WindowTheme::Light
+    };
+    assert!(viewer.next_render_status_style_attempt(true));
+    viewer.finish_render_status_style_attempt(true, true);
+    assert!(!viewer.next_render_status_style_attempt(true));
 }
 
 pub(crate) fn window_visuals() -> WindowVisuals {
@@ -1563,13 +2342,26 @@ impl Component for Viewer {
 
     fn update(&mut self, message: Message, ctx: &ComponentContext<Self>) {
         let previous_layout = self.panel_layout();
-        if let Err(message) = self.handle(message, ctx) {
+        if let Err(message) = self.handle(message, ctx)
+            && !self.recover_device_lost(ctx)
+        {
             if !self.loading {
                 self.explicit = self.active_explicit.clone();
                 self.reload = false;
                 self.skipped.clear();
             }
             self.error = Some(message);
+        }
+        let has_root = self.overflow.as_ref().is_some_and(|m| m.has_root());
+        if self.next_restart_action_attempt(has_root)
+            && !ctx.run_window(|_| Message::AttachRestartAction)
+        {
+            self.finish_restart_action_attempt(false);
+        }
+        if self.next_render_status_style_attempt(has_root)
+            && !ctx.run_window(|_| Message::StyleRenderStatus)
+        {
+            self.finish_render_status_style_attempt(false, false);
         }
         if self.current.is_some() || self.error.is_some() {
             self.opening_at_launch = false;
@@ -1602,12 +2394,16 @@ impl Component for Viewer {
     }
 
     fn view(&self, _: &Self::Input, ctx: &mut ViewContext<Self>) -> View {
-        let title = self
-            .current
-            .as_ref()
-            .and_then(|p| p.path.file_name())
-            .map(|name| format!("{}   —   {}", name.to_string_lossy(), tr!(RustTitle)))
-            .unwrap_or_else(|| tr!(RustTitle).into());
+        let viewing = self.page == Page::Image;
+        let title = if viewing {
+            self.current
+                .as_ref()
+                .and_then(|p| p.path.file_name())
+                .map(|name| format!("{}   —   {}", name.to_string_lossy(), tr!(RustTitle)))
+                .unwrap_or_else(|| tr!(RustTitle).into())
+        } else {
+            tr!(AppTitle).into()
+        };
         ctx.window_visuals(self.visuals.clone().theme(self.controls.prefs.theme));
         ctx.on_color_scheme(ctx.callback(Message::Scheme));
         ctx.window_title(title);
@@ -1616,7 +2412,6 @@ impl Component for Viewer {
 
         let loaded = self.current.is_some();
         let mut surface = vec![View::from(SwapChainPanel::new().element_ref(&self.panel))];
-        let viewing = self.page == Page::Image;
         if viewing && !loaded && !self.loading && !self.opening_at_launch {
             let intro = StackPanel::new()
                 .spacing(8.0)
@@ -1632,6 +2427,8 @@ impl Component for Viewer {
                         .horizontal_alignment(HorizontalAlignment::Center),
                     TextBlock::new()
                         .text(tr!(WorkspaceReady))
+                        .text_wrapping(TextWrapping::WrapWholeWords)
+                        .text_alignment(TextAlignment::Center)
                         .horizontal_alignment(HorizontalAlignment::Center),
                 ));
             surface.push(intro.into());
@@ -1672,18 +2469,13 @@ impl Component for Viewer {
         let sampler = self
             .tools
             .sampler(loaded && self.inspector_visible() && self.tab != 0, ctx);
-        let nav = ctx.sender();
         let modal = self.file_actions.modal_guard.clone();
         let canvas = Border::new()
             .on_preview_key_down(RoutedCallback::new(move |key| {
                 if modal.get() || !viewing {
                     return false;
                 }
-                match shortcut(key) {
-                    Some(Action::PlayMotion) => nav.send(Message::Action(Action::PlayMotion)),
-                    Some(_) => true, // already queued by the window
-                    None => false,
-                }
+                shortcut(key).is_some() // already queued by the window
             }))
             .element_ref(&self.canvas)
             .is_tab_stop(viewing)
@@ -1715,9 +2507,13 @@ impl Component for Viewer {
             .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(Contact::Cancel)))
             .on_double_tapped(action(Action::Scale(Zoom::Fit)));
 
-        let scene = self
-            .navigation
-            .overlay(canvas, ctx, viewing && self.crop.is_none());
+        let scene = self.navigation.overlay(
+            canvas,
+            ctx,
+            viewing && self.crop.is_none(),
+            self.light(),
+            self.animations_enabled_cached(),
+        );
         let scene = if viewing && loaded && self.crop.is_none() {
             scene.menu(self.context_menu(ctx))
         } else {
@@ -1759,7 +2555,7 @@ impl Component for Viewer {
                 if self.strip_visible() {
                     content.push(keyed(
                         "filmstrip",
-                        self.strip.view(ctx, self.panels.filmstrip),
+                        self.strip.view(ctx, self.panels.filmstrip, self.light()),
                     ));
                 }
             }

@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+﻿#Requires -Version 7.0
 # Run on an interactive desktop with winapp. All settings and input are disposable.
 param(
     [Parameter(Mandatory)][string]$Integration,
@@ -104,7 +104,7 @@ function Test-ImageMenu {
     $widths = for ($i = 0; $i -lt $imageMenu.Count; $i++) {
         $row = $rows[$i]
         $item = $imageMenu[$i]
-        $expected = $t[$item.GetAttribute('x:Uid')] + ' ' + $item.KeyboardAcceleratorTextOverride
+        $expected = $t[$item.GetAttribute('x:Uid')]
         if (($row.name -replace '\s+', ' ') -cne $expected -or $row.width -le 0 -or $row.height -le 0) {
             throw "Expected visible $tag command '$expected', got '$($row.name)'"
         }
@@ -123,7 +123,8 @@ function Restart-TestViewer {
     $previous = $process.Id
     Invoke-ViewerInput invoke RestartNowButton
     if (!$process.WaitForExit(8000) -or $process.ExitCode -ne 0) { throw 'Failed to close previous language' }
-    $child = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$previous and name='hdr-image-viewer.exe'" |
+    $exeName = [IO.Path]::GetFileName($exe).Replace("'", "''")
+    $child = @(Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$previous and name='$exeName'" |
         Where-Object { $_.ExecutablePath -eq $exe -and $_.CommandLine.Contains($image) })
     if ($child.Count -ne 1) { throw 'Could not identify restarted viewer with original file' }
     $script:process = Get-Process -Id $child[0].ProcessId

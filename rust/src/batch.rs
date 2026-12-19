@@ -108,6 +108,8 @@ impl Drop for Run {
     }
 }
 
+const ROW: f64 = 76.;
+
 struct Batch {
     queue: Queue,
     run: Option<Run>,
@@ -116,6 +118,7 @@ struct Batch {
     format: usize,
     selected: HashSet<usize>,
     anchor: Option<usize>,
+    cursor: Option<usize>,
     scroll: ElementRef<ScrollView>,
     _observer: Option<ElementObservation>,
     metrics: ScrollViewMetrics,
@@ -148,6 +151,7 @@ enum Message {
     Folder,
     Picked(Result<Option<PathBuf>, String>),
     Select(usize, bool, bool),
+    Step(isize, bool),
     SelectAll,
     Remove,
     Clear,
@@ -169,17 +173,20 @@ static FORMATS: std::sync::LazyLock<FormatList> = std::sync::LazyLock::new(|| {
             tr!(BatchFormatGainMapJpeg),
             Some(ExportFormat::Gain(GainCodec::Jpeg, false)),
         ),
-        ("PNG · HDR PQ", Some(ExportFormat::Pq(Codec::Png))),
-        ("PNG · HDR HLG", Some(ExportFormat::Hlg(Codec::Png, 1000))),
+        (tr!(BatchFormatHdrPq), Some(ExportFormat::Pq(Codec::Png))),
+        (
+            tr!(BatchFormatHdrHlg),
+            Some(ExportFormat::Hlg(Codec::Png, 1000)),
+        ),
         (tr!(BatchFormatHdrTiff), Some(ExportFormat::FloatTiff)),
-        ("OpenEXR", Some(ExportFormat::Exr)),
+        (tr!(BatchFormatOpenExr), Some(ExportFormat::Exr)),
         (tr!(BatchFormatOriginal), None),
         (
-            "HEIC · Gain Map",
+            tr!(BatchFormatGainMapHeic),
             Some(ExportFormat::Gain(GainCodec::Heic, false)),
         ),
         (
-            "AVIF · Gain Map",
+            tr!(BatchFormatGainMapAvif),
             Some(ExportFormat::Gain(GainCodec::Avif, false)),
         ),
         ("JPEG XL HDR PQ (.jxl)", Some(ExportFormat::Pq(Codec::Jxl))),
@@ -209,6 +216,38 @@ impl Batch {
                 self.selected.remove(&index);
             }
             self.anchor = Some(index);
+        }
+        self.cursor = Some(index);
+    }
+    fn step_selection(&mut self, delta: isize, shift: bool) {
+        if let Some(next) = step_range(
+            &mut self.selected,
+            &mut self.anchor,
+            &mut self.cursor,
+            self.queue.items.len(),
+            delta,
+            shift,
+        ) {
+            self.scroll_into_view(next);
+        }
+    }
+    fn scroll_into_view(&self, index: usize) {
+        let view_height = self.metrics.viewport_height;
+        if view_height <= 0. {
+            return;
+        }
+        let top = index as f64 * ROW;
+        let bottom = top + ROW;
+        let view_top = self.metrics.vertical_offset;
+        let target = if top < view_top {
+            Some(top)
+        } else if bottom > view_top + view_height {
+            Some((bottom - view_height).max(0.))
+        } else {
+            None
+        };
+        if let Some(y) = target {
+            let _ = self.scroll.request_scroll_to(0., y, false, |_| {});
         }
     }
     fn start(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
@@ -279,7 +318,15 @@ impl Batch {
             Message::Theme(t) => self.theme = t,
             Message::Metrics(v) => self.metrics = v,
             Message::Select(i, ctrl, shift) => self.change_selection(i, ctrl, shift),
-            Message::SelectAll => self.selected = (0..self.queue.items.len()).collect(),
+            Message::Step(delta, shift) => self.step_selection(delta, shift),
+            Message::SelectAll => {
+                let len = self.queue.items.len();
+                self.selected = (0..len).collect();
+                if len > 0 {
+                    self.anchor.get_or_insert(0);
+                    self.cursor = Some(len - 1);
+                }
+            }
             Message::Progress => self.drain(),
             Message::Done(success) => {
                 self.drain();
@@ -338,6 +385,7 @@ impl Batch {
                     self.queue.remove(&self.selected);
                 }
                 self.anchor = None;
+                self.cursor = None;
                 self.selected.clear();
                 self.notice = None;
             }
@@ -380,6 +428,7 @@ impl Component for Batch {
             format: 0,
             selected: HashSet::new(),
             anchor: None,
+            cursor: None,
             scroll,
             _observer: Some(observer),
             metrics: Default::default(),
@@ -400,5 +449,128 @@ impl Component for Batch {
     }
     fn view(&self, _: &Owner, ctx: &mut ViewContext<Self>) -> View {
         self.window(ctx)
+    }
+}
+
+fn step_range(
+    selected: &mut HashSet<usize>,
+    anchor: &mut Option<usize>,
+    cursor: &mut Option<usize>,
+    len: usize,
+    delta: isize,
+    shift: bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let next = match cursor.or(*anchor) {
+        Some(cur) => cur.saturating_add_signed(delta).min(len - 1),
+        None if delta < 0 => len - 1,
+        None => 0,
+    };
+    selected.clear();
+    if shift {
+        let start = *anchor.get_or_insert(next);
+        selected.extend(start.min(next)..=start.max(next));
+    } else {
+        selected.insert(next);
+        *anchor = Some(next);
+    }
+    *cursor = Some(next);
+    Some(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_key_selection_steps_clamps_and_extends_with_shift() {
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+        let mut cursor = None;
+
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 0, 1, false),
+            None
+        );
+
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, 1, false),
+            Some(0)
+        );
+        assert_eq!(selected, HashSet::from([0]));
+
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, 1, false),
+            Some(1)
+        );
+        assert_eq!(selected, HashSet::from([1]));
+        assert_eq!(anchor, Some(1));
+
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, 1, true),
+            Some(2)
+        );
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, 1, true),
+            Some(3)
+        );
+        assert_eq!(selected, HashSet::from([1, 2, 3]));
+        assert_eq!(anchor, Some(1));
+        assert_eq!(cursor, Some(3));
+
+        // Clamp at end.
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, 1, true),
+            Some(3)
+        );
+        assert_eq!(selected, HashSet::from([1, 2, 3]));
+
+        // Reverse with Shift crosses anchor cleanly.
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, -1, true),
+            Some(2)
+        );
+        assert_eq!(selected, HashSet::from([1, 2]));
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, -1, true),
+            Some(1)
+        );
+        assert_eq!(selected, HashSet::from([1]));
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, -1, true),
+            Some(0)
+        );
+        assert_eq!(selected, HashSet::from([0, 1]));
+
+        // Plain Up clamps at 0 and resets anchor.
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 4, -1, false),
+            Some(0)
+        );
+        assert_eq!(selected, HashSet::from([0]));
+        assert_eq!(anchor, Some(0));
+    }
+
+    #[test]
+    fn up_from_empty_selection_selects_last_row() {
+        let mut selected = HashSet::new();
+        let mut anchor = None;
+        let mut cursor = None;
+        assert_eq!(
+            step_range(&mut selected, &mut anchor, &mut cursor, 3, -1, false),
+            Some(2)
+        );
+        assert_eq!(selected, HashSet::from([2]));
+    }
+
+    #[test]
+    fn batch_formats_use_localized_resource_strings() {
+        assert_eq!(FORMATS[3].0, tr!(BatchFormatHdrPq));
+        assert_eq!(FORMATS[4].0, tr!(BatchFormatHdrHlg));
+        assert_eq!(FORMATS[6].0, tr!(BatchFormatOpenExr));
+        assert_eq!(FORMATS[8].0, tr!(BatchFormatGainMapHeic));
+        assert_eq!(FORMATS[9].0, tr!(BatchFormatGainMapAvif));
     }
 }

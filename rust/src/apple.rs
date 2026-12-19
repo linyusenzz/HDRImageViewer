@@ -20,12 +20,30 @@ pub fn metadata(ratio: f32) -> Metadata {
         base_gamut: 0.0,
         alternate_gamut: 1.0,
         rec709: false,
+        base_managed: false,
     }
 }
 
-pub fn xmp(data: &[u8]) -> Option<f32> {
+pub(crate) fn xmp_slice(data: &[u8]) -> Option<&[u8]> {
+    for (open, close) in [
+        (&b"<x:xmpmeta"[..], &b"</x:xmpmeta>"[..]),
+        (&b"<rdf:RDF"[..], &b"</rdf:RDF>"[..]),
+    ] {
+        if let Some(start) = data.windows(open.len()).position(|w| w == open) {
+            let rest = &data[start..];
+            return Some(match rest.windows(close.len()).position(|w| w == close) {
+                Some(end) => &rest[..end + close.len()],
+                None => rest,
+            });
+        }
+    }
     let start = data.iter().position(|&b| b == b'<')?;
-    let text = std::str::from_utf8(&data[start..]).ok()?;
+    Some(&data[start..])
+}
+
+pub fn xmp(data: &[u8]) -> Option<f32> {
+    let slice = xmp_slice(data)?;
+    let text = String::from_utf8_lossy(slice);
     let doc = roxmltree::Document::parse(text.trim_end_matches('\0')).ok()?;
     const KEY: &str = "HDRGainMapHeadroom";
     doc.descendants().find_map(|node| {
@@ -45,8 +63,22 @@ pub fn xmp(data: &[u8]) -> Option<f32> {
 
 pub fn maker(data: &[u8]) -> Option<f32> {
     const PREFIX: &[u8] = b"Apple iOS\0\0\x01";
-    let start = data.windows(PREFIX.len()).position(|s| s == PREFIX)?;
-    let note = &data[start..];
+    let mut offset = 0;
+    while let Some(found) = data
+        .get(offset..)?
+        .windows(PREFIX.len())
+        .position(|s| s == PREFIX)
+    {
+        let start = offset + found;
+        if let Some(ratio) = parse_maker(&data[start..]) {
+            return Some(ratio);
+        }
+        offset = start + PREFIX.len();
+    }
+    None
+}
+
+fn parse_maker(note: &[u8]) -> Option<f32> {
     let little = match note.get(12..14)? {
         b"II" => true,
         b"MM" => false,
@@ -120,7 +152,9 @@ pub fn maker(data: &[u8]) -> Option<f32> {
         Some(_) => 0.8 * a + 1.0,
         None => a,
     };
-    (stops > 0.0 && stops.is_finite()).then(|| stops.min(6.0).exp2())
+    (stops > 0.0 && stops.is_finite())
+        .then(|| stops.min(6.0).exp2())
+        .filter(|&ratio| ratio > 1.0)
 }
 
 #[cfg(test)]
@@ -158,5 +192,30 @@ mod tests {
         assert_eq!(maker(&note), Some(4.0));
         note[24..28].fill(255);
         assert_eq!(maker(&note), None);
+    }
+
+    #[test]
+    fn maker_scans_all_occurrences_after_invalid_or_tagless_prefix() {
+        // First occurrence has invalid endianness; second has valid IFD without tag 33;
+        // third carries the real Apple headroom tags.
+        let mut payload = b"prefixApple iOS\0\0\x01XX\0\0".to_vec();
+        payload.extend(b"Apple iOS\0\0\x01MM\0\x01");
+        payload.extend([0, 1, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0]);
+        let mut valid = b"Apple iOS\0\0\x01MM\0\x02".to_vec();
+        valid.extend([0, 33, 0, 5, 0, 0, 0, 1, 0, 0, 0, 40]);
+        valid.extend([0, 48, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0]);
+        valid.extend([0, 0, 0, 5, 0, 0, 0, 4]);
+        payload.extend(&valid);
+        assert_eq!(maker(&payload), Some(8.0));
+    }
+
+    #[test]
+    fn xmp_extracts_packet_with_wrapper_and_trailing_bytes() {
+        let packet = b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
+            <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+            <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description xmlns:apdi=\"http://ns.apple.com/HDRGainMap/1.0/\" apdi:HDRGainMapHeadroom=\"3.5\"/>\
+            </rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>\xff\x00trailing";
+        assert_eq!(xmp(packet), Some(3.5));
     }
 }

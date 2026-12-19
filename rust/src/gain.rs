@@ -36,6 +36,7 @@ pub struct Metadata {
     pub base_gamut: f32,
     pub alternate_gamut: f32,
     pub rec709: bool,
+    pub base_managed: bool,
 }
 
 impl Metadata {
@@ -92,11 +93,12 @@ impl Metadata {
             base_gamut: 0.0,
             alternate_gamut: 1.0,
             rec709: false,
+            base_managed: false,
         }
         .checked()
     }
 
-    fn adobe(bytes: &[u8]) -> Option<Self> {
+    pub fn adobe(bytes: &[u8]) -> Option<Self> {
         const NS: &str = "http://ns.adobe.com/hdr-gain-map/1.0/";
         let xml = std::str::from_utf8(bytes.get(bytes.iter().position(|&b| b == b'<')?..)?).ok()?;
         let doc = roxmltree::Document::parse(xml.trim_end_matches('\0')).ok()?;
@@ -159,6 +161,7 @@ impl Metadata {
             base_gamut: 0.0,
             alternate_gamut: 1.0,
             rec709: false,
+            base_managed: false,
         }
         .checked()?;
         if flag("BaseRenditionIsHDR", false) {
@@ -220,6 +223,11 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
         let mut id = read_byte(input)?;
         while id == 0xff {
             id = read_byte(input)?;
+        }
+        match id {
+            0x01 | 0xd0..=0xd7 => continue,
+            0x00 | 0xd8 | 0xd9 => return None,
+            _ => {}
         }
         let len = u16::from_be_bytes([read_byte(input)?, read_byte(input)?]).checked_sub(2)?;
         data.resize(len as usize, 0);
@@ -293,7 +301,7 @@ fn scan_end(input: &mut impl BufRead) -> Option<()> {
         match id {
             0xd9 => return Some(()),
             0xd8 => return None, // truncated scan must not consume the next JPEG
-            0 | 0xd0..=0xd7 => {}
+            0 | 1 | 0xd0..=0xd7 => {}
             _ => {
                 let len =
                     u16::from_be_bytes([read_byte(input)?, read_byte(input)?]).checked_sub(2)?;
@@ -303,6 +311,26 @@ fn scan_end(input: &mut impl BufRead) -> Option<()> {
                     return None;
                 }
             }
+        }
+    }
+}
+
+fn find_soi(input: &mut impl BufRead) -> bool {
+    loop {
+        if input.skip_until(0xff).ok().is_none_or(|n| n == 0) {
+            return false;
+        }
+        let Some(mut next) = read_byte(input) else {
+            return false;
+        };
+        while next == 0xff {
+            let Some(b) = read_byte(input) else {
+                return false;
+            };
+            next = b;
+        }
+        if next == 0xd8 {
+            return true;
         }
     }
 }
@@ -335,22 +363,20 @@ fn jpeg_layout(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Met
     // explicit reconstruction metadata and accept only a unique unmarked
     // image when the metadata lives on the primary.
     for index in 0..32 {
-        let Some(mut marker) = read_byte(&mut input) else {
-            break;
-        };
-        while marker == 0 {
-            marker = read_byte(&mut input)?;
-        }
-        if marker != 0xff || read_byte(&mut input)? != 0xd8 {
+        if !find_soi(&mut input) {
             break;
         }
         let start = MAX - input.limit() - 2;
         let mut stream = std::io::Cursor::new([0xff, 0xd8]).chain(&mut input);
-        let gain = header(&mut stream, None)?;
+        let Some(gain) = header(&mut stream, None) else {
+            break;
+        };
         markers.iso |= gain.iso_marker;
         markers.adobe |= gain.adobe;
         markers.apple |= gain.apple;
-        scan_end(&mut stream)?;
+        if scan_end(&mut stream).is_none() {
+            break;
+        }
         let span = (start, MAX - input.limit() - start, gain.gamut);
         if let Some(meta) = gain.iso.or(gain.xmp).or_else(|| {
             gain.apple
@@ -384,7 +410,9 @@ fn jpeg_layout(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Met
 pub fn jpeg_profiles(path: &Path) -> Option<(Metadata, [Vec<u8>; 2])> {
     let mut file = BufReader::new(File::open(path).ok()?);
     let (meta, start, size) = jpeg_layout(&mut file, &mut Jpeg::default())?;
-    if meta.apple || meta.headroom[0] > meta.headroom[1] {
+    if meta.apple
+        || meta.headroom[0].partial_cmp(&meta.headroom[1]) != Some(std::cmp::Ordering::Less)
+    {
         return None;
     }
     let mut profiles = [Vec::new(), Vec::new()];
@@ -493,5 +521,102 @@ mod tests {
         scan_end(&mut bytes).unwrap();
         assert_eq!(bytes, &[0xff, 0xd8]);
         assert!(scan_end(&mut &data[..13]).is_none());
+    }
+
+    #[test]
+    fn jpeg_pair_scans_nonzero_gap_standalone_markers_and_trailing_bytes() {
+        fn jpeg(packet: &[u8]) -> Vec<u8> {
+            let mut data = vec![0xff, 0xd8, 0xff, 0xe1];
+            data.extend(((packet.len() + 2) as u16).to_be_bytes());
+            data.extend(packet);
+            data.extend([0xff, 0xda, 0, 2, 1, 0xff, 0xd9]);
+            data
+        }
+        let empty = jpeg(b"");
+        let apple =
+            jpeg(br#"<x xmlns:a="http://ns.apple.com/HDRGainMap/1.0/" a:HDRGainMapHeadroom="4"/>"#);
+        let marked =
+            jpeg(br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:Version="1.0"/>"#);
+        let real =
+            jpeg(br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:GainMapMax="3"/>"#);
+        let join =
+            |parts: &[&[u8]]| jpeg_pair(std::io::Cursor::new(parts.concat()), &mut Jpeg::default());
+
+        // Non-zero inter-image padding including a leading 0xff before FF D8.
+        let gap = b"MPF-PAD\xff\x00\xff";
+        let mut markers = Jpeg::default();
+        let (meta, bytes) = jpeg_pair(
+            std::io::Cursor::new([empty.as_slice(), gap.as_slice(), apple.as_slice()].concat()),
+            &mut markers,
+        )
+        .unwrap();
+        assert!(meta.apple);
+        assert_eq!(bytes, apple);
+        assert_eq!(
+            markers.span,
+            Some(((empty.len() + gap.len()) as u64, apple.len() as u64))
+        );
+
+        // Trailing EOF/padding/non-JPEG bytes must preserve an unmarked gain map.
+        for trailer in [b"\0\0".as_slice(), b"\xff", b"trailing-bytes"] {
+            let (meta, bytes) = join(&[&apple, &empty, trailer]).unwrap();
+            assert!(meta.apple);
+            assert_eq!(bytes, empty);
+        }
+
+        // Corrupt trailing JPEG after a marked gain map preserves the marked candidate.
+        for trailer in [
+            b"\xff\xd8\xff\xe1\x00\x01".as_slice(),
+            &empty[..empty.len() - 2],
+        ] {
+            let (_, bytes) = join(&[&real, &marked, trailer]).unwrap();
+            assert_eq!(bytes, marked);
+        }
+
+        // Standalone markers (TEM 0x01 and RST0/RST7 0xD0/0xD7) carry no length field.
+        let packet = br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:GainMapMax="3"/>"#;
+        let mut standalone = vec![0xff, 0xd8, 0xff, 0x01, 0xff, 0xd0, 0xff, 0xd7, 0xff, 0xe1];
+        standalone.extend(((packet.len() + 2) as u16).to_be_bytes());
+        standalone.extend(packet);
+        standalone.extend([0xff, 0xda, 0, 2, 1, 0xff, 0xd9]);
+        let (meta, bytes) = join(&[&empty, &standalone]).unwrap();
+        assert_eq!(meta.params[1], [3.0, 3.0, 3.0, 0.0]);
+        assert_eq!(bytes, standalone);
+    }
+
+    #[test]
+    fn jpeg_profiles_requires_strictly_increasing_headroom() {
+        fn jpeg(packet: &[u8]) -> Vec<u8> {
+            let mut data = vec![0xff, 0xd8, 0xff, 0xe1];
+            data.extend(((packet.len() + 2) as u16).to_be_bytes());
+            data.extend(packet);
+            data.extend([0xff, 0xda, 0, 2, 1, 0xff, 0xd9]);
+            data
+        }
+        let empty = jpeg(b"");
+        let path =
+            std::env::temp_dir().join(format!("hdr-gain-headroom-{}.jpg", std::process::id()));
+        let equal = jpeg(
+            br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:GainMapMax="2" g:HDRCapacityMin="1" g:HDRCapacityMax="1"/>"#,
+        );
+        std::fs::write(&path, [empty.as_slice(), equal.as_slice()].concat()).unwrap();
+        let equal_result = jpeg_profiles(&path);
+
+        let inverted = jpeg(
+            br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:GainMapMax="2" g:BaseRenditionIsHDR="True"/>"#,
+        );
+        std::fs::write(&path, [empty.as_slice(), inverted.as_slice()].concat()).unwrap();
+        let inverted_result = jpeg_profiles(&path);
+
+        let valid = jpeg(
+            br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:GainMapMax="2" g:HDRCapacityMin="0" g:HDRCapacityMax="2"/>"#,
+        );
+        std::fs::write(&path, [empty.as_slice(), valid.as_slice()].concat()).unwrap();
+        let valid_result = jpeg_profiles(&path);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(equal_result.is_none());
+        assert!(inverted_result.is_none());
+        assert!(valid_result.is_some());
     }
 }

@@ -3,7 +3,7 @@
 use super::Snapshot;
 use std::{
     collections::BTreeMap,
-    io::{Read, Seek, SeekFrom},
+    io::{ErrorKind, Read, Seek, SeekFrom},
 };
 
 #[derive(Clone, Copy)]
@@ -79,9 +79,17 @@ impl Directory {
             return None;
         }
         let mut entries = vec![0; count * 12];
-        input.read_exact(&mut entries).ok()?;
+        let mut filled = 0;
+        while filled < entries.len() {
+            match input.read(&mut entries[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
         let mut selected = BTreeMap::new();
-        for entry in entries.as_chunks::<12>().0 {
+        for entry in entries[..filled].as_chunks::<12>().0 {
             let tag = order.short(entry);
             if !matches!(
                 tag,

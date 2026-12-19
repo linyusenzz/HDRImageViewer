@@ -17,8 +17,6 @@ fn heading(text: &'static str) -> TextBlock {
     strong(text).font_size(20.)
 }
 
-const ROW: f64 = 76.;
-
 impl Batch {
     fn light(&self) -> bool {
         self.theme == WindowTheme::Light
@@ -241,6 +239,14 @@ impl Batch {
                         sender.send(Message::Remove)
                     }
                     (VirtualKey(0x41), InputModifiers::CONTROL) => sender.send(Message::SelectAll),
+                    (VirtualKey::UP, InputModifiers::NONE) => sender.send(Message::Step(-1, false)),
+                    (VirtualKey::UP, InputModifiers::SHIFT) => sender.send(Message::Step(-1, true)),
+                    (VirtualKey::DOWN, InputModifiers::NONE) => {
+                        sender.send(Message::Step(1, false))
+                    }
+                    (VirtualKey::DOWN, InputModifiers::SHIFT) => {
+                        sender.send(Message::Step(1, true))
+                    }
                     _ => false,
                 }
             }))

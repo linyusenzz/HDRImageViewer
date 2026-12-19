@@ -5,6 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 #[derive(Default, Debug, Clone)]
 pub struct Video {
     brand: Option<String>,
+    compatible: Vec<String>,
     codec: Option<String>,
     dimensions: Option<(u16, u16)>,
     depth: Option<(u8, u8)>,
@@ -25,6 +26,20 @@ impl Video {
             None | Some(0 | 2) => self.depth.is_some_and(|(luma, _)| luma > 8),
             _ => false,
         }
+    }
+
+    pub fn has_hdr_signal(&self) -> bool {
+        match self.color {
+            Some([primaries, transfer, _]) => {
+                matches!(transfer, 16 | 18)
+                    || (primaries == 9 && self.depth.is_some_and(|(luma, _)| luma >= 10))
+            }
+            None => false,
+        }
+    }
+
+    pub fn compatible_brands(&self) -> &[String] {
+        &self.compatible
     }
 
     pub fn format(&self) -> String {
@@ -103,6 +118,73 @@ fn prefix<const N: usize>(input: &mut (impl Read + Seek), body: Span) -> Option<
     Some(bytes)
 }
 
+fn read_bounded(input: &mut (impl Read + Seek), body: Span, limit: usize) -> Option<Vec<u8>> {
+    let len = usize::try_from(body.len.min(limit as u64)).ok()?;
+    let mut bytes = vec![0; len];
+    input.seek(SeekFrom::Start(body.start)).ok()?;
+    input.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn read_exact_bounded(input: &mut (impl Read + Seek), body: Span, limit: usize) -> Option<Vec<u8>> {
+    let len = usize::try_from(body.len).ok()?;
+    if len > limit {
+        return None;
+    }
+    let mut bytes = vec![0; len];
+    input.seek(SeekFrom::Start(body.start)).ok()?;
+    input.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn brand_text(bytes: &[u8]) -> Option<String> {
+    if !bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn avcc_depth(data: &[u8]) -> Option<(u8, u8)> {
+    if data.len() < 7 || data[0] != 1 {
+        return None;
+    }
+    let profile = data[1];
+    let sps_count = usize::from(data[5] & 0x1f);
+    let mut pos = 6usize;
+    for _ in 0..sps_count {
+        let end = pos.checked_add(2)?;
+        let len = usize::from(word(data.get(pos..end)?, 0));
+        pos = end.checked_add(len)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+    let pps_count = usize::from(*data.get(pos)?);
+    pos += 1;
+    for _ in 0..pps_count {
+        let end = pos.checked_add(2)?;
+        let len = usize::from(word(data.get(pos..end)?, 0));
+        pos = end.checked_add(len)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+    if !matches!(profile, 66 | 77 | 88) && pos + 3 <= data.len() {
+        let luma = 8 + (data[pos + 1] & 7);
+        let chroma = 8 + (data[pos + 2] & 7);
+        if luma <= 14 && chroma <= 14 {
+            return Some((luma, chroma));
+        }
+    }
+    match profile {
+        66 | 77 | 88 | 100 => Some((8, 8)),
+        110 => Some((10, 10)),
+        _ => None,
+    }
+}
+
 fn scan(
     input: &mut (impl Read + Seek),
     range: Span,
@@ -137,10 +219,23 @@ fn scan(
         }
         match (level, &kind) {
             (0, b"ftyp") => {
-                if let Some(brand) = prefix::<4>(input, body)
-                    && brand.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
+                if let Some(ftyp) = read_bounded(input, body, 4096)
+                    && let Some(major) = ftyp.get(..4).and_then(brand_text)
                 {
-                    v.brand = Some(String::from_utf8_lossy(&brand).trim().to_owned());
+                    v.brand = Some(major);
+                    v.compatible.clear();
+                    if let Some(rest) = ftyp.get(8..) {
+                        for chunk in rest.as_chunks::<4>().0 {
+                            if let Some(brand) = brand_text(chunk)
+                                && !v
+                                    .compatible
+                                    .iter()
+                                    .any(|existing| existing.eq_ignore_ascii_case(&brand))
+                            {
+                                v.compatible.push(brand);
+                            }
+                        }
+                    }
                 }
             }
             (
@@ -181,10 +276,65 @@ fn scan(
                     };
                     let chroma = ["4:0:0", "4:2:0", "4:2:2", "4:4:4"][usize::from(h[16] & 3)];
                     v.depth = Some((8 + (h[17] & 7), 8 + (h[18] & 7)));
+                    let name = if profile.is_empty() {
+                        "HEVC".to_owned()
+                    } else {
+                        format!("HEVC {profile}")
+                    };
                     v.codec = Some(format!(
-                        "HEVC {profile} · L{:.1} · {chroma}",
+                        "{name} · L{:.1} · {chroma}",
                         f32::from(h[12]) / 30.
                     ));
+                }
+            }
+            (7, b"av1C") => {
+                if let Some(c) = prefix::<4>(input, body)
+                    && c[0] == 0x81
+                {
+                    let seq_profile = (c[1] >> 5) & 7;
+                    let high_bitdepth = c[2] & 0x40 != 0;
+                    let twelve_bit = c[2] & 0x20 != 0;
+                    let depth = if high_bitdepth {
+                        if seq_profile == 2 && twelve_bit {
+                            12
+                        } else {
+                            10
+                        }
+                    } else {
+                        8
+                    };
+                    v.depth = Some((depth, depth));
+                }
+            }
+            (7, b"vpcC") => {
+                if let Some(c) = prefix::<8>(input, body)
+                    && c[0] <= 1
+                {
+                    let depth = c[6] >> 4;
+                    if matches!(depth, 8 | 10 | 12) {
+                        v.depth = Some((depth, depth));
+                    }
+                    if c[0] == 1
+                        && v.color.is_none()
+                        && let Some(full_box) = prefix::<10>(input, body)
+                    {
+                        let cicp = [
+                            u16::from(full_box[7]),
+                            u16::from(full_box[8]),
+                            u16::from(full_box[9]),
+                        ];
+                        if cicp.iter().any(|&code| !matches!(code, 0 | 2)) {
+                            v.color = Some(cicp);
+                            v.full = Some(full_box[6] & 1 != 0);
+                        }
+                    }
+                }
+            }
+            (7, b"avcC") => {
+                if let Some(data) = read_exact_bounded(input, body, 65536)
+                    && let Some(depth) = avcc_depth(&data)
+                {
+                    v.depth = Some(depth);
                 }
             }
             (7, b"colr") => {

@@ -368,7 +368,8 @@ impl Layers {
             } else {
                 mix(bg, hue, wash)
             };
-            if (i % W).is_multiple_of(80) || (i / W).is_multiple_of(80) {
+            let (x, y) = (i % W, i / W);
+            if x.is_multiple_of(80) || x == W - 1 || y.is_multiple_of(80) {
                 *pixel = mix(*pixel, ink, 0.045);
             }
             let Some(b) = bins.get(i) else { continue };
@@ -391,17 +392,12 @@ impl Layers {
             } else if n > 0 {
                 let t = (1. + n as f32).ln() / peak;
                 let alpha = (48. + 192. * t.powf(0.65)) / 255.;
-                *pixel = mix(*pixel, mix(hue, [255; 3], 0.35), alpha);
-            }
-        }
-        for (index, stroke) in strokes().iter().enumerate() {
-            if index != 0 && !layers.outlines[index - 1] {
-                continue;
-            }
-            let opacity = if index == 0 { 0.52 } else { 0.38 };
-            for &(pos, coverage) in &stroke.0 {
-                let pixel = &mut pixels[pos as usize];
-                *pixel = mix(*pixel, ink, coverage * opacity);
+                let chroma = if hue == [0; 3] {
+                    illustration((x as f32 + 0.5) * STEP, (y as f32 + 0.5) * STEP)
+                } else {
+                    hue
+                };
+                *pixel = mix(*pixel, mix(chroma, [255; 3], 0.35), alpha);
             }
         }
         if layers.non_physical
@@ -421,7 +417,7 @@ impl Layers {
                 if bits >> layers.filter == 0 {
                     continue;
                 }
-                for offset in -2isize..=2 {
+                for offset in -1isize..=1 {
                     for dx in [offset, -offset] {
                         if let (Some(x), Some(y)) = (
                             (i % W).checked_add_signed(dx),
@@ -437,6 +433,16 @@ impl Layers {
                         }
                     }
                 }
+            }
+        }
+        for (index, stroke) in strokes().iter().enumerate() {
+            if index != 0 && !layers.outlines[index - 1] {
+                continue;
+            }
+            let opacity = if index == 0 { 0.8 } else { 0.55 };
+            for &(pos, coverage) in &stroke.0 {
+                let pixel = &mut pixels[pos as usize];
+                *pixel = mix(*pixel, ink, coverage * opacity);
             }
         }
         plot(
@@ -583,5 +589,78 @@ mod tests {
                 ..layers
             })
         );
+    }
+
+    #[test]
+    fn tolerance_band_renders_spectral_hue_right_grid_and_3x3_crosses() {
+        let diag = diagram();
+        // Locate a tolerance-band physical bin whose bin center falls outside the locus.
+        let (tolerance_idx, tolerance_rgb) = (0..W * H)
+            .find_map(|i| {
+                if diag.background[i] != [0; 3] {
+                    return None;
+                }
+                let x = (i % W) as f32 * STEP + 0.0005;
+                let y = (i / W) as f32 * STEP + 0.0005;
+                if !diag.physical([x, y], i) {
+                    return None;
+                }
+                // Convert xyY (Y = 1) back to linear sRGB so chromaticity() recovers [x, y].
+                let z = 1. - x - y;
+                let rgb = [
+                    3.24097 * x / y - 1.5373832 - 0.49861076 * z / y,
+                    -0.96924365 * x / y + 1.8759675 + 0.04155506 * z / y,
+                    0.05563008 * x / y - 0.20397696 + 1.0569715 * z / y,
+                ];
+                let recovered = chromaticity(rgb)?;
+                (bin(recovered) == Some(i) && diag.physical(recovered, i)).then_some((i, rgb))
+            })
+            .expect("expected a physical bin in the locus tolerance band");
+        let p3_red = chromaticity(tolerance_rgb).unwrap();
+        assert!(physical(p3_red));
+        let mut d = Distribution::new();
+        d.add(tolerance_rgb, 100.);
+        assert_eq!(d.counts(0).physical, 1);
+        let layers = Layers {
+            outlines: [false; 3],
+            ..Default::default()
+        };
+        let bmp = d.draw(layers);
+        let px = |x: usize, y: usize| {
+            let row = H - 1 - y;
+            let off = super::super::thumbnail::HEADER + (row * W + x) * 4;
+            [bmp[off + 2], bmp[off + 1], bmp[off]]
+        };
+        let dot = px(tolerance_idx % W, tolerance_idx / W);
+        // Must render a vivid spectral hue, not flat gray (R == G == B).
+        assert!(
+            dot[0] != dot[1] || dot[1] != dot[2],
+            "tolerance-band dot rendered gray: {dot:?}"
+        );
+        // Right-edge x = 0.8 (x = W - 1) grid line is distinct from x = W - 2.
+        let empty = Layers {
+            outlines: [false; 3],
+            ..Default::default()
+        }
+        .empty_plot();
+        let at = |x: usize, y: usize| {
+            let off = super::super::thumbnail::HEADER + ((H - 1 - y) * W + x) * 4;
+            [empty[off + 2], empty[off + 1], empty[off]]
+        };
+        assert_ne!(at(W - 1, 10), at(W - 2, 10));
+
+        // Non-physical cross is 3x3 (distance 1 lit, distance 2 not lit).
+        let mut np = Distribution::new();
+        let bad = [1.0, 0.0, -0.08];
+        np.add(bad, 50.);
+        let bad_bin = bin(chromaticity(bad).unwrap()).unwrap();
+        let (bx, by) = (bad_bin % W, bad_bin / W);
+        let np_bmp = np.draw(layers);
+        let np_px = |x: usize, y: usize| {
+            let off = super::super::thumbnail::HEADER + ((H - 1 - y) * W + x) * 4;
+            [np_bmp[off + 2], np_bmp[off + 1], np_bmp[off]]
+        };
+        assert_eq!(np_px(bx + 1, by + 1), [255, 125, 133]);
+        assert_ne!(np_px(bx + 2, by + 2), [255, 125, 133]);
     }
 }

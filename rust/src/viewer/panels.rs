@@ -84,6 +84,7 @@ pub(super) struct Panels {
     pub(super) filmstrip: Entrance,
     pub(super) crop: Entrance,
     pub(super) comparison: Entrance,
+    pub(super) page: Entrance,
     toolbar: Option<Slide>,
     tick: Option<ComponentTimer>,
 }
@@ -91,6 +92,7 @@ pub(super) struct Panels {
 #[derive(PartialEq, Clone, Copy)]
 pub(super) struct Layout {
     viewing: bool,
+    page: super::Page,
     wide: bool,
     inspector: bool,
     tab: Option<usize>,
@@ -138,10 +140,27 @@ impl Panels {
             || self.filmstrip.active()
             || self.crop.active()
             || self.comparison.active()
+            || self.page.active()
     }
 
     fn sync(&mut self, old: Layout, new: Layout, animate: bool, now: Instant) {
-        if !animate || !old.can_animate(new) {
+        if !animate {
+            *self = Self::default();
+            return;
+        }
+        if new.page != super::Page::Image {
+            let page_changed = old.page != new.page;
+            let mut page = self.page;
+            page.sync(true, page_changed, now);
+            *self = Self {
+                page,
+                tick: self.tick.take(),
+                ..Self::default()
+            };
+            return;
+        }
+        self.page = Entrance::default();
+        if !old.can_animate(new) {
             *self = Self::default();
             return;
         }
@@ -191,6 +210,7 @@ impl Viewer {
         let inspector = self.inspector_visible();
         Layout {
             viewing: self.page == Page::Image && !self.opening_at_launch,
+            page: self.page,
             wide: self.chrome.wide(),
             inspector,
             tab: (inspector && !self.loading).then_some(self.tab),
@@ -230,6 +250,7 @@ mod tests {
 
     const WIDE: Layout = Layout {
         viewing: true,
+        page: super::Page::Image,
         wide: true,
         inspector: true,
         tab: Some(0),
@@ -490,5 +511,32 @@ mod tests {
         assert!(panels.toolbar.is_none());
         assert_eq!(panels.toolbar_level(), 1.);
         assert!(panels.inspector_moving());
+    }
+
+    #[test]
+    fn settings_and_about_pages_enter_with_motion_and_respect_reduced_motion() {
+        let mut panels = Panels::default();
+        let start = Instant::now();
+        let settings = Layout {
+            viewing: false,
+            page: super::Page::Settings,
+            ..WIDE
+        };
+        let about = Layout {
+            viewing: false,
+            page: super::Page::About,
+            ..WIDE
+        };
+        panels.sync(WIDE, settings, true, start);
+        assert!(panels.page.active() && panels.moving());
+        assert_eq!(panels.page.level(start), 0.);
+        panels.sync(settings, settings, true, start + Duration::from_millis(200));
+        assert!(!panels.page.active());
+        panels.sync(settings, about, true, start + Duration::from_millis(210));
+        assert!(panels.page.active());
+        panels.sync(about, about, false, start + Duration::from_millis(220));
+        assert!(!panels.moving());
+        panels.sync(WIDE, settings, false, start + Duration::from_millis(230));
+        assert!(!panels.moving());
     }
 }

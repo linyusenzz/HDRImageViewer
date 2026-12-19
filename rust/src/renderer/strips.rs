@@ -462,6 +462,7 @@ mod tests {
                     base_gamut: 0.,
                     alternate_gamut: 0.,
                     rec709: false,
+                    base_managed: false,
                 },
             );
             r.load(&image).unwrap();
@@ -477,16 +478,26 @@ mod tests {
                 let want = 203. / 80. * if (j / 32) % 2 == 0 { 1. } else { 2. };
                 assert!((px - want).abs() < 0.015, "{w}/{m} at {i}: {px} vs {want}");
             }
-            let area = if vertical {
+            let oversized = if vertical {
                 [1, 9, 2, w - 19]
             } else {
                 [9, 1, w - 19, 2]
             };
+            assert!(r.jpeg_crop(oversized).is_err());
+            // Keep the preserved crop within the 8192 px libuhdr limit while
+            // still spanning both base and gain strip seams.
+            let (origin, span) = (6_009, 8_192);
+            let area = if vertical {
+                [1, origin, 2, span]
+            } else {
+                [origin, 1, span, 2]
+            };
             let crop = r.jpeg_crop(area).unwrap();
             assert_eq!((crop.base.width, crop.base.height), (area[2], area[3]));
             assert!(crop.base.pixels.iter().all(|&v| v == 255));
-            let start = 9 * m / w;
-            let length = ((w - 10) * m).div_ceil(w) - start;
+            let start = (u64::from(origin) * u64::from(m) / u64::from(w)) as u32;
+            let length =
+                (u64::from(origin + span) * u64::from(m)).div_ceil(u64::from(w)) as u32 - start;
             let expected = if vertical { (2, length) } else { (length, 2) };
             assert_eq!((crop.gain.width, crop.gain.height), expected);
             for (i, px) in crop.gain.pixels.as_chunks::<4>().0.iter().enumerate() {

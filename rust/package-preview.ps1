@@ -19,6 +19,14 @@ foreach ($name in 'HdrImageViewer.Native.dll','libheif.dll','libuhdr.dll','libhe
         throw "Missing required native component $name"
     }
 }
+if (Test-Path -LiteralPath (Join-Path $codecDir 'HdrImageViewer.Native.dll') -PathType Leaf) {
+    foreach ($pattern in 'libOpenEXR-*.dll','libOpenEXRCore-*.dll','libIex-*.dll','libIlmThread-*.dll') {
+        $found = @(Get-ChildItem -LiteralPath $codecDir -File -Filter $pattern)
+        if ($found.Count -eq 0) {
+            throw "Missing required OpenEXR runtime DLL matching $pattern alongside HdrImageViewer.Native.dll"
+        }
+    }
+}
 $oldEncoding = [Console]::OutputEncoding
 try {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)

@@ -1,9 +1,10 @@
 //! A shared, immutable directory snapshot. Navigation, the strip and texture
 //! prefetch all borrow the same sorted list until Windows reports a change.
 use super::supported;
+mod order;
 use std::{
-    cmp::Ordering,
     collections::VecDeque,
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -11,12 +12,25 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HANDLE, WAIT_TIMEOUT},
-        Globalization::{CompareStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS},
+        Globalization::{CSTR_EQUAL, CompareStringOrdinal},
         Storage::FileSystem::*,
         System::Threading::WaitForSingleObject,
     },
-    core::{HSTRING, PCWSTR},
+    core::HSTRING,
 };
+
+fn same_name(left: &OsStr, right: &OsStr) -> bool {
+    if left.as_encoded_bytes().is_ascii() && right.as_encoded_bytes().is_ascii() {
+        return left.eq_ignore_ascii_case(right);
+    }
+    // File identity uses ordinal case folding even when the directory
+    // comparator equates different spellings, punctuation or numeric runs.
+    unsafe { CompareStringOrdinal(&HSTRING::from(left), &HSTRING::from(right), true) == CSTR_EQUAL }
+}
+
+pub fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    same_name(left.as_os_str(), right.as_os_str())
+}
 
 #[derive(Clone, Default)]
 pub struct Album {
@@ -42,33 +56,39 @@ impl Album {
     }
 
     fn at(paths: Arc<[PathBuf]>, path: &Path, explicit: bool) -> Self {
-        let name = HSTRING::from(path.file_name().unwrap_or_default());
         let index = if explicit {
-            paths.iter().position(|p| p == path).ok_or(0)
+            paths
+                .iter()
+                .position(|p| p == path)
+                .or_else(|| {
+                    paths
+                        .iter()
+                        .position(|p| same_name(p.as_os_str(), path.as_os_str()))
+                })
+                .ok_or(0)
         } else {
-            paths.binary_search_by(|p| {
-                let candidate = HSTRING::from(p.file_name().unwrap_or_default());
-                natural(&candidate, &name)
-            })
+            let name = path.file_name().unwrap_or_default();
+            let key = HSTRING::from(name);
+            let order = order::current();
+            paths
+                .binary_search_by(|p| {
+                    let candidate = HSTRING::from(p.file_name().unwrap_or_default());
+                    order.compare(&candidate, &key)
+                })
+                .or_else(|index| {
+                    // A differently cased command-line name can sort anywhere
+                    // within a whole run of equivalent numbers (01, 001, 1).
+                    paths
+                        .iter()
+                        .position(|p| p.file_name().is_some_and(|s| same_name(s, name)))
+                        .ok_or(index)
+                })
         };
         match index {
             Ok(index) => Self { paths, index },
             Err(index) => {
                 // A user may open a hidden path, or the current file may have
                 // vanished. Keep its position without altering the shared list.
-                if let Some(found) = paths
-                    .get(index.saturating_sub(1)..(index + 1).min(paths.len()))
-                    .and_then(|items| {
-                        items
-                            .iter()
-                            .position(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
-                    })
-                {
-                    return Self {
-                        paths,
-                        index: index.saturating_sub(1) + found,
-                    };
-                }
                 let mut copy = paths.to_vec();
                 copy.insert(index, path.to_owned());
                 Self {
@@ -77,28 +97,6 @@ impl Album {
                 }
             }
         }
-    }
-}
-
-fn natural(left: &HSTRING, right: &HSTRING) -> Ordering {
-    // Ignore case and sort numeric runs using the user's locale. Break ties
-    // (1.jpg and 01.jpg) by ordinal UTF-16, as in FolderImageIndexCache.
-    let result = unsafe {
-        CompareStringEx(
-            PCWSTR::null(),
-            NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
-            left,
-            right,
-            None,
-            None,
-            None,
-        )
-    }
-    .0;
-    match result {
-        1 => Ordering::Less,
-        3 => Ordering::Greater,
-        _ => left[..].cmp(&right[..]),
     }
 }
 
@@ -127,7 +125,8 @@ fn scan(dir: &Path, cancelled: impl Fn() -> bool) -> Result<Arc<[PathBuf]>, Stri
     if cancelled() {
         return Err(tr!(ScanCancelled).into());
     }
-    names.sort_unstable_by(natural);
+    let order = order::current();
+    names.sort_unstable_by(|a, b| order.compare(a, b));
     Ok(names
         .into_iter()
         .map(|name| dir.join(name.to_os_string()))
@@ -185,7 +184,7 @@ impl Catalog {
         let mut lru = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = lru
             .iter()
-            .position(|(path, _)| path == dir)
+            .position(|(path, _)| same_path(path, dir))
             .and_then(|index| lru.remove(index))
             .unwrap_or_else(|| (dir.to_owned(), Directory::default()));
         let value = entry.1.clone();
@@ -269,6 +268,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_case_aliases_does_not_insert_duplicate_files() {
+        // The ordinal tie-breaker can place x0001 after the whole group
+        // even though the existing name is the first equivalent number.
+        for (names, alias) in [
+            (["X0001.png", "X01.png", "X1.png"], "x0001.png"),
+            (["Ä1.png", "Ä2.png", "Ä3.png"], "ä1.png"),
+        ] {
+            let paths: Arc<[PathBuf]> = names.map(PathBuf::from).into();
+            for explicit in [false, true] {
+                let album = Album::at(paths.clone(), Path::new(alias), explicit);
+                assert!(Arc::ptr_eq(&paths, &album.paths), "{alias} {explicit}");
+                assert_eq!(album.index, 0);
+                assert_eq!(album.target(1), Some(paths[1].as_path()));
+            }
+        }
+    }
+
+    #[test]
     fn cache_and_watchers_track_folder_changes() -> Result<(), String> {
         let folder = std::env::temp_dir().join(format!("hdr-directory-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
@@ -312,6 +329,20 @@ mod tests {
         }
         std::fs::remove_dir(folder).unwrap();
         Ok(())
+    }
+
+    #[test]
+    fn same_path_matches_windows_ascii_and_unicode_case_aliases() {
+        assert!(same_path(
+            Path::new(r"C:\Photos\x0001.png"),
+            Path::new(r"c:\photos\X0001.png")
+        ));
+        assert!(same_path(
+            Path::new(r"C:\Photos\école.png"),
+            Path::new(r"C:\Photos\École.png")
+        ));
+        assert!(!same_path(Path::new("x0001.png"), Path::new("x01.png")));
+        assert!(!same_path(Path::new("a.png"), Path::new("ä.png")));
     }
 
     #[test]

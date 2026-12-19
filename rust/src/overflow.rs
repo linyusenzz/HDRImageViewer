@@ -8,12 +8,17 @@ use std::{
 };
 use windows::{
     Foundation::EventHandler,
+    Win32::{
+        Foundation::{HWND, POINT},
+        Graphics::Gdi::ScreenToClient,
+        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetCursorPos},
+    },
     core::{
-        AgileReference, EventRevoker, HRESULT, HSTRING, IInspectable_Vtbl, Interface, Result,
-        RuntimeName, RuntimeType, factory, imp,
+        AgileReference, EventRevoker, HRESULT, HSTRING, IInspectable, IInspectable_Vtbl, Interface,
+        Result, RuntimeName, RuntimeType, factory, imp,
     },
 };
-use windows_collections::IObservableVector;
+use windows_collections::{IMap, IObservableVector, IVector, IVectorView};
 
 type Ptr = *mut c_void;
 type Get<T> = unsafe extern "system" fn(Ptr, *mut T) -> HRESULT;
@@ -27,6 +32,9 @@ pub struct FocusVtbl {
     base: IInspectable_Vtbl,
     add: unsafe extern "system" fn(Ptr, Ptr, *mut i64) -> HRESULT,
     remove: unsafe extern "system" fn(Ptr, i64) -> HRESULT,
+    before_focused: [usize; 17],
+    get_focused: unsafe extern "system" fn(Ptr, *mut Ptr) -> HRESULT,
+    get_focused_with_root: unsafe extern "system" fn(Ptr, Ptr, *mut Ptr) -> HRESULT,
 }
 
 imp::define_interface!(
@@ -102,6 +110,10 @@ pub struct TreeVtbl {
     find_elements: [usize; 4],
     child: unsafe extern "system" fn(Ptr, Ptr, i32, *mut Ptr) -> HRESULT,
     count: unsafe extern "system" fn(Ptr, Ptr, *mut i32) -> HRESULT,
+    parent: usize,
+    disconnect: usize,
+    open_popups: usize,
+    open_popups_for_root: unsafe extern "system" fn(Ptr, Ptr, *mut Ptr) -> HRESULT,
 }
 
 imp::define_winrt_interface!(
@@ -117,6 +129,216 @@ pub struct AutomationVtbl {
     base: IInspectable_Vtbl,
     before_id: [usize; 7],
     id: unsafe extern "system" fn(Ptr, Ptr, *mut HSTRING) -> HRESULT,
+    set_id: unsafe extern "system" fn(Ptr, Ptr, Ptr) -> HRESULT,
+}
+
+imp::define_interface!(
+    Popup,
+    PopupVtbl,
+    0x4e3ab19d_2f95_579c_9535_906c58629437,
+    inspectable
+);
+impl RuntimeName for Popup {
+    const NAME: &'static str = "Microsoft.UI.Xaml.Controls.Primitives.Popup";
+}
+impl RuntimeType for Popup {
+    const SIGNATURE: imp::ConstBuffer = {
+        imp::define_winrt_interface!(
+            DefaultInterface,
+            PopupVtbl,
+            0x4e3ab19d_2f95_579c_9535_906c58629437
+        );
+        imp::ConstBuffer::for_class::<Self, DefaultInterface>()
+    };
+}
+#[repr(C)]
+pub struct PopupVtbl {
+    base: IInspectable_Vtbl,
+    child: Get<Ptr>,
+    set_child: usize,
+    is_open: Get<bool>,
+}
+
+imp::define_winrt_interface!(
+    MenuFlyoutItem,
+    MenuFlyoutItemVtbl,
+    0x4252df5a_44f9_5ee8_b1cc_53de9aaa4095
+);
+#[repr(C)]
+pub struct MenuFlyoutItemVtbl {
+    base: IInspectable_Vtbl,
+    text: Get<HSTRING>,
+    set_text: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
+    before_icon: [usize; 5],
+    set_icon: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
+    accel: usize,
+    set_accel: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
+}
+
+imp::define_interface!(
+    MenuFlyoutItemBase,
+    IInspectable_Vtbl,
+    0x4bee2715_44a1_5f94_86e8_02ddbe3dc6b9,
+    inspectable
+);
+impl RuntimeName for MenuFlyoutItemBase {
+    const NAME: &'static str = "Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase";
+}
+impl RuntimeType for MenuFlyoutItemBase {
+    const SIGNATURE: imp::ConstBuffer = {
+        imp::define_winrt_interface!(
+            DefaultInterface,
+            IInspectable_Vtbl,
+            0x4bee2715_44a1_5f94_86e8_02ddbe3dc6b9
+        );
+        imp::ConstBuffer::for_class::<Self, DefaultInterface>()
+    };
+}
+
+imp::define_winrt_interface!(
+    MenuFlyout,
+    MenuFlyoutVtbl,
+    0xf4c77c6c_1fa5_5d85_8559_5d02b7d4e5e7
+);
+#[repr(C)]
+pub struct MenuFlyoutVtbl {
+    base: IInspectable_Vtbl,
+    items: Get<Ptr>,
+}
+
+imp::define_winrt_interface!(
+    IconElement,
+    IInspectable_Vtbl,
+    0x18f69350_279e_50ea_8d23_138e717ed939
+);
+imp::define_winrt_interface!(
+    Brush,
+    IInspectable_Vtbl,
+    0x2de3cb83_1329_5679_88f8_c822bc5442cb
+);
+imp::define_winrt_interface!(
+    FontFamily,
+    IInspectable_Vtbl,
+    0x18fa5bc1_7294_527c_bb02_b213e0b3a2a3
+);
+impl RuntimeName for FontFamily {
+    const NAME: &'static str = "Microsoft.UI.Xaml.Media.FontFamily";
+}
+imp::define_winrt_interface!(
+    FontFamilyFactory,
+    FontFamilyFactoryVtbl,
+    0x61b88a77_d0f9_5e9e_8c28_eda01fede22e
+);
+#[repr(C)]
+pub struct FontFamilyFactoryVtbl {
+    base: IInspectable_Vtbl,
+    create_instance_with_name:
+        unsafe extern "system" fn(Ptr, Ptr, Ptr, *mut Ptr, *mut Ptr) -> HRESULT,
+}
+
+imp::define_winrt_interface!(
+    ApplicationNative,
+    ApplicationNativeVtbl,
+    0x06a8f4e7_1146_55af_820d_ebd55643b021
+);
+impl RuntimeName for ApplicationNative {
+    const NAME: &'static str = "Microsoft.UI.Xaml.Application";
+}
+#[repr(C)]
+pub struct ApplicationNativeVtbl {
+    base: IInspectable_Vtbl,
+    resources: Get<Ptr>,
+}
+
+imp::define_winrt_interface!(
+    ApplicationStatics,
+    ApplicationStaticsVtbl,
+    0x4e0d09f5_4358_512c_a987_503b52848e95
+);
+#[repr(C)]
+pub struct ApplicationStaticsVtbl {
+    base: IInspectable_Vtbl,
+    current: Get<Ptr>,
+}
+
+imp::define_winrt_interface!(Control, ControlVtbl, 0x857d6e8a_d45a_5c69_a99c_bf6a5c54fb38);
+#[repr(C)]
+pub struct ControlVtbl {
+    base: IInspectable_Vtbl,
+    before_font_size: [usize; 6],
+    font_size: usize,
+    set_font_size: unsafe extern "system" fn(Ptr, f64) -> HRESULT,
+    font_family: usize,
+    set_font_family: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
+    before_fg: [usize; 9],
+    set_foreground: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
+    before_bg: [usize; 15],
+    set_background: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
+}
+
+imp::define_winrt_interface!(
+    TextBlockNative,
+    TextBlockNativeVtbl,
+    0x1ac8d84f_392c_5c7e_83f5_a53e3bf0abb0
+);
+#[repr(C)]
+pub struct TextBlockNativeVtbl {
+    base: IInspectable_Vtbl,
+    before_selected: [usize; 31],
+    selected_text: Get<HSTRING>,
+}
+
+imp::define_winrt_interface!(
+    ScrollViewerNative,
+    ScrollViewerNativeVtbl,
+    0x1dc28c2e_996c_5394_89c3_4dc656b4ad46
+);
+#[repr(C)]
+pub struct ScrollViewerNativeVtbl {
+    base: IInspectable_Vtbl,
+    before_change_view: [usize; 78],
+    change_view_anim: unsafe extern "system" fn(Ptr, Ptr, Ptr, Ptr, bool, *mut bool) -> HRESULT,
+}
+
+imp::define_winrt_interface!(
+    ElementFlyout,
+    ElementFlyoutVtbl,
+    0xc3c01020_320c_5cf6_9d24_d396bbfa4d8b
+);
+#[repr(C)]
+pub struct ElementFlyoutVtbl {
+    base: IInspectable_Vtbl,
+    before_context_flyout: [usize; 39],
+    context_flyout: Get<Ptr>,
+}
+
+imp::define_winrt_interface!(
+    StyleNative,
+    IInspectable_Vtbl,
+    0x65e1d164_572f_5b0e_a80f_9c02441fac49
+);
+imp::define_winrt_interface!(
+    ContentDialogNative,
+    ContentDialogNativeVtbl,
+    0xac2145a3_4a32_5305_a81d_47509515bfce
+);
+#[repr(C)]
+pub struct ContentDialogNativeVtbl {
+    base: IInspectable_Vtbl,
+    before_primary_style: [usize; 29],
+    set_primary_button_style: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
+}
+
+imp::define_winrt_interface!(
+    InfoBarNative,
+    InfoBarNativeVtbl,
+    0xc1c3a438_dd79_5d22_9e42_5a3cdf8113a9
+);
+#[repr(C)]
+pub struct InfoBarNativeVtbl {
+    base: IInspectable_Vtbl,
+    before_action_button: [usize; 21],
+    set_action_button: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
 }
 
 imp::define_winrt_interface!(Bar, BarVtbl, 0x3d8c2927_5ac5_51bb_8bec_13ff4c1bd6c8);
@@ -168,6 +390,47 @@ fn window_root(args: &Args, window: isize) -> Result<Option<Root>> {
     }
 }
 
+fn root_from_focused(window: isize) -> Option<Root> {
+    let manager = factory::<Focus, Focus>().ok()?;
+    // SAFETY: GetFocusedElement() (slot 19) returns the currently focused element
+    // on the UI thread (if any) before FocusManager.GotFocus fires.
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        (manager.vtable().get_focused)(manager.as_raw(), &mut raw)
+            .ok()
+            .ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let focused: IInspectable = imp::from_abi(raw).ok()?;
+        let element = focused.cast::<Element>().ok()?;
+        let root: Root = read(&element, element.vtable().root).ok()?;
+        let second = root.cast::<Root2>().ok()?;
+        let environment: Environment = read(&second, second.vtable().environment).ok()?;
+        let mut id = 0;
+        (environment.vtable().window_id)(environment.as_raw(), &mut id)
+            .ok()
+            .ok()?;
+        (id == window as u64).then_some(root)
+    }
+}
+
+pub fn cursor_in_title_bar(window: isize) -> bool {
+    if window == 0 {
+        return false;
+    }
+    let hwnd = HWND(window as _);
+    let mut point = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut point).is_err() || !ScreenToClient(hwnd, &mut point).as_bool() {
+            return false;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let title_px = (48 * dpi).div_ceil(96) as i32;
+        point.y >= 0 && point.y < title_px
+    }
+}
+
 pub struct Subscription {
     window: isize,
     _listener: EventRevoker,
@@ -177,6 +440,11 @@ pub struct Subscription {
 pub fn subscribe(window: isize, ready: impl Fn() + Send + Sync + 'static) -> Result<Subscription> {
     let manager = factory::<Focus, Focus>()?;
     let root = Arc::new(OnceLock::new());
+    if let Some(eager) = root_from_focused(window)
+        && let Ok(agile) = AgileReference::new(&eager)
+    {
+        let _ = root.set(agile);
+    }
     let captured = Arc::downgrade(&root);
     let listener = EventHandler::<Args>::new(move |_, args| {
         if let Some(captured) = captured.upgrade()
@@ -201,41 +469,128 @@ pub fn subscribe(window: isize, ready: impl Fn() + Send + Sync + 'static) -> Res
     })
 }
 
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn load_xaml(markup: &str) -> Result<IInspectable> {
+    let reader = factory::<Reader, Reader>()?;
+    let markup = HSTRING::from(markup);
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: XamlReader.Load takes HSTRING and returns IInspectable.
+    unsafe {
+        (reader.vtable().load)(reader.as_raw(), std::mem::transmute_copy(&markup), &mut raw)
+            .ok()?;
+        imp::from_abi(raw)
+    }
+}
+
+fn lookup_theme_brush(key: &str) -> Option<Brush> {
+    let statics = factory::<ApplicationNative, ApplicationStatics>().ok()?;
+    // SAFETY: IApplicationStatics::Current returns IApplication; IApplication::Resources
+    // returns ResourceDictionary which implements IMap<IInspectable, IInspectable>.
+    unsafe {
+        let app: ApplicationNative = read(&statics, statics.vtable().current).ok()?;
+        let resources: IInspectable = read(&app, app.vtable().resources).ok()?;
+        let map = resources.cast::<IMap<IInspectable, IInspectable>>().ok()?;
+        let boxed_key =
+            windows::Foundation::PropertyValue::CreateString(&HSTRING::from(key)).ok()?;
+        map.Lookup(&boxed_key).ok()?.cast::<Brush>().ok()
+    }
+}
+
+fn secondary_text_brush(light: bool, matches_system_theme: bool) -> Option<Brush> {
+    if matches_system_theme && let Some(brush) = lookup_theme_brush("TextFillColorSecondaryBrush") {
+        return Some(brush);
+    }
+    // When the window overrides the system theme (e.g. Dark window on Light OS),
+    // Application.Current.Resources resolves against the OS theme; match WinUI 3's
+    // TextFillColorSecondaryBrush palette directly so contrast stays legible.
+    let color = if light { "#9E000000" } else { "#C5FFFFFF" };
+    let markup = format!(
+        r#"<SolidColorBrush xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Color="{color}"/>"#
+    );
+    load_xaml(&markup).ok()?.cast::<Brush>().ok()
+}
+
+pub struct ContextItem {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub glyph: &'static str,
+    pub critical: bool,
+}
+
 impl Subscription {
-    // Narrowing the window can replace the whole CommandBar, so never retain it.
-    fn bar(&self) -> Option<Bar> {
-        let root = self.root.get()?.resolve().ok()?;
-        let tree = factory::<Tree, Tree>().ok()?;
+    pub fn has_root(&self) -> bool {
+        self.root.get().is_some()
+    }
+
+    fn walk(&self, mut visit: impl FnMut(&Dependency) -> bool) {
+        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+            return;
+        };
+        let Ok(tree) = factory::<Tree, Tree>() else {
+            return;
+        };
         // SAFETY: the root returns UIElement. All VisualTreeHelper inputs
         // and returned children use the default DependencyObject interface.
         unsafe {
-            let content: Element = read(&root, root.vtable().content).ok()?;
-            let mut pending = vec![content.cast::<Dependency>().ok()?];
+            let Ok(content) = read::<Element>(&root, root.vtable().content) else {
+                return;
+            };
+            let Ok(first) = content.cast::<Dependency>() else {
+                return;
+            };
+            let mut pending = vec![first];
             while let Some(node) = pending.pop() {
-                if let Ok(bar) = node.cast::<Bar>() {
-                    let props = factory::<Automation, Automation>().ok()?;
-                    let mut id = HSTRING::new();
-                    (props.vtable().id)(props.as_raw(), node.as_raw(), &mut id)
-                        .ok()
-                        .ok()?;
-                    if id == "ViewerCommandBar" {
-                        return Some(bar);
-                    }
+                if visit(&node) {
+                    return;
                 }
                 let mut n = 0;
-                (tree.vtable().count)(tree.as_raw(), node.as_raw(), &mut n)
-                    .ok()
-                    .ok()?;
+                if (tree.vtable().count)(tree.as_raw(), node.as_raw(), &mut n).is_err() {
+                    continue;
+                }
                 for index in (0..n).rev() {
                     let mut child = std::ptr::null_mut();
-                    (tree.vtable().child)(tree.as_raw(), node.as_raw(), index, &mut child)
-                        .ok()
-                        .ok()?;
-                    pending.push(imp::from_abi(child).ok()?);
+                    if (tree.vtable().child)(tree.as_raw(), node.as_raw(), index, &mut child)
+                        .is_ok()
+                        && let Ok(dep) = imp::from_abi(child)
+                    {
+                        pending.push(dep);
+                    }
                 }
             }
         }
-        None
+    }
+
+    fn automation_id(node: &Dependency) -> Option<HSTRING> {
+        let props = factory::<Automation, Automation>().ok()?;
+        let mut id = HSTRING::new();
+        unsafe {
+            (props.vtable().id)(props.as_raw(), node.as_raw(), &mut id)
+                .ok()
+                .ok()?;
+        }
+        Some(id)
+    }
+
+    // Narrowing the window can replace the whole CommandBar, so never retain it.
+    fn bar(&self) -> Option<Bar> {
+        let mut found = None;
+        self.walk(|node| {
+            if let Ok(bar) = node.cast::<Bar>()
+                && Self::automation_id(node).is_some_and(|id| id == "ViewerCommandBar")
+            {
+                found = Some(bar);
+                return true;
+            }
+            false
+        });
+        found
     }
 
     fn open_bar(&self) -> Option<Bar> {
@@ -248,13 +603,351 @@ impl Subscription {
         open.then_some(bar)
     }
 
-    /// Never move focus back to the canvas while WinUI is opening More.
-    pub fn focus_if_open(&self) -> bool {
-        let Some(bar) = self.open_bar() else {
+    pub fn has_open_popups(&self) -> bool {
+        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
             return false;
         };
-        let _ = self.focus_commands(&bar);
-        true
+        let Ok(tree) = factory::<Tree, Tree>() else {
+            return false;
+        };
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            if (tree.vtable().open_popups_for_root)(tree.as_raw(), root.as_raw(), &mut raw).is_err()
+            {
+                return false;
+            }
+            let Ok(popups) = imp::from_abi::<IVectorView<Popup>>(raw) else {
+                return false;
+            };
+            let count = popups.Size().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(popup) = popups.GetAt(i) {
+                    let mut open = false;
+                    if (popup.vtable().is_open)(popup.as_raw(), &mut open).is_ok() && open {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    /// True whenever the CommandBar overflow menu or any WinUI popup/flyout
+    /// (such as ZoomMenu or the canvas ContextFlyout) is currently open.
+    pub fn is_open(&self) -> bool {
+        self.open_bar().is_some() || self.has_open_popups()
+    }
+
+    /// Never move focus back to the canvas while WinUI is opening More or
+    /// displaying any popup/flyout.
+    pub fn focus_if_open(&self) -> bool {
+        if let Some(bar) = self.open_bar() {
+            let _ = self.focus_commands(&bar);
+            return true;
+        }
+        self.has_open_popups()
+    }
+
+    /// True if the currently focused WinUI element is a TextBlock with active text selection.
+    pub fn focused_has_selected_text(&self) -> bool {
+        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+            return false;
+        };
+        let Ok(manager) = factory::<Focus, Focus>() else {
+            return false;
+        };
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            if (manager.vtable().get_focused_with_root)(manager.as_raw(), root.as_raw(), &mut raw)
+                .is_err()
+                || raw.is_null()
+            {
+                return false;
+            }
+            let Ok(obj) = imp::from_abi::<IInspectable>(raw) else {
+                return false;
+            };
+            let Ok(tb) = obj.cast::<TextBlockNative>() else {
+                return false;
+            };
+            let mut text = HSTRING::new();
+            (tb.vtable().selected_text)(tb.as_raw(), &mut text).is_ok() && !text.is_empty()
+        }
+    }
+
+    /// True if the currently focused WinUI element is a Space-consuming interactive control
+    /// (Button/ToggleButton/ToggleSwitch/CheckBox/ComboBox/Slider/SelectorBarItem/TextBox/NumberBox).
+    pub fn focused_consumes_space(&self) -> bool {
+        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+            return false;
+        };
+        let Ok(manager) = factory::<Focus, Focus>() else {
+            return false;
+        };
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            if (manager.vtable().get_focused_with_root)(manager.as_raw(), root.as_raw(), &mut raw)
+                .is_err()
+                || raw.is_null()
+            {
+                return false;
+            }
+            let Ok(obj) = imp::from_abi::<IInspectable>(raw) else {
+                return false;
+            };
+            let Ok(name) = obj.GetRuntimeClassName() else {
+                return false;
+            };
+            let class = name.to_string_lossy();
+            class_consumes_space(&class)
+        }
+    }
+
+    /// Scroll the Inspector ScrollViewer back to top (used by Alt+Enter / File Info).
+    pub fn scroll_inspector_top(&self) {
+        let mut target = None;
+        self.walk(|node| {
+            if let Ok(sv) = node.cast::<ScrollViewerNative>()
+                && Self::automation_id(node).is_some_and(|id| id == "InspectorScroll")
+            {
+                target = Some(sv);
+                return true;
+            }
+            false
+        });
+        let Some(sv) = target else {
+            return;
+        };
+        if let Some(zero) = windows::Foundation::PropertyValue::CreateDouble(0.0)
+            .ok()
+            .and_then(|v| v.cast::<windows::Foundation::IReference<f64>>().ok())
+        {
+            let mut started = false;
+            unsafe {
+                let _ = (sv.vtable().change_view_anim)(
+                    sv.as_raw(),
+                    std::ptr::null_mut(),
+                    zero.as_raw(),
+                    std::ptr::null_mut(),
+                    false,
+                    &mut started,
+                );
+            }
+        }
+    }
+
+    /// Enrich Reactor's native MenuFlyout attached to the image canvas with icons,
+    /// right-aligned KeyboardAcceleratorTextOverride, AutomationIds, and critical Delete foreground.
+    pub fn enhance_context_menu(&self, specs: &[ContextItem]) {
+        let Ok(props) = factory::<Automation, Automation>() else {
+            return;
+        };
+        let mut flyout: Option<MenuFlyout> = None;
+        self.walk(|node| {
+            if let Ok(el) = node.cast::<ElementFlyout>() {
+                let raw = unsafe { read::<IInspectable>(&el, el.vtable().context_flyout) };
+                if let Ok(candidate) = raw.and_then(|v| v.cast::<MenuFlyout>()) {
+                    flyout = Some(candidate);
+                    return true;
+                }
+            }
+            false
+        });
+        let Some(flyout) = flyout else {
+            return;
+        };
+        let Ok(items) =
+            (unsafe { read::<IVector<MenuFlyoutItemBase>>(&flyout, flyout.vtable().items) })
+        else {
+            return;
+        };
+        let Ok(count) = items.Size() else {
+            return;
+        };
+        let mut spec_idx = 0usize;
+        for i in 0..count {
+            let Ok(entry) = items.GetAt(i) else {
+                continue;
+            };
+            let Ok(item) = entry.cast::<MenuFlyoutItem>() else {
+                continue;
+            };
+            let Some(spec) = specs.get(spec_idx) else {
+                break;
+            };
+            spec_idx += 1;
+            let text = HSTRING::from(spec.label);
+            let accel = HSTRING::from(spec.shortcut);
+            let id = HSTRING::from(spec.id);
+            unsafe {
+                let _ = (item.vtable().set_text)(item.as_raw(), std::mem::transmute_copy(&text));
+                let _ = (item.vtable().set_accel)(item.as_raw(), std::mem::transmute_copy(&accel));
+                if let Ok(dep) = entry.cast::<Dependency>() {
+                    let _ = (props.vtable().set_id)(
+                        props.as_raw(),
+                        dep.as_raw(),
+                        std::mem::transmute_copy(&id),
+                    );
+                }
+            }
+            let icon_markup = format!(
+                r#"<FontIcon xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Glyph="{}"/>"#,
+                escape_xml(spec.glyph)
+            );
+            if let Ok(icon_obj) = load_xaml(&icon_markup)
+                && let Ok(icon) = icon_obj.cast::<IconElement>()
+            {
+                unsafe {
+                    let _ = (item.vtable().set_icon)(item.as_raw(), icon.as_raw());
+                }
+            }
+            if spec.critical
+                && let Ok(brush_obj) = load_xaml(
+                    r##"<SolidColorBrush xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Color="#FFC42B1C"/>"##,
+                )
+                && let Ok(brush) = brush_obj.cast::<Brush>()
+                && let Ok(control) = entry.cast::<Control>()
+            {
+                unsafe {
+                    let _ = (control.vtable().set_foreground)(control.as_raw(), brush.as_raw());
+                }
+            }
+        }
+    }
+
+    /// Apply critical red styling to the active Delete confirmation ContentDialog primary button.
+    pub fn style_delete_dialog(&self) {
+        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+            return;
+        };
+        let Ok(tree) = factory::<Tree, Tree>() else {
+            return;
+        };
+        let Ok(style) = load_xaml(
+            r##"<Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType="Button">
+                <Setter Property="Background" Value="#FFC42B1C"/>
+                <Setter Property="Foreground" Value="#FFFFFFFF"/>
+                <Setter Property="BorderBrush" Value="#FFC42B1C"/>
+            </Style>"##,
+        )
+        .and_then(|obj| obj.cast::<StyleNative>()) else {
+            return;
+        };
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            if (tree.vtable().open_popups_for_root)(tree.as_raw(), root.as_raw(), &mut raw).is_err()
+            {
+                return;
+            }
+            let Ok(popups) = imp::from_abi::<IVectorView<Popup>>(raw) else {
+                return;
+            };
+            for i in 0..popups.Size().unwrap_or(0) {
+                if let Ok(popup) = popups.GetAt(i)
+                    && let Ok(child) = read::<IInspectable>(&popup, popup.vtable().child)
+                    && let Ok(dialog) = child.cast::<ContentDialogNative>()
+                {
+                    let _ =
+                        (dialog.vtable().set_primary_button_style)(dialog.as_raw(), style.as_raw());
+                }
+            }
+        }
+    }
+
+    /// Apply Consolas 12pt and secondary text foreground to RenderStatusTextBox
+    /// (Reactor 0.101 TextBox does not expose FontFamily/FontSize/Foreground).
+    /// Returns `(styled, foreground_applied)`.
+    pub fn style_render_status(&self, light: bool, matches_system_theme: bool) -> (bool, bool) {
+        let mut target: Option<Control> = None;
+        self.walk(|node| {
+            if Self::automation_id(node).is_some_and(|id| id == "RenderStatusTextBox")
+                && let Ok(control) = node.cast::<Control>()
+            {
+                target = Some(control);
+                return true;
+            }
+            false
+        });
+        let Some(control) = target else {
+            return (false, false);
+        };
+        let Ok(ff_factory) = factory::<FontFamily, FontFamilyFactory>() else {
+            return (false, false);
+        };
+        let family_name = HSTRING::from("Consolas");
+        let mut inner: Option<IInspectable> = None;
+        let mut raw_ff = std::ptr::null_mut();
+        // SAFETY: IFontFamilyFactory::CreateInstanceWithName creates a FontFamily
+        // returning its default IFontFamily interface, and IControl::SetFontFamily /
+        // SetFontSize / SetForeground match Microsoft.UI.Xaml.winmd (WinUI 2.3.9).
+        unsafe {
+            if (ff_factory.vtable().create_instance_with_name)(
+                ff_factory.as_raw(),
+                std::mem::transmute_copy(&family_name),
+                std::ptr::null_mut(),
+                (&raw mut inner).cast(),
+                &mut raw_ff,
+            )
+            .is_err()
+            {
+                return (false, false);
+            }
+            let Ok(font_family) = imp::from_abi::<FontFamily>(raw_ff) else {
+                return (false, false);
+            };
+            if (control.vtable().set_font_family)(control.as_raw(), font_family.as_raw()).is_err() {
+                return (false, false);
+            }
+            if (control.vtable().set_font_size)(control.as_raw(), 12.0).is_err() {
+                return (false, false);
+            }
+            let fg_applied =
+                secondary_text_brush(light, matches_system_theme).is_some_and(|brush| {
+                    (control.vtable().set_foreground)(control.as_raw(), brush.as_raw()).is_ok()
+                });
+            (true, fg_applied)
+        }
+    }
+
+    /// Place a native RestartNowButton inline in LanguageRestartInfoBar's ActionButton slot.
+    pub fn attach_restart_action(
+        &self,
+        label: &str,
+        click: impl Fn() + Send + Sync + 'static,
+    ) -> bool {
+        let mut bar = None;
+        self.walk(|node| {
+            if let Ok(info) = node.cast::<InfoBarNative>()
+                && Self::automation_id(node).is_some_and(|id| id == "LanguageRestartInfoBar")
+            {
+                bar = Some(info);
+                return true;
+            }
+            false
+        });
+        let Some(info) = bar else {
+            return false;
+        };
+        let markup = format!(
+            r#"<Button xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                AutomationProperties.AutomationId="RestartNowButton"
+                Content="{}"/>"#,
+            escape_xml(label)
+        );
+        let Ok(control) = load_xaml(&markup) else {
+            return false;
+        };
+        let Ok(button) = control.cast::<ButtonBase>() else {
+            return false;
+        };
+        let handler: Routed = Click(Box::new(click)).into();
+        let mut token = 0;
+        unsafe {
+            if (button.vtable().click)(button.as_raw(), handler.as_raw(), &mut token).is_err() {
+                return false;
+            }
+            (info.vtable().set_action_button)(info.as_raw(), button.as_raw()).is_ok()
+        }
     }
 
     fn focus_commands(&self, bar: &Bar) -> Result<()> {
@@ -401,5 +1094,74 @@ impl Subscription {
         // SAFETY: PrimaryCommands is an IObservableVector<ICommandBarElement>.
         let items: IObservableVector<Item> = unsafe { read(&bar, bar.vtable().primary)? };
         items.ReplaceAll(&parts)
+    }
+}
+
+pub(crate) fn class_consumes_space(class: &str) -> bool {
+    let short = class.rsplit('.').next().unwrap_or(class);
+    matches!(
+        short,
+        "Button"
+            | "ToggleButton"
+            | "DropDownButton"
+            | "HyperlinkButton"
+            | "AppBarButton"
+            | "AppBarToggleButton"
+            | "RepeatButton"
+            | "CheckBox"
+            | "RadioButton"
+            | "ToggleSwitch"
+            | "ComboBox"
+            | "ComboBoxItem"
+            | "Slider"
+            | "Thumb"
+            | "SelectorBar"
+            | "SelectorBarItem"
+            | "TextBox"
+            | "NumberBox"
+            | "Expander"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_focus_scope_matches_interactive_controls() {
+        assert!(class_consumes_space("Microsoft.UI.Xaml.Controls.Button"));
+        assert!(class_consumes_space(
+            "Microsoft.UI.Xaml.Controls.ToggleSwitch"
+        ));
+        assert!(class_consumes_space("Microsoft.UI.Xaml.Controls.Slider"));
+        assert!(class_consumes_space("Microsoft.UI.Xaml.Controls.ComboBox"));
+        assert!(class_consumes_space(
+            "Microsoft.UI.Xaml.Controls.SelectorBarItem"
+        ));
+        assert!(!class_consumes_space("Microsoft.UI.Xaml.Controls.Border"));
+        assert!(!class_consumes_space(
+            "Microsoft.UI.Xaml.Controls.TextBlock"
+        ));
+        assert!(!class_consumes_space(
+            "Microsoft.UI.Xaml.Controls.ScrollViewer"
+        ));
+    }
+
+    #[test]
+    fn control_vtable_slots_match_winui_icontrol_abi() {
+        let base = std::mem::size_of::<IInspectable_Vtbl>();
+        let slot = std::mem::size_of::<usize>();
+        assert_eq!(
+            std::mem::offset_of!(ControlVtbl, set_font_size),
+            base + 7 * slot
+        );
+        assert_eq!(
+            std::mem::offset_of!(ControlVtbl, set_font_family),
+            base + 9 * slot
+        );
+        assert_eq!(
+            std::mem::offset_of!(ControlVtbl, set_foreground),
+            base + 19 * slot
+        );
     }
 }

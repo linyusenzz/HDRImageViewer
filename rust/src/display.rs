@@ -3,6 +3,7 @@
 pub mod advanced;
 mod edid;
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use windows::{
     Win32::{
         Devices::Display::*,
@@ -20,6 +21,17 @@ use windows::{
     },
     core::Interface,
 };
+
+static LAST_HDR_AVAILABLE: AtomicU8 = AtomicU8::new(0);
+
+/// Returns whether the last queried display supports HDR (even if inactive).
+pub fn hdr_available() -> Option<bool> {
+    match LAST_HDR_AVAILABLE.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
@@ -112,7 +124,22 @@ impl Display {
         } else {
             None
         };
-        Self::from_sources(info, output.as_ref())
+        let result = Self::from_sources(info, output.as_ref());
+        if let Some(available) = Self::resolve_hdr_available(info, result) {
+            LAST_HDR_AVAILABLE.store(if available { 2 } else { 1 }, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn resolve_hdr_available(
+        info: Option<advanced::Reading>,
+        resolved: Option<Self>,
+    ) -> Option<bool> {
+        if let Some(info) = info {
+            Some(info.hdr || info.hdr_available)
+        } else {
+            resolved.map(|d| d.hdr)
+        }
     }
 
     fn from_sources(
@@ -167,7 +194,7 @@ impl Display {
                     let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|v| v.GetDesc1()) else {
                         continue;
                     };
-                    if desc.Monitor == monitor {
+                    if desc.AttachedToDesktop.as_bool() && desc.Monitor == monitor {
                         return Some(desc);
                     }
                 }
@@ -395,6 +422,7 @@ mod tests {
     fn window_color_state_precedes_dxgi_and_keeps_windows_white() {
         let mut reading = advanced::Reading {
             hdr: true,
+            hdr_available: true,
             white_nits: 240.,
             peak_nits: 720.,
             sustained_nits: 340.,
@@ -511,5 +539,39 @@ mod tests {
         assert_eq!(Display::hdr(0, 40., f32::NAN).stops(), 0.);
         assert_eq!(Display::hdr(0, 40., f32::NAN).sustained, 0.);
         assert_eq!(Display::default().default_target(), 1000.);
+    }
+
+    #[test]
+    fn hdr_availability_tracks_inactive_capable_displays() {
+        let capable_sdr = advanced::Reading {
+            hdr: false,
+            hdr_available: true,
+            white_nits: 80.,
+            peak_nits: 0.,
+            sustained_nits: 0.,
+        };
+        let resolved = Display::from_sources(Some(capable_sdr), None);
+        assert_eq!(resolved, Some(Display::default()));
+        assert_eq!(
+            Display::resolve_hdr_available(Some(capable_sdr), resolved),
+            Some(true)
+        );
+        let sdr_only = advanced::Reading {
+            hdr_available: false,
+            ..capable_sdr
+        };
+        assert_eq!(
+            Display::resolve_hdr_available(Some(sdr_only), resolved),
+            Some(false)
+        );
+        assert_eq!(
+            Display::resolve_hdr_available(None, Some(Display::hdr(1000, 1000., 400.))),
+            Some(true)
+        );
+        assert_eq!(
+            Display::resolve_hdr_available(None, Some(Display::default())),
+            Some(false)
+        );
+        assert_eq!(Display::resolve_hdr_available(None, None), None);
     }
 }

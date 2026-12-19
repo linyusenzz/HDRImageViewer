@@ -209,7 +209,7 @@ fn exif_ids(info: &[u8]) -> Option<BTreeSet<u64>> {
             3 => number(&mut data, 4)?,
             _ => continue,
         };
-        if data.get(2..6)? == b"Exif" {
+        if data.get(2..6) == Some(b"Exif".as_slice()) {
             ids.insert(id);
         }
     }
@@ -240,6 +240,7 @@ fn heif(input: &mut (impl Read + Seek), len: u64, meta: &[u8]) -> Option<Snapsho
     let count = number(&mut data, width)?;
     let mut remaining_bytes = MAX_EXIF;
     let mut remaining_extents = MAX_BOXES;
+    let stride = index + offset + length;
     for _ in 0..count.min(MAX_BOXES as u64) {
         let id = number(&mut data, width)?;
         let method = if version == 0 {
@@ -250,27 +251,55 @@ fn heif(input: &mut (impl Read + Seek), len: u64, meta: &[u8]) -> Option<Snapsho
         let reference = number(&mut data, 2)?;
         let start = number(&mut data, base)?;
         let count = number(&mut data, 2)? as usize;
+        let mut extents = data.split_off(..count.checked_mul(stride)?)?;
         // Only use extents in this file. Never resolve external references.
         if !wanted.contains(&id) || method != 0 || reference != 0 {
-            data.split_off(..count * (index + offset + length))?;
             continue;
         }
         remaining_extents = remaining_extents.checked_sub(count)?;
-        let mut contents = Vec::new();
+        let mut spans = Vec::with_capacity(count);
+        let mut total = 0u64;
+        let mut valid = true;
         for _ in 0..count {
-            number(&mut data, index)?;
-            let pos = start.checked_add(number(&mut data, offset)?)?;
-            let n = number(&mut data, length)?;
-            if n > len.checked_sub(pos)? {
-                return None;
+            number(&mut extents, index)?;
+            let off = number(&mut extents, offset)?;
+            let n = number(&mut extents, length)?;
+            let Some(pos) = start.checked_add(off) else {
+                valid = false;
+                break;
+            };
+            let Some(avail) = len.checked_sub(pos) else {
+                valid = false;
+                break;
+            };
+            let Some(next_total) = total.checked_add(n) else {
+                valid = false;
+                break;
+            };
+            if n > avail || next_total > remaining_bytes {
+                valid = false;
+                break;
             }
-            remaining_bytes = remaining_bytes.checked_sub(n)?;
+            total = next_total;
+            spans.push((pos, n));
+        }
+        if !valid || total == 0 {
+            continue;
+        }
+        remaining_bytes -= total;
+        let mut contents = Vec::with_capacity(total as usize);
+        let mut ok = true;
+        for (pos, n) in spans {
             let old = contents.len();
             contents.resize(old + n as usize, 0);
-            input.seek(SeekFrom::Start(pos)).ok()?;
-            input.read_exact(&mut contents[old..]).ok()?;
+            if input.seek(SeekFrom::Start(pos)).is_err()
+                || input.read_exact(&mut contents[old..]).is_err()
+            {
+                ok = false;
+                break;
+            }
         }
-        if let Some(tags) = from_item(&contents) {
+        if ok && let Some(tags) = from_item(&contents) {
             return Some(tags);
         }
     }

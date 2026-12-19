@@ -24,6 +24,57 @@ pub enum Change {
     Radius(Option<f64>),
     RadiusPage(isize),
     SkipCloud(bool),
+    OpenDefaultApps,
+}
+
+fn open_default_apps_settings() {
+    use windows::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::{PCWSTR, w},
+    };
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:defaultapps"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn format_about_version(packaged: Option<(&str, [u16; 4])>, fallback_display: &str) -> String {
+    match packaged {
+        Some((name, [major, minor, build, _])) if name.ends_with(".RustPreview") => {
+            format!("Rust Preview {major}.{minor}.{build} · Windows x64")
+        }
+        Some((_, [major, minor, build, revision])) => {
+            format!("{major}.{minor}.{build}.{revision} · Windows x64")
+        }
+        None => format!("{fallback_display} · Windows x64"),
+    }
+}
+
+fn packaged_identity() -> Option<(String, [u16; 4])> {
+    let id = windows::ApplicationModel::Package::Current()
+        .ok()?
+        .Id()
+        .ok()?;
+    let name = id.Name().ok()?.to_string_lossy();
+    let v = id.Version().ok()?;
+    Some((name, [v.Major, v.Minor, v.Build, v.Revision]))
+}
+
+fn about_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let packaged = packaged_identity();
+        format_about_version(
+            packaged.as_ref().map(|(name, ver)| (name.as_str(), *ver)),
+            env!("HDR_VIEWER_DISPLAY_VERSION"),
+        )
+    })
 }
 
 #[derive(Default)]
@@ -79,6 +130,9 @@ impl Viewer {
         }
         self.finish_zoom();
         self.page = page;
+        if page != Page::Settings {
+            self.reset_restart_action();
+        }
         self.contacts = Default::default();
         self.navigation.reset_wheel();
         if page == Page::Image {
@@ -120,6 +174,7 @@ impl Viewer {
             Change::DismissRestart(language) => {
                 if language == p.language {
                     self.chrome.restart_dismissed = true;
+                    self.reset_restart_action();
                 }
                 return Ok(());
             }
@@ -140,6 +195,10 @@ impl Viewer {
                     .clamp(1, MAX_RADIUS)
             }
             Change::SkipCloud(v) => p.loading.skip_cloud = v,
+            Change::OpenDefaultApps => {
+                open_default_apps_settings();
+                return Ok(());
+            }
             _ => return Ok(()),
         }
         if p == self.controls.prefs {
@@ -150,6 +209,7 @@ impl Viewer {
         save(p).map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
         if p.language != self.controls.prefs.language {
             self.chrome.restart_dismissed = false;
+            self.reset_restart_action();
         }
         if p.loading.skip_cloud != self.controls.prefs.loading.skip_cloud
             || (self.controls.prefs.filmstrip && !p.filmstrip)
@@ -169,6 +229,8 @@ impl Viewer {
 
     pub(super) fn page_title(&self, ctx: &ViewContext<Self>) -> TitleBar {
         TitleBar::new()
+            .automation_id("AppTitleBar")
+            .automation_name(tr!(AppTitle))
             .preferred_height(WindowTitleBarHeight::Tall)
             .height(48.)
             .content(
@@ -182,11 +244,7 @@ impl Viewer {
                             .on_click(ctx.callback(|()| Message::Action(Action::Page(Page::Image))))
                             .tooltip(tr!(BackShortcut)),
                         TextBlock::new()
-                            .text(if self.chrome.width >= 480. {
-                                tr!(AppTitle)
-                            } else {
-                                ""
-                            })
+                            .text(tr!(AppTitle))
                             .font_size(12.)
                             .vertical_alignment(VerticalAlignment::Center),
                     )),
@@ -227,14 +285,7 @@ impl Viewer {
                             .font_size(20.)
                             .font_weight(FontWeight::SEMI_BOLD),
                         TextBlock::new()
-                            .text(tr!(
-                                AboutVersionFormat,
-                                concat!(
-                                    "Rust Preview ",
-                                    env!("CARGO_PKG_VERSION"),
-                                    " · Windows x64"
-                                )
-                            ))
+                            .text(tr!(AboutVersionFormat, about_version()))
                             .text_wrapping(TextWrapping::WrapWholeWords)
                             .opacity(0.75),
                         TextBlock::new()
@@ -406,63 +457,65 @@ impl Viewer {
                 )
             };
             let p = self.controls.prefs;
-            groups.push(section(
-                tr!(SettingsInterfaceExpander_Header),
-                vec![
-                    card(
-                        "\u{e790}",
+            let mut personalization = vec![
+                card(
+                    "\u{e790}",
+                    tr!(SettingsThemeSelector_Header),
+                    tr!(SettingsThemeDescription),
+                    select(
+                        "ThemeSelector",
                         tr!(SettingsThemeSelector_Header),
-                        tr!(SettingsThemeDescription),
-                        select(
-                            "ThemeSelector",
-                            tr!(SettingsThemeSelector_Header),
-                            &[
-                                tr!(SettingsThemeSystem),
-                                tr!(SettingsThemeLight),
-                                tr!(SettingsThemeDark),
-                            ],
-                            THEMES
-                                .iter()
-                                .position(|&t| t == p.theme)
-                                .unwrap_or_default(),
-                            Change::Theme,
-                        ),
+                        &[
+                            tr!(SettingsThemeSystem),
+                            tr!(SettingsThemeLight),
+                            tr!(SettingsThemeDark),
+                        ],
+                        THEMES
+                            .iter()
+                            .position(|&t| t == p.theme)
+                            .unwrap_or_default(),
+                        Change::Theme,
                     ),
-                    card(
-                        "\u{e774}",
+                ),
+                card(
+                    "\u{e774}",
+                    tr!(SettingsLanguageSelector_Header),
+                    tr!(SettingsLanguageRestartTip_Text),
+                    select(
+                        "LanguageSelector",
                         tr!(SettingsLanguageSelector_Header),
-                        tr!(SettingsLanguageRestartTip_Text),
-                        select(
-                            "LanguageSelector",
-                            tr!(SettingsLanguageSelector_Header),
-                            &crate::i18n::Language::names().collect::<Vec<_>>(),
-                            p.language.index(),
-                            Change::Language,
-                        ),
+                        &crate::i18n::Language::names().collect::<Vec<_>>(),
+                        p.language.index(),
+                        Change::Language,
                     ),
-                ],
-            ));
+                ),
+            ];
             if p.language != crate::i18n::preference() && !self.chrome.restart_dismissed {
-                groups.push(
-                    StackPanel::new()
-                        .spacing(8.)
-                        .children((
-                            InfoBar::new()
-                                .automation_id("LanguageRestartInfoBar")
-                                .is_open(true)
-                                .is_closable(true)
-                                .on_closed(ctx.callback(move |()| {
-                                    Message::Preference(Change::DismissRestart(p.language))
-                                }))
-                                .message(tr!(SettingsLanguageRestartTip_Text)),
-                            Button::new()
-                                .automation_id("RestartNowButton")
-                                .content(tr!(SettingsRestartNow_Content))
-                                .on_click(ctx.callback(|()| Message::Restart)),
-                        ))
+                personalization.push(
+                    InfoBar::new()
+                        .automation_id("LanguageRestartInfoBar")
+                        .is_open(true)
+                        .is_closable(true)
+                        .on_closed(ctx.callback(move |()| {
+                            Message::Preference(Change::DismissRestart(p.language))
+                        }))
+                        .message(tr!(SettingsLanguageRestartTip_Text))
                         .into(),
                 );
+                if !self.restart_action_attached {
+                    personalization.push(
+                        Button::new()
+                            .automation_id("RestartNowButton")
+                            .content(tr!(SettingsRestartNow_Content))
+                            .on_click(ctx.callback(|()| Message::Restart))
+                            .into(),
+                    );
+                }
             }
+            groups.push(section(
+                tr!(SettingsInterfaceExpander_Header),
+                personalization,
+            ));
             groups.push(section(
                 tr!(SettingsInteractionExpander_Header),
                 vec![
@@ -602,7 +655,7 @@ impl Viewer {
                     "\u{e8a7}",
                     tr!(SettingsDefaultAppsText_Text),
                     tr!(SettingsDefaultAppsDescription),
-                    HyperlinkButton::new()
+                    Button::new()
                         .automation_id("OpenDefaultAppsSettingsButton")
                         .automation_name(tr!(
                             SettingsOpenDefaultAppsButton_AutomationProperties_Name
@@ -616,8 +669,7 @@ impl Viewer {
                                     FontIcon::new().font_size(12.).glyph("\u{e8a7}"),
                                 )),
                         )
-                        .navigate_uri("ms-settings:defaultapps")
-                        .expect("valid built-in URI")
+                        .on_click(ctx.callback(|()| Message::Preference(Change::OpenDefaultApps)))
                         .into(),
                 )],
             ));
@@ -625,19 +677,21 @@ impl Viewer {
         if let Some(e) = self.error.as_ref() {
             groups.push(inspector::caption(e).into());
         }
-        Border::new()
+        let mut scroller = ScrollViewer::new()
+            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
             .content(
-                ScrollViewer::new()
-                    .automation_id("SettingsScrollViewer")
-                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                    .content(
-                        StackPanel::new()
-                            .margin(padding)
-                            .spacing(if self.page == Page::About { 16. } else { 24. })
-                            .children(groups),
-                    ),
-            )
+                StackPanel::new()
+                    .margin(padding)
+                    .spacing(if self.page == Page::About { 16. } else { 24. })
+                    .children(groups),
+            );
+        if self.page == Page::Settings {
+            scroller = scroller.automation_id("SettingsScrollViewer");
+        }
+        self.panels
+            .page
+            .apply(Border::new().content(scroller), 24.)
             .into()
     }
 }
@@ -700,5 +754,31 @@ mod tests {
             .change_preference_with(Change::DismissRestart(first), |_| unreachable!())
             .unwrap();
         assert!(!viewer.chrome.restart_dismissed);
+    }
+
+    #[test]
+    fn about_version_formats_packaged_and_unpackaged_preview_and_release() {
+        assert_eq!(
+            format_about_version(
+                Some(("LinYuSen.HDRImageViewer.RustPreview", [0, 1, 0, 0])),
+                "Rust Preview 0.1.0",
+            ),
+            "Rust Preview 0.1.0 · Windows x64"
+        );
+        assert_eq!(
+            format_about_version(
+                Some(("LinYuSen.HDRImageViewer", [1, 0, 50, 0])),
+                "Rust Preview 0.1.0",
+            ),
+            "1.0.50.0 · Windows x64"
+        );
+        assert_eq!(
+            format_about_version(None, "Rust Preview 0.1.0"),
+            "Rust Preview 0.1.0 · Windows x64"
+        );
+        assert_eq!(
+            format_about_version(None, "1.0.50.0"),
+            "1.0.50.0 · Windows x64"
+        );
     }
 }

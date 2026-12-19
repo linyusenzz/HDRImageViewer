@@ -38,7 +38,7 @@ pub enum Update {
     Deleted(Key, Result<(), String>),
     Prepare(Key, Option<[u32; 4]>, file::Destination),
     CancelExport,
-    Saved(Option<Key>, Result<(), String>),
+    Saved(Key, bool, String, Result<(), String>),
     ClearNotice,
     FinishClose,
 }
@@ -46,6 +46,7 @@ pub enum Update {
 #[derive(Default)]
 pub(super) struct FileActions {
     dialog: Option<(Key, Command)>,
+    crop_error: Option<String>,
     pub(super) modal_guard: std::rc::Rc<std::cell::Cell<bool>>,
     closing: Option<ComponentTimer>,
     busy: bool,
@@ -142,7 +143,10 @@ impl FileActions {
 }
 
 fn remaining(paths: &[PathBuf], path: &std::path::Path) -> (Vec<PathBuf>, Option<PathBuf>) {
-    let Some(index) = paths.iter().position(|p| p == path) else {
+    let Some(index) = paths
+        .iter()
+        .position(|p| crate::files::index::same_path(p, path))
+    else {
         return (paths.to_vec(), None);
     };
     let mut paths = paths.to_vec();
@@ -250,6 +254,53 @@ impl FileActions {
 }
 
 impl Viewer {
+    pub(super) fn context_menu_specs() -> [crate::overflow::ContextItem; 6] {
+        [
+            crate::overflow::ContextItem {
+                id: "SaveAsMenuItem",
+                label: tr!(ContextMenuSaveAs),
+                shortcut: "Ctrl+S",
+                glyph: "\u{e74e}",
+                critical: false,
+            },
+            crate::overflow::ContextItem {
+                id: "CopyImageMenuItem",
+                label: tr!(ContextMenuCopy),
+                shortcut: "Ctrl+C",
+                glyph: "\u{e8c8}",
+                critical: false,
+            },
+            crate::overflow::ContextItem {
+                id: "CopyPathMenuItem",
+                label: tr!(ContextMenuCopyPath),
+                shortcut: "Ctrl+Shift+C",
+                glyph: "\u{e8a5}",
+                critical: false,
+            },
+            crate::overflow::ContextItem {
+                id: "ShowInExplorerMenuItem",
+                label: tr!(ContextMenuShowInExplorer),
+                shortcut: "Ctrl+E",
+                glyph: "\u{e8b7}",
+                critical: false,
+            },
+            crate::overflow::ContextItem {
+                id: "FileInfoMenuItem",
+                label: tr!(ContextMenuFileInfo),
+                shortcut: "Alt+Enter",
+                glyph: "\u{e946}",
+                critical: false,
+            },
+            crate::overflow::ContextItem {
+                id: "DeleteImageMenuItem",
+                label: tr!(ContextMenuDelete),
+                shortcut: "Delete",
+                glyph: "\u{e74d}",
+                critical: true,
+            },
+        ]
+    }
+
     pub(super) fn context_menu(&self, ctx: &ViewContext<Self>) -> Menu {
         Menu::new(
             [
@@ -547,16 +598,26 @@ impl Viewer {
                 .close_button_text(tr!(DialogOk))
                 .content(
                     TextBlock::new()
-                        .text(tr!(ErrorCropBoundsInvalid))
+                        .text(
+                            self.file_actions
+                                .crop_error
+                                .as_deref()
+                                .unwrap_or(tr!(ErrorCropBoundsInvalid)),
+                        )
                         .text_wrapping(TextWrapping::Wrap),
                 )
         } else if *command == Command::Delete {
             dialog
                 .title(tr!(DeleteDialogTitleFormat, name))
-                .primary_button_text(tr!(ContextMenuDelete))
+                .primary_button_text(tr!(DeleteDialogConfirm))
+                .close_button_text(tr!(DeleteDialogCancel))
                 .content(
                     TextBlock::new()
-                        .text(format!("{}\n\n{}", tr!(DeleteWarning), key.path.display()))
+                        .text(format!(
+                            "{}\n\n{}",
+                            tr!(DeleteDialogContent_Text),
+                            key.path.display()
+                        ))
                         .text_wrapping(TextWrapping::Wrap),
                 )
         } else {
@@ -594,6 +655,7 @@ impl Viewer {
                     if let Some(rect) = crop.pixels() {
                         self.choose_output(ctx, key, self.file_actions.crop.format(), Some(rect));
                     } else {
+                        self.file_actions.crop_error = None;
                         self.file_actions.dialog = Some((key, command));
                         self.file_actions.modal_guard.set(true);
                     }
@@ -607,7 +669,10 @@ impl Viewer {
                 self.stop_live()?;
                 if command != Command::Delete {
                     self.file_actions.begin_save(self.hdr);
+                } else {
+                    _ = ctx.run_window(|_| Message::StyleDeleteDialog);
                 }
+                self.file_actions.crop_error = None;
                 self.file_actions.dialog = Some((key, command));
                 self.file_actions.modal_guard.set(true);
             }
@@ -617,7 +682,9 @@ impl Viewer {
                 // Keep that request across Info toggles and fullscreen changes.
                 let visible = self.inspector_visible();
                 self.controls.prefs.inspector = !self.controls.prefs.inspector;
-                if visible && !self.controls.prefs.inspector {
+                if self.controls.prefs.inspector {
+                    _ = ctx.run_window(|_| Message::ScrollInspectorTop);
+                } else if visible {
                     _ = self.canvas.request_focus();
                 }
                 self.controls
@@ -642,13 +709,11 @@ impl Viewer {
                 let bitmap = if wic {
                     None
                 } else {
-                    Some(
-                        self.renderer
-                            .as_ref()
-                            .unwrap()
-                            .sdr_bitmap()
-                            .map_err(|e| e.to_string())?,
-                    )
+                    let renderer = self
+                        .renderer
+                        .as_ref()
+                        .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
+                    Some(renderer.sdr_bitmap().map_err(|e| e.to_string())?)
                 };
                 self.file_actions.busy = true;
                 ctx.spawn_background(move |_| {
@@ -732,12 +797,14 @@ impl Viewer {
             }
             Update::FinishClose => {
                 self.file_actions.dialog = None;
+                self.file_actions.crop_error = None;
                 self.file_actions.modal_guard.set(false);
                 _ = ctx.close_window();
             }
             Update::Closed(_) if self.file_actions.closing.is_some() => {}
             Update::Closed(result) => {
                 self.file_actions.modal_guard.set(false);
+                self.file_actions.crop_error = None;
                 let Some((key, command)) = self.file_actions.dialog.take() else {
                     return Ok(());
                 };
@@ -772,7 +839,9 @@ impl Viewer {
                     progress.cancel(false);
                 }
             }
-            Update::Saved(cropped, result) => self.finish_export(ctx, cropped, result)?,
+            Update::Saved(key, cropped, summary, result) => {
+                self.finish_export(ctx, key, cropped, summary, result)?
+            }
             Update::Copied(write, result) => {
                 self.file_actions.busy = false;
                 self.file_actions.publish(ctx, write, result?, None)?;
@@ -789,10 +858,46 @@ impl Viewer {
         Ok(())
     }
 
+    fn clear_deleted_image_state(&mut self) {
+        self.cancel_worker();
+        if let Some(job) = self.neighbours.take() {
+            job.cancel();
+        }
+        if let Some(job) = self.exif_job.take() {
+            job.cancel();
+        }
+        self.queue.clear();
+        self.live.reset();
+        self.zoom_motion = None;
+        self.current = None;
+        self.exif = None;
+        self.hdr = false;
+        self.has_gain = false;
+        self.apple = false;
+        self.last_export_status = None;
+        self.status.clear();
+        self.format.clear();
+        self.decoder.clear();
+        self.strip.select(files::Album::default(), None, false);
+        self.cache = Cache::default();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear();
+        }
+        self.tools.clear();
+        self.tools.heatmap = false;
+        self.tools.split = None;
+    }
+
     fn after_delete(&mut self, ctx: &ComponentContext<Self>, key: Key) -> Result<(), String> {
         if self.current.as_ref() != Some(&key) || self.loading {
             return Ok(());
         }
+        let deleted_name = key
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         self.restore.cancel();
         let paths = self
             .active_explicit
@@ -803,22 +908,11 @@ impl Viewer {
             self.explicit = (!remaining.is_empty()).then(|| Arc::from(remaining));
             self.active_explicit = self.explicit.clone();
         }
-        self.cancel_worker();
-        if let Some(job) = self.neighbours.take() {
-            job.cancel();
-        }
-        self.queue.clear();
-        self.live.reset();
-        self.zoom_motion = None;
-        self.current = None;
-        self.strip.select(files::Album::default(), None, false);
+        self.clear_deleted_image_state();
         self.navigation.update(ctx, [false; 2]);
-        self.cache = Cache::default();
-        self.renderer.as_mut().unwrap().clear();
-        self.tools.clear();
-        self.tools.heatmap = false;
-        self.tools.split = None;
         self.draw()?;
+        self.file_actions
+            .notify(ctx, &tr!(StatusMovedToRecycleBinFormat, deleted_name));
         if let Some(path) = next {
             self.reload = true;
             self.start(ctx, path, 0);
@@ -910,5 +1004,47 @@ mod tests {
         assert_eq!(remaining(&paths, &paths[1]).1.as_ref(), Some(&paths[2]));
         assert_eq!(remaining(&paths, &paths[2]).1.as_ref(), Some(&paths[1]));
         assert_eq!(remaining(&paths[..1], &paths[0]), (vec![], None));
+    }
+
+    #[test]
+    fn deleting_matches_windows_case_alias_paths() {
+        let paths: Vec<_> = ["X0001.png", "X0002.png", "École.png"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let (left, next) = remaining(&paths, std::path::Path::new("x0001.png"));
+        assert_eq!(
+            left,
+            vec![PathBuf::from("X0002.png"), PathBuf::from("École.png")]
+        );
+        assert_eq!(next, Some(PathBuf::from("X0002.png")));
+        let (left, next) = remaining(&paths, std::path::Path::new("école.png"));
+        assert_eq!(
+            left,
+            vec![PathBuf::from("X0001.png"), PathBuf::from("X0002.png")]
+        );
+        assert_eq!(next, Some(PathBuf::from("X0002.png")));
+    }
+
+    #[test]
+    fn deleting_last_image_clears_exif_hdr_flags_and_export_status() {
+        let mut viewer = Viewer {
+            hdr: true,
+            has_gain: true,
+            apple: true,
+            exif: Some("Camera: Test".into()),
+            last_export_status: Some("Saved as PNG: out.png".into()),
+            status: "JPEG Gain Map · 100 × 100 · 1.0 KB".into(),
+            ..Viewer::default()
+        };
+        viewer.clear_deleted_image_state();
+        assert!(viewer.current.is_none());
+        assert!(viewer.exif.is_none());
+        assert!(viewer.exif_job.is_none());
+        assert!(!viewer.hdr);
+        assert!(!viewer.has_gain);
+        assert!(!viewer.apple);
+        assert!(viewer.last_export_status.is_none());
+        assert!(viewer.status.is_empty());
     }
 }

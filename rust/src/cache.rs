@@ -25,12 +25,21 @@ use windows::Win32::{
 
 pub const BUDGET: u64 = 256 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct Key {
     pub path: PathBuf,
     pub length: u64,
     modified: SystemTime,
     revision: Option<(FILE_ID_INFO, i64)>,
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.length == other.length
+            && self.modified == other.modified
+            && self.revision == other.revision
+            && files::index::same_path(&self.path, &other.path)
+    }
 }
 
 // A replacement or an in-place edit can preserve both length and last write
@@ -195,6 +204,7 @@ pub fn neighbours(album: &files::Album, direction: i32, loading: Loading) -> Vec
 pub struct Cache {
     textures: Vec<(Key, Texture)>,
     previous: Option<Key>,
+    order: Vec<Key>,
     sizes: Vec<(Key, u64)>,
 }
 
@@ -235,12 +245,21 @@ impl Cache {
             let recent = keys.remove(index);
             keys.insert(keys.len() - 1, recent);
         }
-        let keep_last = self
-            .previous
-            .as_ref()
-            .is_some_and(|key| Some(key.path.as_path()) == jump_from);
+        let keep_last = self.previous.as_ref().is_some_and(|key| {
+            jump_from.is_some_and(|from| files::index::same_path(&key.path, from))
+        });
         self.retain(keys, keep_last);
         self.sizes.retain(|(k, _)| keys.contains(k));
+    }
+
+    fn priority(&self, key: &Key) -> usize {
+        if let Some(pos) = self.order.iter().position(|v| v == key) {
+            pos + 1
+        } else if self.order.is_empty() || self.previous.as_ref() == Some(key) {
+            self.order.len() + 1
+        } else {
+            0
+        }
     }
 
     fn retain(&mut self, keys: &[Key], keep_last: bool) {
@@ -248,6 +267,7 @@ impl Cache {
         // Keep the last displayed texture without adding a read outside
         // the preload radius. Leave at least half the budget for neighbours.
         // A later take still needs the exact current file stamp.
+        self.order = keys.to_vec();
         self.textures.retain(|(k, texture)| {
             keys.contains(k)
                 || (keep_last
@@ -297,7 +317,8 @@ impl Cache {
     }
 
     pub fn remember_size(&mut self, key: &Key, bytes: u64) {
-        self.sizes.retain(|(k, _)| k.path != key.path);
+        self.sizes
+            .retain(|(k, _)| !files::index::same_path(&k.path, &key.path));
         if self.sizes.len() > 2 * MAX_RADIUS {
             self.sizes.remove(0);
         }
@@ -310,9 +331,17 @@ impl Cache {
         if bytes > BUDGET {
             return;
         }
-        self.textures.retain(|(k, _)| k.path != key.path);
+        self.textures
+            .retain(|(k, _)| !files::index::same_path(&k.path, &key.path));
         while self.textures.len() >= 2 * MAX_RADIUS || bytes > self.remaining() {
-            self.textures.remove(0);
+            let victim = self
+                .textures
+                .iter()
+                .enumerate()
+                .min_by_key(|(index, (k, _))| (self.priority(k), *index))
+                .map(|(index, _)| index)
+                .unwrap();
+            self.textures.remove(victim);
         }
         self.textures.push((key, texture));
     }
@@ -533,6 +562,100 @@ mod tests {
     }
 
     #[test]
+    fn key_and_cache_match_windows_case_alias_paths() {
+        let renderer = Renderer::new(2, 2).unwrap();
+        let create = || {
+            renderer.finish(
+                renderer
+                    .uploader()
+                    .prepare(&Image {
+                        width: 2,
+                        height: 2,
+                        pixels: Pixels::Rgba8(vec![255; 16]),
+                    })
+                    .unwrap(),
+            )
+        };
+        let make_key = |name: &str| Key {
+            path: PathBuf::from(name),
+            length: 42,
+            modified: SystemTime::UNIX_EPOCH,
+            revision: None,
+        };
+        let lower_ascii = make_key(r"C:\Album\x0001.png");
+        let upper_ascii = make_key(r"C:\Album\X0001.png");
+        let lower_accent = make_key(r"C:\Album\école.png");
+        let upper_accent = make_key(r"C:\Album\École.png");
+        assert_eq!(lower_ascii, upper_ascii);
+        assert_eq!(lower_accent, upper_accent);
+
+        let mut cache = Cache::default();
+        cache.insert(lower_ascii.clone(), create());
+        cache.insert(lower_accent.clone(), create());
+        assert!(cache.contains(&upper_ascii));
+        assert!(cache.contains(&upper_accent));
+        // Updating under an alias casing replaces rather than duplicating.
+        cache.insert(upper_ascii.clone(), create());
+        assert_eq!(cache.textures.len(), 2);
+        assert!(cache.take(&upper_ascii).is_some());
+        assert!(!cache.contains(&lower_ascii));
+
+        // jump_from case-alias retains previous texture across far jump.
+        let mut t = create();
+        t.bytes = BUDGET / 4;
+        cache.leave(lower_accent.clone(), t);
+        let mut plan = vec![make_key(r"C:\Album\other.png")];
+        cache.plan(&mut plan, Some(Path::new(r"c:\album\École.png")));
+        assert!(cache.contains(&upper_accent));
+    }
+
+    #[test]
+    fn stepping_forward_under_tight_budget_retains_next_image_over_farther_neighbours() {
+        let renderer = Renderer::new(2, 2).unwrap();
+        let sized = |bytes: u64| {
+            let mut t = renderer.finish(
+                renderer
+                    .uploader()
+                    .prepare(&Image {
+                        width: 2,
+                        height: 2,
+                        pixels: Pixels::Rgba8(vec![255; 16]),
+                    })
+                    .unwrap(),
+            );
+            t.bytes = bytes;
+            t
+        };
+        let key = |i: usize| Key {
+            path: PathBuf::from(format!("{i}.png")),
+            length: 10,
+            modified: SystemTime::UNIX_EPOCH,
+            revision: None,
+        };
+        let mut cache = Cache::default();
+        // Viewing image 0 going forward: keys are ordered farthest-first so pop() fetches 1, 2, 3.
+        let mut keys = vec![key(4), key(3), key(2), key(1)];
+        cache.plan(&mut keys, None);
+        let mib = 1024 * 1024;
+        cache.insert(key(1), sized(70 * mib));
+        cache.insert(key(2), sized(90 * mib));
+        cache.insert(key(3), sized(90 * mib));
+        // Step 0 -> 1: take(1), then leave(0) before next plan() runs.
+        assert!(cache.take(&key(1)).is_some());
+        cache.leave(key(0), sized(90 * mib));
+        // Tight budget (180 + 90 > 256 MiB) must evict farther neighbour 3, retaining +1 (2) and 0.
+        assert!(
+            cache.contains(&key(2)),
+            "immediate +1 neighbour must be retained"
+        );
+        assert!(cache.contains(&key(0)), "just-left image must be retained");
+        assert!(
+            !cache.contains(&key(3)),
+            "farther neighbour must be evicted first"
+        );
+    }
+
+    #[test]
     #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files and D3D11"]
     fn prefetch_gain_planes_fit_at_the_exact_uploaded_cost() {
         let dir = PathBuf::from(std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
@@ -574,8 +697,8 @@ mod tests {
         let renderer = Renderer::new(1, 1).unwrap();
         let uploader = renderer.uploader();
         assert!(matches!(
-            key.prepare(&uploader, Some((15, true)), || false).unwrap(),
-            Load::OverBudget(16)
+            key.prepare(&uploader, Some((7, true)), || false).unwrap(),
+            Load::OverBudget(8)
         ));
         assert!(
             key.prepare(&uploader, None, || false)

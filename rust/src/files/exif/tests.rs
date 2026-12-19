@@ -227,3 +227,90 @@ fn jpeg_scan_and_untrusted_tiff_values_are_bounded() {
     data[8..10].fill(0xff);
     assert_eq!(inspect(&data), None);
 }
+
+#[test]
+fn heif_skips_out_of_bounds_exif_item_and_reads_next() {
+    let mut image = iso_box(b"ftyp", b"avif\0\0\0\0");
+    let tiff = photo();
+    let payload = [b"\0\0\0\x06Exif\0\0".as_slice(), &tiff].concat();
+    let offset = (image.len() + 8) as u32;
+    image.extend(iso_box(b"mdat", &payload));
+    let first = iso_box(b"infe", b"\x02\0\0\0\0\x07\0\0Exif\0");
+    let second = iso_box(b"infe", b"\x02\0\0\0\0\x08\0\0Exif\0");
+    let info = iso_box(
+        b"iinf",
+        &[b"\0\0\0\0\0\x02".as_slice(), &first, &second].concat(),
+    );
+
+    let assemble = |bad_extents: &[(u32, u32)]| {
+        let mut location = b"\0\0\0\0\x44\0\0\x02".to_vec();
+        // Item 7: out-of-bounds Exif item.
+        location.extend(7u16.to_be_bytes());
+        location.extend(0u16.to_be_bytes());
+        location.extend((bad_extents.len() as u16).to_be_bytes());
+        for &(pos, len) in bad_extents {
+            location.extend(pos.to_be_bytes());
+            location.extend(len.to_be_bytes());
+        }
+        // Item 8: valid Exif item.
+        location.extend(8u16.to_be_bytes());
+        location.extend(0u16.to_be_bytes());
+        location.extend(1u16.to_be_bytes());
+        location.extend(offset.to_be_bytes());
+        location.extend((payload.len() as u32).to_be_bytes());
+
+        let items = iso_box(b"iloc", &location);
+        let meta = iso_box(b"meta", &[&[0u8; 4][..], &items, &info].concat());
+        [&image[..], &meta].concat()
+    };
+
+    assert_eq!(
+        inspect(&assemble(&[(offset, 10), (offset + 10, u32::MAX)])),
+        inspect(&tiff)
+    );
+    assert_eq!(inspect(&assemble(&[(u32::MAX, 10)])), inspect(&tiff));
+}
+
+#[test]
+fn truncated_tiff_ifd_keeps_complete_entries_before_eof() {
+    let mut le = b"II*\0\x08\0\0\0".to_vec();
+    le.extend(4u16.to_le_bytes());
+    // 0x0100 ImageWidth = 1920 (SHORT)
+    le.extend([
+        0x00, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x80, 0x07, 0x00, 0x00,
+    ]);
+    // 0x0112 Orientation = 6 (SHORT)
+    le.extend([
+        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+    ]);
+    // Truncated 3rd entry before EOF.
+    le.extend([0x01, 0x01, 0x03, 0x00, 0x01]);
+    let tags = inspect(&le).unwrap();
+    assert_eq!(tags.width, 1920);
+    assert_eq!(tags.orientation, 6);
+
+    let be = b"MM\0*\0\0\0\x08\0\x03\x01\x12\0\x03\0\0\0\x01\0\x08\0\0\x01\x00\0\x03\0\0\0";
+    assert_eq!(inspect(be).unwrap().orientation, 8);
+
+    // Complete IFD0 pointing to a truncated Exif sub-IFD.
+    let mut sub = vec![0; 40];
+    sub[..8].copy_from_slice(b"II*\0\x08\0\0\0");
+    directory(
+        &mut sub,
+        8,
+        &[
+            (0x0112, 3, &6u16.to_le_bytes()),
+            (0x8769, 4, &40u32.to_le_bytes()),
+        ],
+    );
+    sub.extend(3u16.to_le_bytes());
+    // 0x8827 ISO = 400 (SHORT)
+    sub.extend([
+        0x27, 0x88, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00,
+    ]);
+    // Truncated 2nd entry in sub-IFD.
+    sub.extend([0x02, 0xa0, 0x04, 0x00]);
+    let tags = inspect(&sub).unwrap();
+    assert_eq!(tags.orientation, 6);
+    assert_eq!(tags.iso, 400);
+}

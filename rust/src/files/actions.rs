@@ -26,7 +26,7 @@ use windows::{
     Storage::{IStorageItem, StorageDeleteOption, StorageFile, Streams::*},
     Win32::{
         Foundation::E_INVALIDARG,
-        System::{DataExchange::GetClipboardSequenceNumber, WinRT::*},
+        System::{Com::IStream, DataExchange::GetClipboardSequenceNumber, WinRT::*},
         UI::Shell::*,
     },
     core::{Interface, Result as WinResult},
@@ -286,15 +286,58 @@ pub struct Destination {
     pub format: Option<ExportFormat>,
 }
 
+fn format_extensions(format: ExportFormat) -> &'static [&'static str] {
+    use ExportFormat::*;
+    match format {
+        Preserve | Jpeg | Gain(GainCodec::Jpeg, _) => &["jpg", "jpeg"],
+        Tiff | FloatTiff => &["tif", "tiff"],
+        Gain(GainCodec::Heic, _) | Pq(Codec::Heic) | Hlg(Codec::Heic, _) => &["heic", "heif"],
+        Png | Pq(Codec::Png) | Hlg(Codec::Png, _) => &["png"],
+        Exr => &["exr"],
+        Jxr => &["jxr"],
+        Pq(Codec::Jxl) | Hlg(Codec::Jxl, _) => &["jxl"],
+        Gain(GainCodec::Avif, _) | Pq(Codec::Avif) | Hlg(Codec::Avif, _) => &["avif"],
+    }
+}
+
+fn format_pattern(format: ExportFormat) -> String {
+    format_extensions(format)
+        .iter()
+        .map(|ext| format!("*.{ext}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn format_available(format: ExportFormat, cropped: bool, has_dll: &impl Fn(&str) -> bool) -> bool {
+    use ExportFormat::*;
+    match format {
+        Exr => has_dll("HdrImageViewer.Native.dll"),
+        Pq(Codec::Jxl) | Hlg(Codec::Jxl, _) => has_dll("libjxl.dll"),
+        Pq(Codec::Avif) | Hlg(Codec::Avif, _) => has_dll("libavif-16.dll"),
+        Pq(Codec::Heic) | Hlg(Codec::Heic, _) => has_dll("libheif.dll"),
+        Gain(GainCodec::Jpeg, _) => has_dll("libuhdr.dll"),
+        Gain(GainCodec::Avif | GainCodec::Heic, _) => {
+            has_dll("libuhdr.dll") && has_dll("libheif-uhdr.dll")
+        }
+        Preserve => !cropped || has_dll("libuhdr.dll"),
+        Png | Jpeg | Tiff | FloatTiff | Jxr | Pq(Codec::Png) | Hlg(Codec::Png, _) => true,
+    }
+}
+
 impl Destination {
     fn extension_matches(&self, source: &Path) -> bool {
-        let expected = match self.format {
-            Some(format) => std::ffi::OsStr::new(format.extension()),
-            None => source.extension().unwrap_or_default(),
+        let Some(ext) = self.path.extension() else {
+            return false;
         };
-        self.path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+        match self.format {
+            Some(format) => format_extensions(format)
+                .iter()
+                .any(|expected| ext.eq_ignore_ascii_case(expected)),
+            None => source
+                .extension()
+                .filter(|expected| !expected.is_empty())
+                .is_some_and(|expected| ext.eq_ignore_ascii_case(expected)),
+        }
     }
 }
 
@@ -346,16 +389,35 @@ struct SaveFilter {
 
 // Keep the order of HomePage.Export.cs and HdrExportBackendCatalog. The
 // transfer curve or gain-map channels come from the preceding options dialog.
-fn save_filters(source: &Path, default: Option<ExportFormat>) -> Vec<SaveFilter> {
+fn save_filters(
+    source: &Path,
+    default: Option<ExportFormat>,
+    cropped: bool,
+) -> WinResult<Vec<SaveFilter>> {
+    save_filters_with(source, default, cropped, crate::native::available)
+}
+
+fn save_filters_with(
+    source: &Path,
+    default: Option<ExportFormat>,
+    cropped: bool,
+    has_dll: impl Fn(&str) -> bool,
+) -> WinResult<Vec<SaveFilter>> {
     use ExportFormat::*;
     let filter = |format: ExportFormat, description: &str| SaveFilter {
         format: Some(format),
         description: HSTRING::from(description),
-        pattern: HSTRING::from(format!("*.{}", format.extension())),
+        pattern: HSTRING::from(format_pattern(format)),
     };
-    match default {
+    let filters = match default {
         None => {
-            let ext = source.extension().unwrap_or_default().to_string_lossy();
+            let Some(ext) = source.extension().filter(|e| !e.is_empty()) else {
+                return Err(windows::core::Error::new(
+                    E_INVALIDARG,
+                    tr!(StatusSaveAsNoExtension),
+                ));
+            };
+            let ext = ext.to_string_lossy();
             vec![SaveFilter {
                 format: None,
                 description: HSTRING::from(format!("{} ({ext})", tr!(Original))),
@@ -391,7 +453,19 @@ fn save_filters(source: &Path, default: Option<ExportFormat>) -> Vec<SaveFilter>
                 filter(coded(Codec::Heic), "HEIF/HEIC HDR (libheif)"),
             ]
         }
+    };
+    let available: Vec<_> = filters
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .format
+                .is_none_or(|format| format_available(format, cropped, &has_dll))
+        })
+        .collect();
+    if available.is_empty() {
+        return Err(windows::core::Error::new(E_INVALIDARG, tr!(LibraryMissing)));
     }
+    Ok(available)
 }
 
 fn selected_destination(
@@ -426,7 +500,7 @@ pub fn choose_destination(
     cropped: bool,
     source_hdr: bool,
 ) -> WinResult<Option<Destination>> {
-    let filters = save_filters(path, format);
+    let filters = save_filters(path, format, cropped)?;
     let specs: Vec<_> = filters
         .iter()
         .map(|filter| COMDLG_FILTERSPEC {
@@ -434,11 +508,8 @@ pub fn choose_destination(
             pszSpec: PCWSTR(filter.pattern.as_ptr()),
         })
         .collect();
-    let default = filters
-        .iter()
-        .position(|f| f.format == format)
-        .ok_or(E_INVALIDARG)?;
-    let name = suggested_name(path, format, cropped, source_hdr);
+    let default = filters.iter().position(|f| f.format == format).unwrap_or(0);
+    let name = suggested_name(path, filters[default].format, cropped, source_hdr);
     let ending = Path::new(&name).extension().unwrap_or_default();
     unsafe {
         let dialog: IFileSaveDialog =
@@ -532,28 +603,31 @@ fn write_image(output: &mut impl Write, image: Bitmap) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-// The WinRT encoder owns the compressed stream. Drain it in bounded
-// chunks instead of allocating two additional whole-file buffers.
+// Read through the stream itself. After a long idle gap between export
+// workers, reusing WinRT's cached Buffer factory can crash in Buffer::Create.
 fn write_stream(output: &mut impl Write, stream: &InMemoryRandomAccessStream) -> WinResult<()> {
     let mut remaining = stream.Size()?;
     if remaining == 0 {
         return Err(windows::Win32::Foundation::E_FAIL.into());
     }
+    // SAFETY: the caller holds the apartment and the encoded stream stays
+    // alive for the lifetime of this local adapter.
+    let reader: IStream = unsafe { CreateStreamOverRandomAccessStream(stream)? };
     let capacity = remaining.min(256 * 1024) as u32;
-    let buffer = Buffer::Create(capacity)?;
     let mut scratch = vec![0; capacity as usize];
     while remaining > 0 {
         let count = remaining.min(u64::from(capacity)) as u32;
-        let bytes = stream
-            .ReadAsync(&buffer, count, InputStreamOptions::None)?
-            .join()?;
-        let n = bytes.Length()?;
+        let mut n = 0;
+        // SAFETY: count never exceeds the writable buffer. Read is synchronous.
+        unsafe {
+            reader
+                .Read(scratch.as_mut_ptr().cast(), count, Some(&mut n))
+                .ok()?;
+        }
         if n == 0 || n > count {
             return Err(windows::Win32::Foundation::E_FAIL.into());
         }
-        let chunk = &mut scratch[..n as usize];
-        DataReader::FromBuffer(&bytes)?.ReadBytes(chunk)?;
-        output.write_all(chunk)?;
+        output.write_all(&scratch[..n as usize])?;
         remaining -= u64::from(n);
     }
     Ok(())
@@ -659,10 +733,7 @@ fn save_inner(
     match fs::canonicalize(&path) {
         Ok(existing) => {
             let source = fs::canonicalize(&key.path).map_err(|e| e.to_string())?;
-            if source
-                .as_os_str()
-                .eq_ignore_ascii_case(existing.as_os_str())
-            {
+            if crate::files::index::same_path(&source, &existing) {
                 return Err(tr!(ProtectSource).into());
             }
         }
@@ -720,6 +791,9 @@ fn save_inner(
         output.mode.check().map_err(|e| e.to_string())?;
         output.file.sync_all().map_err(|e| e.to_string())?;
         drop(output.file);
+        if fs::metadata(&temp).map_err(|e| e.to_string())?.len() == 0 {
+            return Err(tr!(ExportFileEmptyNotReplaced).into());
+        }
         unchanged(key)?;
         // The rename is the commit point. A successful rename wins over a
         // late cancellation, even if the viewer has yet to receive the result.
@@ -750,32 +824,49 @@ mod tests {
     fn save_dialog_preserves_mode_and_parameters_in_catalog_order() {
         use ExportFormat::*;
         let source = Path::new("source.JPEG");
-        let check = |default, choices: &[(Option<ExportFormat>, &str)]| {
-            let filters = save_filters(source, default);
+        let check = |default, choices: &[(Option<ExportFormat>, &str, &[&str])]| {
+            let filters = save_filters_with(source, default, false, |_| true).unwrap();
             assert_eq!(filters.len(), choices.len());
             assert!(filters.iter().any(|f| f.format == default));
-            for (i, &(format, ext)) in choices.iter().enumerate() {
-                assert_eq!(filters[i].pattern.to_string_lossy(), format!("*.{ext}"));
-                let target = PathBuf::from(format!("导出.{}", ext.to_ascii_uppercase()));
-                let dest =
-                    selected_destination(source, target.clone(), &filters, i as u32 + 1).unwrap();
-                assert_eq!(dest.path, target);
-                assert_eq!(dest.format, format);
+            for (i, &(format, pattern, exts)) in choices.iter().enumerate() {
+                assert_eq!(filters[i].pattern.to_string_lossy(), pattern);
+                for ext in exts {
+                    let target = PathBuf::from(format!("导出.{}", ext.to_ascii_uppercase()));
+                    let dest = selected_destination(source, target.clone(), &filters, i as u32 + 1)
+                        .unwrap();
+                    assert_eq!(dest.path, target);
+                    assert_eq!(dest.format, format);
+                }
             }
         };
-        check(None, &[(None, "JPEG")]);
-        check(Some(Preserve), &[(Some(Preserve), "jpg")]);
+        check(None, &[(None, "*.JPEG", &["JPEG"])]);
+        check(
+            Some(Preserve),
+            &[(Some(Preserve), "*.jpg;*.jpeg", &["jpg", "jpeg"])],
+        );
         check(
             Some(Jpeg),
-            &[(Some(Png), "png"), (Some(Tiff), "tif"), (Some(Jpeg), "jpg")],
+            &[
+                (Some(Png), "*.png", &["png"]),
+                (Some(Tiff), "*.tif;*.tiff", &["tif", "tiff"]),
+                (Some(Jpeg), "*.jpg;*.jpeg", &["jpg", "jpeg"]),
+            ],
         );
         for rgb in [false, true] {
             check(
                 Some(Gain(GainCodec::Jpeg, rgb)),
                 &[
-                    (Some(Gain(GainCodec::Jpeg, rgb)), "jpg"),
-                    (Some(Gain(GainCodec::Avif, rgb)), "avif"),
-                    (Some(Gain(GainCodec::Heic, rgb)), "heic"),
+                    (
+                        Some(Gain(GainCodec::Jpeg, rgb)),
+                        "*.jpg;*.jpeg",
+                        &["jpg", "jpeg"],
+                    ),
+                    (Some(Gain(GainCodec::Avif, rgb)), "*.avif", &["avif"]),
+                    (
+                        Some(Gain(GainCodec::Heic, rgb)),
+                        "*.heic;*.heif",
+                        &["heic", "heif"],
+                    ),
                 ],
             );
         }
@@ -784,13 +875,13 @@ mod tests {
             check(
                 coded(Codec::Png),
                 &[
-                    (coded(Codec::Png), "png"),
-                    (Some(FloatTiff), "tif"),
-                    (Some(Jxr), "jxr"),
-                    (Some(Exr), "exr"),
-                    (coded(Codec::Jxl), "jxl"),
-                    (coded(Codec::Avif), "avif"),
-                    (coded(Codec::Heic), "heic"),
+                    (coded(Codec::Png), "*.png", &["png"]),
+                    (Some(FloatTiff), "*.tif;*.tiff", &["tif", "tiff"]),
+                    (Some(Jxr), "*.jxr", &["jxr"]),
+                    (Some(Exr), "*.exr", &["exr"]),
+                    (coded(Codec::Jxl), "*.jxl", &["jxl"]),
+                    (coded(Codec::Avif), "*.avif", &["avif"]),
+                    (coded(Codec::Heic), "*.heic;*.heif", &["heic", "heif"]),
                 ],
             );
         }
@@ -799,18 +890,78 @@ mod tests {
     #[test]
     fn save_dialog_rejects_unknown_types_and_mismatched_names() {
         let source = Path::new("source.JPEG");
-        let filters = save_filters(source, Some(ExportFormat::Png));
+        let filters = save_filters_with(source, Some(ExportFormat::Png), false, |_| true).unwrap();
         for (index, target) in [
             (0, "a.png"),
             (4, "a.png"),
             (1, "a"),
             (2, "a.png"),
-            (3, "a.jpeg"),
+            (3, "a.webp"),
         ] {
             assert!(selected_destination(source, target.into(), &filters, index).is_err());
         }
-        let copy = save_filters(source, None);
+        assert!(selected_destination(source, "a.jpeg".into(), &filters, 3).is_ok());
+        assert!(selected_destination(source, "a.tiff".into(), &filters, 2).is_ok());
+        let copy = save_filters_with(source, None, false, |_| true).unwrap();
         assert!(selected_destination(source, "a.jpg".into(), &copy, 1).is_err());
+    }
+
+    #[test]
+    fn save_filters_omit_missing_native_dlls_and_reject_extensionless_copy() {
+        use ExportFormat::*;
+        let source = Path::new("photo.png");
+        let single_no_exr = save_filters_with(source, Some(Pq(Codec::Png)), false, |dll| {
+            dll != "HdrImageViewer.Native.dll"
+        })
+        .unwrap();
+        assert_eq!(single_no_exr.len(), 6);
+        assert!(!single_no_exr.iter().any(|f| f.format == Some(Exr)));
+
+        let gain_jpeg_only =
+            save_filters_with(source, Some(Gain(GainCodec::Jpeg, false)), false, |dll| {
+                dll != "libheif-uhdr.dll"
+            })
+            .unwrap();
+        assert_eq!(gain_jpeg_only.len(), 1);
+        assert_eq!(gain_jpeg_only[0].format, Some(Gain(GainCodec::Jpeg, false)));
+
+        assert!(
+            save_filters_with(source, Some(Gain(GainCodec::Jpeg, false)), false, |_| false)
+                .is_err()
+        );
+        assert!(save_filters_with(source, Some(Preserve), true, |_| false).is_err());
+        assert!(save_filters_with(source, Some(Preserve), false, |_| false).is_ok());
+
+        let err = save_filters_with(Path::new("no_extension"), None, false, |_| true)
+            .err()
+            .unwrap();
+        assert!(err.message().contains(tr!(StatusSaveAsNoExtension)));
+    }
+
+    #[test]
+    fn zero_byte_staged_output_does_not_replace_destination() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("hdr-empty-stage-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("empty.jpg");
+        let target = dir.join("existing.jpg");
+        fs::write(&source, b"").unwrap();
+        fs::write(&target, b"keep-me").unwrap();
+        let key = Key::read(source.clone())?;
+        let result = save(
+            &key,
+            Destination {
+                path: target.clone(),
+                format: None,
+            },
+            SaveData::Original,
+        );
+        assert_eq!(result.unwrap_err(), tr!(ExportFileEmptyNotReplaced));
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_file(target).unwrap();
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(dir).unwrap();
+        Ok(())
     }
 
     #[test]
@@ -1001,6 +1152,30 @@ mod tests {
         fs::remove_file(source).unwrap();
         fs::remove_dir(dir).unwrap();
         Ok(())
+    }
+
+    // Run alone so no other test keeps the first worker's apartment alive.
+    #[cfg(feature = "reference-tests")]
+    #[test]
+    #[ignore = "waits 65 seconds for idle WinRT components to unload"]
+    fn jpeg_export_after_worker_idle() {
+        fn export() -> Vec<u8> {
+            let mut output = Vec::new();
+            let image = Bitmap {
+                format: ExportFormat::Jpeg,
+                width: 128,
+                height: 64,
+                pixels: [190, 180, 70, 255].repeat(128 * 64),
+            };
+            write_image(&mut output, image).unwrap();
+            assert!(output.starts_with(&[0xff, 0xd8]) && output.ends_with(&[0xff, 0xd9]));
+            output
+        }
+
+        let first = std::thread::spawn(export).join().unwrap();
+        std::thread::sleep(Duration::from_secs(65));
+        let second = std::thread::spawn(export).join().unwrap();
+        assert_eq!(first, second);
     }
 
     #[test]

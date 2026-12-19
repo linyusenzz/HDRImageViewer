@@ -25,20 +25,23 @@ mod settings;
 mod viewer;
 mod wheel;
 
-use windows_reactor::{App, WindowPolicy, WindowTheme};
+use windows_reactor::{App, WindowPolicy};
 
 fn main() {
     let preferences = settings::Preferences::load();
     i18n::init(preferences.language);
     let mut args = std::env::args_os().skip(1).peekable();
     let new_window = args.next_if(|arg| arg == "--new-window").is_some();
-    let paths = files::selection(args.map(std::path::PathBuf::from));
+    let mut paths = files::selection(args.map(std::path::PathBuf::from));
+    if paths.is_empty() {
+        paths = files::selection(activation::activated_files());
+    }
     let Some(startup) = activation::start(&paths, new_window) else {
         return;
     };
     let policy = WindowPolicy::new()
         .title(tr!(RustTitle))
-        .theme(WindowTheme::System)
+        .theme(preferences.theme)
         .client_size(1305.0, 832.0);
     let result =
         App::run_component_with_policy::<viewer::Viewer>((paths, preferences, startup), policy);

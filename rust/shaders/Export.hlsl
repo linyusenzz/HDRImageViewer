@@ -82,13 +82,42 @@ float4 GainSource(float3 scene)
     return float4(clamp(scene, 0.0, 125.0) * (80.0 / 203.0), 1.0);
 }
 
+float3 DecodeHdrGainBase(float4 rawSample)
+{
+    bool narrow = OffsetHdr.w > 1.0f;
+    if (narrow)
+        rawSample.rgb = (rawSample.rgb * OffsetHdr.w - 16.0f) / 219.0f;
+    else if (ViewerTools.w > 1.001f)
+        rawSample = saturate(rawSample * ViewerTools.w);
+    float3 rgb = UnpremultiplyIfNeeded(rawSample.rgb, saturate(rawSample.a));
+    float3 encoded = narrow ? abs(rgb) : rgb;
+    float transfer = SourceEncoding.x;
+    float3 baseLinear;
+    if (transfer > 4.5f)
+        baseLinear = encoded * (80.0f / 203.0f);
+    else if (transfer > 3.5f)
+        baseLinear = encoded;
+    else if (transfer > 2.5f)
+        baseLinear = PqToSceneLinear(encoded) * (80.0f / 203.0f);
+    else
+    {
+        float3 hlgScene = max(HlgToSceneLinear(encoded), 0.0f);
+        float hlgLuma = dot(hlgScene, GetHlgLumaWeights(GainMapControl.z));
+        baseLinear = hlgScene * pow(max(hlgLuma, 0.000001f), 0.2f) * (1000.0f / 203.0f);
+    }
+    if (narrow)
+        baseLinear *= sign(rgb);
+    return baseLinear;
+}
+
 float4 ExportPSMain(VertexOutput input) : SV_TARGET
 {
     // Render one source pixel per destination pixel without resampling codes.
     uint width, height;
     PrimaryTexture.GetDimensions(width, height);
     float2 uv = ComputeRawImageUv(input.TexCoord);
-    float4 rgba = DecodeStorage(PrimaryTexture.Load(int3(uv * float2(width, height), 0)));
+    float4 rawTexel = SanitizeFinite4(PrimaryTexture.Load(int3(uv * float2(width, height), 0)));
+    float4 rgba = DecodeStorage(rawTexel);
     float alpha = rgba.a;
     [branch] if (((ViewerTools.z > 1.5 && ViewerTools.z < 3.5) || ViewerTools.z > 6.5) && GainMapControl.x < 0.5
         && SourceEncoding.y > 1.5 && SourceEncoding.y < 2.5 && SourceEncoding.x > 1.5)
@@ -97,7 +126,44 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
         return ViewerTools.z > 6.5 ? GainSource(scene) : ExportBt2020(scene);
     }
     float3 color;
-    [branch] if (GainMapControl.x > 0.5)
+    [branch] if (GainMapControl.x > 0.5 && SourceEncoding.x > 1.5)
+    {
+        // PQ/HLG/Half-base inverse gain map at 1:1.
+        float3 baseIso = DecodeHdrGainBase(rawTexel);
+        bool inverseMap = HdrCapacity.x > HdrCapacity.y;
+        if (inverseMap && ViewModeParams.x >= 0.5f)
+        {
+            color = ApplyGainMapOutputMapping(ConvertGainMapBaseToBt709(baseIso));
+        }
+        else
+        {
+            float2 gainScale = float2(GainMapMin.w, GainMapMax.w);
+            float2 gainUv = uv * gainScale + float2(Gamma.w, OffsetSdr.w);
+            float3 recovery = saturate(GainMapTexture.SampleLevel(LinearClampSampler, gainUv, 0).rgb * Orientation.w);
+            float3 logRecovery = pow(max(recovery, 0.0f), 1.0f / max(Gamma.rgb, 0.0001f));
+            float3 logBoost = lerp(GainMapMin.rgb, GainMapMax.rgb, logRecovery);
+            float weight = inverseMap ? 1.0f : CalculateGainMapWeight();
+            float3 reconstructed;
+            if (SourceEncoding.z > 0.5f)
+            {
+                float3 base709 = ConvertGamutToBt709Unclamped(baseIso, GainMapControl.z);
+                float3 baseAlt = ConvertBt709ToGamut(base709, SourceEncoding.w);
+                float3 outAlt = ((baseAlt + OffsetSdr.rgb) * exp2(logBoost * weight)) - OffsetHdr.rgb;
+                reconstructed = ConvertGamutToBt709Unclamped(outAlt, SourceEncoding.w);
+                if (ViewModeParams.w > 0.5f)
+                    reconstructed = max(reconstructed, 0.0f);
+            }
+            else
+            {
+                float3 outBase = max(((baseIso + OffsetSdr.rgb) * exp2(logBoost * weight)) - OffsetHdr.rgb, 0.0f);
+                reconstructed = ConvertGainMapBaseToBt709(outBase);
+            }
+            color = inverseMap ? ApplySdrDisplayAdjustment(reconstructed) : ApplyGainMapOutputMapping(reconstructed);
+        }
+        if (GainMapControl.w > 0.0)
+            color = min(color, GainMapControl.w);
+    }
+    else if (GainMapControl.x > 0.5)
     {
         // The clean gain-map shader composites over black. Recover straight
         // color for the alpha-preserving targets with the original coverage.

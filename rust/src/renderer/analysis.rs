@@ -233,6 +233,7 @@ impl Renderer {
         &self,
         zoom: f32,
         comparison: Option<crate::settings::Mode>,
+        include_split: bool,
     ) -> WinResult<(&Texture, Region, Scene)> {
         let texture = self.source_texture()?;
         let layout = self.layout(texture, zoom);
@@ -245,10 +246,21 @@ impl Renderer {
         };
         let region = Region::visible(self.size, layout, texture.dimensions(), orientation);
         let mut controls = self.controls;
-        if let Some(mode) = comparison {
+        let split = if let Some(mode) = comparison {
             controls.prefs.mode = mode;
             controls.prefs.clip = false;
-        }
+            None
+        } else if include_split {
+            self.split
+        } else {
+            // Match C# CapturePreviewAnalysisFramesOffscreen ("Split-screen line is excluded"):
+            // full-frame histogram/stats/gamut always analyze unsplit Adaptive HDR while split
+            // comparison is active.
+            if self.split.is_some() {
+                controls.prefs.mode = crate::settings::Mode::Adaptive;
+            }
+            None
+        };
         Ok((
             texture,
             region,
@@ -256,11 +268,7 @@ impl Renderer {
                 size: self.size,
                 layout,
                 controls,
-                split: if comparison.is_some() {
-                    None
-                } else {
-                    self.split
-                },
+                split,
                 clean: true,
                 export: None,
             },
@@ -273,7 +281,7 @@ impl Renderer {
         point: (f64, f64),
         scale: (f32, f32),
     ) -> WinResult<Option<Pending>> {
-        let (texture, region, scene) = self.analysis_scene(zoom, None)?;
+        let (texture, region, scene) = self.analysis_scene(zoom, None, true)?;
         let Some(origin) = region.point(point, scale) else {
             return Ok(None);
         };
@@ -318,7 +326,7 @@ impl Renderer {
         zoom: f32,
         comparison: Option<crate::settings::Mode>,
     ) -> WinResult<Pending> {
-        self.capture_rows(zoom, comparison, 0, BAND_PIXELS)
+        self.capture_rows(zoom, comparison, false, 0, BAND_PIXELS)
     }
 
     pub fn capture_next(
@@ -327,17 +335,18 @@ impl Renderer {
         comparison: Option<crate::settings::Mode>,
         partial: &Accumulator,
     ) -> WinResult<Pending> {
-        self.capture_rows(zoom, comparison, partial.rows, BAND_PIXELS)
+        self.capture_rows(zoom, comparison, false, partial.rows, BAND_PIXELS)
     }
 
     fn capture_rows(
         &self,
         zoom: f32,
         comparison: Option<crate::settings::Mode>,
+        include_split: bool,
         first: u32,
         limit: u32,
     ) -> WinResult<Pending> {
-        let (texture, visible, scene) = self.analysis_scene(zoom, comparison)?;
+        let (texture, visible, scene) = self.analysis_scene(zoom, comparison, include_split)?;
         let region = visible.rows(first, limit)?;
         let (w, h) = region.size;
         // Preserve original interpolation for the common single-pass case.
@@ -448,6 +457,7 @@ pub struct Accumulator {
 }
 
 struct Statistics {
+    count: u32,
     peak: f32,
     sum: f64,
     channels: [[u32; 256]; 3],
@@ -471,6 +481,7 @@ impl Statistics {
             })
             .collect();
         Self {
+            count: 0,
             peak: 0.,
             sum: 0.,
             channels: [[0; 256]; 3],
@@ -540,9 +551,15 @@ impl Frame {
                 return None;
             }
             for &[r, g, b, _] in row {
+                // Skip FP16 NaN and +/-Inf pixels before updating stats, histogram, or chromaticity
+                // (matching C# LuminanceSnapshot.cs:556-559).
+                if (r & 0x7c00) == 0x7c00 || (g & 0x7c00) == 0x7c00 || (b & 0x7c00) == 0x7c00 {
+                    continue;
+                }
                 let rgb = [r, g, b].map(|v| lut[v as usize]);
                 let value = nits(rgb);
                 if let Some(ref mut stats) = totals.stats {
+                    stats.count += 1;
                     stats.peak = stats.peak.max(value);
                     stats.sum += value as f64;
                     for (channel, v) in stats.channels.iter_mut().zip([r, g, b]) {
@@ -564,7 +581,7 @@ impl Frame {
         let Some(stats) = stats else {
             return Some(Measurement::Density(Box::new(distribution)));
         };
-        let count = region.size.0 * region.size.1;
+        let count = stats.count;
         if self.region.size != region.size {
             // One band is never a valid lookup table for the whole preview.
             // Large previews use the independent one-pixel pass on demand.
@@ -572,7 +589,11 @@ impl Frame {
             self.region = region;
         }
         Some(Measurement::Complete(Box::new(Snapshot {
-            mean: stats.sum / count.max(1) as f64,
+            mean: if count > 0 {
+                stats.sum / count as f64
+            } else {
+                0.
+            },
             peak: stats.peak,
             count,
             histogram: histogram_plot(&stats.channels, layers.light),
@@ -659,11 +680,13 @@ fn histogram_plot(channels: &[[u32; 256]; 3], light: bool) -> Arc<[u8]> {
     }
     if maximum > 0. {
         for (values, color) in positions.iter().zip(CHANNELS) {
-            for x in 1..W {
-                let a = values[(x - 1) / 2];
+            for x in 0..W {
+                let a = values[x.saturating_sub(1) / 2];
                 let b = values[(x / 2).min(255)];
                 let c = values[x.div_ceil(2).min(255)];
-                let (first, last) = if x % 2 == 0 {
+                let (first, last) = if x == 0 {
+                    (b, b)
+                } else if x % 2 == 0 {
                     ((a + b) * 0.5, b)
                 } else {
                     (a, (a + c) * 0.5)
@@ -839,7 +862,11 @@ mod tests {
             if mode == "G" {
                 assert!(r.source_texture().unwrap().has_gain(), "{name}");
             }
-            let frame = finish(&r, r.capture(1., None).unwrap());
+            let frame = finish(
+                &r,
+                r.capture_rows(1., None, mode == "C", 0, BAND_PIXELS)
+                    .unwrap(),
+            );
             assert_eq!(frame.region.size, (width, height), "{line}");
             for (col, row) in [
                 (0, 0),
@@ -1019,7 +1046,10 @@ mod tests {
         for density in [false, true] {
             let mut partial = None;
             for offset in (0..257).step_by(64) {
-                let frame = finish(&r, r.capture_rows(1., None, offset, 512 * 64).unwrap());
+                let frame = finish(
+                    &r,
+                    r.capture_rows(1., None, false, offset, 512 * 64).unwrap(),
+                );
                 assert_eq!(frame.region.origin, (0, offset));
                 let result = frame
                     .advance(partial.take(), layers, density, || false)
@@ -1049,7 +1079,7 @@ mod tests {
                 }
             }
         }
-        let f = finish(&r, r.capture_rows(1., None, 0, 512 * 64).unwrap());
+        let f = finish(&r, r.capture_rows(1., None, false, 0, 512 * 64).unwrap());
         assert!(f.advance(None, layers, false, || true).is_none());
     }
 
@@ -1122,7 +1152,7 @@ mod tests {
             })
             .unwrap();
             let reference = full_canvas(&r, zoom);
-            let pending = r.capture(zoom, None).unwrap();
+            let pending = r.capture_rows(zoom, None, true, 0, BAND_PIXELS).unwrap();
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { pending.staging.GetDesc(&mut desc) };
             let compact = finish(&r, pending);
@@ -1223,5 +1253,84 @@ mod tests {
         assert_eq!(result.sample(0.6, 0.5).unwrap().2, 0.);
         assert_eq!(&result.histogram[..2], b"BM");
         assert_eq!(&result.gamut[..2], b"BM");
+    }
+
+    #[test]
+    fn split_analysis_matches_unsplit_adaptive_while_probe_reflects_split() {
+        let mut r = Renderer::new(16, 8).unwrap();
+        r.controls.display = crate::display::Display {
+            hdr: true,
+            edid_peak: false,
+            white: 2.,
+            peak: 8.,
+            sustained: 3.,
+        };
+        r.controls.prefs.mode = crate::settings::Mode::Sdr;
+        r.load(&Image {
+            width: 2,
+            height: 1,
+            pixels: Pixels::Half([0x4c00, 0x4c00, 0x4c00, 0x3c00].repeat(2), 0.),
+        })
+        .unwrap();
+        r.controls.prefs.mode = crate::settings::Mode::Adaptive;
+        let baseline = finish(&r, r.capture(1., None).unwrap())
+            .measure(Default::default(), || false)
+            .unwrap();
+        r.controls.prefs.mode = crate::settings::Mode::Sdr;
+        r.split = Some(0.5);
+        let with_split = finish(&r, r.capture(1., None).unwrap())
+            .measure(Default::default(), || false)
+            .unwrap();
+        assert_eq!(with_split.count, baseline.count);
+        assert_eq!(with_split.mean, baseline.mean);
+        assert_eq!(with_split.peak, baseline.peak);
+        assert_eq!(with_split.channels, baseline.channels);
+        assert_eq!(
+            with_split.distribution.counts(0),
+            baseline.distribution.counts(0)
+        );
+        // Live pixel probe still samples SDR left of split and Adaptive HDR right of split.
+        let left = probe(&r, 1., 2, 4).unwrap();
+        let right = probe(&r, 1., 13, 4).unwrap();
+        assert!((left.2 - 160.).abs() < 1., "left={left:?}");
+        assert!((right.2 - 640.).abs() < 1., "right={right:?}");
+    }
+
+    #[test]
+    fn non_finite_fp16_pixels_are_skipped_from_stats_histogram_and_gamut() {
+        let frame = Frame {
+            pixels: vec![
+                [0x3c00, 0x3c00, 0x3c00, 0x3c00], // 80 nits
+                [0x7e00, 0x3c00, 0x3c00, 0x3c00], // NaN R
+                [0x3c00, 0x7c00, 0x3c00, 0x3c00], // +Inf G
+                [0x3c00, 0x3c00, 0xfc00, 0x3c00], // -Inf B
+            ],
+            region: Region::visible((4, 1), [1., 1., 0., 0.], (4, 1), 1),
+            white: 1.,
+        };
+        let snap = frame.measure(Default::default(), || false).unwrap();
+        assert_eq!(snap.count, 1);
+        assert!((snap.mean - 80.).abs() < 0.001);
+        assert!((snap.peak - 80.).abs() < 0.001);
+        for channel in snap.channels.iter() {
+            assert_eq!(channel[0], 0);
+            assert_eq!(channel.iter().sum::<u32>(), 1);
+        }
+        assert_eq!(snap.distribution.counts(0).physical, 1);
+        assert_eq!(snap.distribution.counts(0).invalid, 0);
+    }
+
+    #[test]
+    fn histogram_draws_first_column_for_bin_zero() {
+        let mut channels = [[0u32; 256]; 3];
+        channels[0][0] = 10;
+        let bmp = histogram_plot(&channels, false);
+        let empty = empty_histogram(false);
+        // Column 0 near the top of the bin-0 spike must differ from empty background.
+        let col0_differs = (0..240).any(|y| {
+            let off = thumbnail::HEADER + y * 512 * 4;
+            bmp[off..off + 3] != empty[off..off + 3]
+        });
+        assert!(col0_differs, "histogram column 0 was skipped");
     }
 }

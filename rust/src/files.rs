@@ -1,6 +1,6 @@
 pub mod actions;
 mod exif;
-mod index;
+pub mod index;
 pub use exif::summary as exif;
 pub use index::{Album, Catalog, retry_direction};
 use std::ffi::OsString;

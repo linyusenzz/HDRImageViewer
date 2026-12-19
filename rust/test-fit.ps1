@@ -1,4 +1,4 @@
-#Requires -Version 7.3
+﻿#Requires -Version 7.3
 # Exercise source recovery on a fixed local drive using a Chinese Windows desktop.
 param(
     [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
@@ -76,7 +76,7 @@ try {
             $rounds = 12
             $dwell = 300
             $samples = [ViewerProbe]::ZoomTimings($process,$rounds,$dwell)
-            Assert-ViewerText '缩放 100%' -Absent
+            Assert-ViewerText '缩放: 100%' -Absent
             Assert-ViewerText '正在打开图片' -Absent
             Assert-ViewerText '文件已更改，请刷新后重试' -Absent
         } finally { $locked.Dispose() }
@@ -112,16 +112,16 @@ try {
         if ([ViewerProbe]::FitPixel($process) -ne $fit) { throw 'Cached fit pixel changed' }
         if ([ViewerProbe]::HasDetail($process)) { throw 'Expected downsampled stripes at fit' }
         Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
-        Assert-ViewerText '缩放 100%'
+        Assert-ViewerText '缩放: 100%'
         if (![ViewerProbe]::HasDetail($process)) { throw 'No 100% stripe detail without disk access' }
         Assert-ViewerText '文件已更改，请刷新后重试' -Absent
         Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+0'
-        Assert-ViewerText '缩放 100%' -Absent
+        Assert-ViewerText '缩放: 100%' -Absent
         if ([ViewerProbe]::FitPixel($process) -ne $fit -or [ViewerProbe]::HasDetail($process)) {
             throw 'Fit frame changed on return from 100%'
         }
         Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
-        Assert-ViewerText '缩放 100%'
+        Assert-ViewerText '缩放: 100%'
         Assert-ViewerText '文件已更改，请刷新后重试' -Absent
         if (![ViewerProbe]::HasDetail($process)) { throw 'Lost 100% detail after returning to fit' }
         Write-Output 'Verified immediate return and centred 100% detail without reopening the original'
@@ -157,7 +157,7 @@ try {
     Invoke-ViewerInput invoke PreviousImageButton
     Assert-ViewerText 'ViewerFileName Text "1.png"'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
-    Assert-ViewerText '缩放 100%'
+    Assert-ViewerText '缩放: 100%'
     Assert-ViewerText '正在打开图片' -Absent
     Start-Sleep -Milliseconds 600
     if (![ViewerProbe]::HasDetail($process)) { throw 'Full detail did not survive recovery' }
@@ -202,8 +202,8 @@ try {
     Assert-ViewerText 'ViewerFileName Text "2.png"'
     Start-Sleep -Milliseconds 850
     Assert-ViewerText 'ViewerFileName Text "2.png"'
-    Assert-ViewerText '缩放 100%' -Absent
-    Assert-ViewerText '缩放 125%' -Absent
+    Assert-ViewerText '缩放: 100%' -Absent
+    Assert-ViewerText '缩放: 125%' -Absent
     Assert-ViewerText '正在打开图片' -Absent
     $tree = winapp ui inspect -a $process.Id --depth 12 | Out-String -Width 500
     if ($LASTEXITCODE -or $tree -notmatch 'Group "图片查看区" \((-?\d+),(-?\d+) (\d+)x(\d+)\)') {

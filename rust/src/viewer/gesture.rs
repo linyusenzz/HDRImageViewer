@@ -91,7 +91,69 @@ impl Contacts {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum TouchpadAction {
+    Ignore,
+    Pinch(i32),
+    Pan(f64, f64),
+    MouseWheel,
+}
+
+/// Classify a wheel event when precision touchpad gestures are enabled or disabled.
+/// - Physical mouse wheel (including Ctrl+Wheel) always falls through to `MouseWheel`.
+/// - Precision touchpad pinch (`ctrl == true`) is gated by `pinch_enabled`.
+/// - Precision touchpad 2-finger scroll pans the image when zoomed (`zoom > 1.0`) and
+///   `pinch_enabled` is true; otherwise vertical scroll falls through to normal wheel behavior.
+pub(super) fn classify_wheel(
+    event: crate::wheel::WheelEvent,
+    pinch_enabled: bool,
+    zoomed: bool,
+) -> TouchpadAction {
+    if event.delta == 0 {
+        return TouchpadAction::Ignore;
+    }
+    if event.touchpad {
+        if event.ctrl {
+            return if pinch_enabled {
+                TouchpadAction::Pinch(event.delta)
+            } else {
+                TouchpadAction::Ignore
+            };
+        }
+        if zoomed && pinch_enabled {
+            let dips = f64::from(event.delta) * 0.6;
+            return if event.horizontal {
+                TouchpadAction::Pan(-dips, 0.)
+            } else {
+                TouchpadAction::Pan(0., dips)
+            };
+        }
+        if event.horizontal {
+            return TouchpadAction::Ignore;
+        }
+        return TouchpadAction::MouseWheel;
+    }
+    if event.horizontal {
+        return TouchpadAction::Ignore;
+    }
+    TouchpadAction::MouseWheel
+}
+
 impl Viewer {
+    pub(super) fn pan_touchpad(&mut self, dx: f64, dy: f64) -> Result<(), String> {
+        if self.current.is_none() || self.viewport.0 <= 0. || self.viewport.1 <= 0. {
+            return Ok(());
+        }
+        self.interrupt_zoom();
+        if self.zoom() > 1.
+            && let Some(renderer) = &mut self.renderer
+        {
+            renderer.pan_by((dx / self.viewport.0) as f32, (dy / self.viewport.1) as f32);
+            self.draw()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn contact(
         &mut self,
         ctx: &ComponentContext<Self>,
@@ -202,5 +264,49 @@ mod tests {
         assert_eq!(c.update(Move(3, (25., 10.)), true), None);
         assert_eq!(c.update(Move(2, (10., 10.)), true), None);
         assert_eq!(c.update(Move(2, (70., 10.)), true), None);
+    }
+
+    #[test]
+    fn touchpad_pinch_and_two_finger_pan_respect_setting_without_breaking_mouse() {
+        use crate::wheel::WheelEvent;
+        let pt = windows::Foundation::Point { X: 100., Y: 100. };
+        let pinch = WheelEvent {
+            delta: 30,
+            horizontal: false,
+            ctrl: true,
+            touchpad: true,
+            position: pt,
+        };
+        assert_eq!(
+            classify_wheel(pinch, true, false),
+            TouchpadAction::Pinch(30)
+        );
+        assert_eq!(classify_wheel(pinch, false, false), TouchpadAction::Ignore);
+
+        let mouse_ctrl = WheelEvent {
+            delta: 120,
+            horizontal: false,
+            ctrl: true,
+            touchpad: false,
+            position: pt,
+        };
+        assert_eq!(
+            classify_wheel(mouse_ctrl, false, false),
+            TouchpadAction::MouseWheel
+        );
+
+        let h_pan = WheelEvent {
+            delta: 40,
+            horizontal: true,
+            ctrl: false,
+            touchpad: true,
+            position: pt,
+        };
+        assert_eq!(
+            classify_wheel(h_pan, true, true),
+            TouchpadAction::Pan(-24., 0.)
+        );
+        assert_eq!(classify_wheel(h_pan, false, true), TouchpadAction::Ignore);
+        assert_eq!(classify_wheel(h_pan, true, false), TouchpadAction::Ignore);
     }
 }

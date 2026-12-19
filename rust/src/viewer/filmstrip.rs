@@ -10,7 +10,7 @@ pub enum Update {
     Metrics(ScrollViewMetrics),
     Recenter,
     Jump(PathBuf),
-    Ready(Vec<(usize, Option<Preview>)>),
+    Ready(Vec<(usize, Option<Preview>, bool)>),
 }
 
 #[derive(Default)]
@@ -20,10 +20,39 @@ pub(super) struct Strip {
     _observer: Option<ElementObservation>,
     metrics: ScrollViewMetrics,
     previews: BTreeMap<usize, Option<Preview>>,
+    cloud: BTreeMap<usize, bool>,
     job: Option<ComponentTask>,
     follow: bool,
     widths: Widths,
     settle: Option<ComponentTimer>,
+}
+
+fn tile_tooltip(name: &str, has_load_error: bool, is_cloud: bool) -> String {
+    let base = if has_load_error {
+        tr!(FilmstripThumbnailLoadErrorFormat, name)
+    } else {
+        name.to_owned()
+    };
+    if is_cloud {
+        tr!(FilmstripCloudPlaceholderFormat, base)
+    } else {
+        base
+    }
+}
+
+fn tile_colors(light: bool, selected: bool) -> (Color, Color) {
+    match (light, selected) {
+        (true, true) => (Color::argb(46, 0, 103, 192), Color::argb(255, 0, 103, 192)),
+        (true, false) => (Color::argb(140, 255, 255, 255), Color::argb(24, 0, 0, 0)),
+        (false, true) => (
+            Color::argb(42, 94, 205, 255),
+            Color::argb(255, 103, 205, 255),
+        ),
+        (false, false) => (
+            Color::argb(18, 255, 255, 255),
+            Color::argb(24, 255, 255, 255),
+        ),
+    }
 }
 
 fn width(preview: Option<&Preview>) -> f64 {
@@ -83,6 +112,7 @@ impl Strip {
         self.stop();
         self.settle = None;
         self.previews.clear();
+        self.cloud.clear();
         self.metrics = ScrollViewMetrics::default();
     }
 
@@ -90,6 +120,7 @@ impl Strip {
         self.stop();
         if !Arc::ptr_eq(&album.paths, &self.album.paths) {
             self.previews.clear();
+            self.cloud.clear();
             self.widths.reset(album.paths.len());
         }
         self.album = album;
@@ -100,6 +131,7 @@ impl Strip {
         if let Some(preview) = preview {
             self.widths.record(self.album.index, width(Some(&preview)));
             self.previews.insert(self.album.index, Some(preview));
+            self.cloud.insert(self.album.index, false);
         }
         self.follow = true;
         self.center();
@@ -110,9 +142,15 @@ impl Strip {
         let i = self.album.index;
         let radius = crate::settings::MAX_RADIUS;
         for index in i.saturating_sub(radius)..=(i + radius) {
-            if self.album.paths.get(index).is_some_and(|p| p == path) {
+            if self
+                .album
+                .paths
+                .get(index)
+                .is_some_and(|p| crate::files::index::same_path(p, path))
+            {
                 self.widths.record(index, width(Some(preview)));
                 self.previews.insert(index, Some(preview.clone()));
+                self.cloud.insert(index, false);
                 break;
             }
         }
@@ -146,6 +184,8 @@ impl Strip {
     fn trim(&mut self) {
         let range = self.range(self.focus());
         self.previews
+            .retain(|&index, _| range.contains(&index) || index == self.album.index);
+        self.cloud
             .retain(|&index, _| range.contains(&index) || index == self.album.index);
     }
 
@@ -203,9 +243,10 @@ impl Strip {
         self.metrics = metrics;
         self.trim();
     }
-    pub fn ready(&mut self, previews: Vec<(usize, Option<Preview>)>) {
+    pub fn ready(&mut self, previews: Vec<(usize, Option<Preview>, bool)>) {
         self.job = None;
-        for (index, preview) in previews {
+        for (index, preview, cloud) in previews {
+            self.cloud.insert(index, cloud);
             if let std::collections::btree_map::Entry::Vacant(e) = self.previews.entry(index) {
                 if preview.is_some() {
                     self.widths.record(index, width(preview.as_ref()));
@@ -242,7 +283,9 @@ impl Strip {
                 if cancel.is_cancelled() {
                     break;
                 }
-                batch.push((index, Preview::load(&paths[index], skip_cloud)));
+                let path = &paths[index];
+                let cloud = !files::can_read_background(path);
+                batch.push((index, Preview::load(path, skip_cloud), cloud));
                 if start.elapsed().as_millis() >= 25 {
                     break;
                 }
@@ -251,7 +294,12 @@ impl Strip {
         }));
     }
 
-    pub fn view(&self, ctx: &ViewContext<Viewer>, entrance: super::panels::Entrance) -> View {
+    pub fn view(
+        &self,
+        ctx: &ViewContext<Viewer>,
+        entrance: super::panels::Entrance,
+        light: bool,
+    ) -> View {
         let count = self.album.paths.len();
         let total = self.left(count);
         let m = self.metrics;
@@ -260,14 +308,26 @@ impl Strip {
         let last = (self.at(x + m.viewport_width.max(1.)) + 4).min(count);
         let mut items = Vec::with_capacity(last - first + 2);
         items.push(keyed("before", Border::new().width(self.left(first))));
+        let badge_bg = if light {
+            Color::argb(235, 243, 243, 243)
+        } else {
+            Color::argb(235, 32, 32, 32)
+        };
+        let badge_border = if light {
+            Color::argb(30, 0, 0, 0)
+        } else {
+            Color::argb(40, 255, 255, 255)
+        };
         for index in first..last {
             let path = &self.album.paths[index];
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let selected = index == self.album.index;
             let state = self.previews.get(&index);
             let preview = state.and_then(Option::as_ref);
+            let is_cloud = self.cloud.get(&index).copied().unwrap_or(false);
+            let has_load_error = state.is_some() && preview.is_none() && !is_cloud;
             let size = self.left(index + 1) - self.left(index);
-            let image = match preview {
+            let mut layers = vec![match preview {
                 Some(preview) => View::from(
                     Image::new()
                         .source_data(EncodedImage::new(preview.bmp.clone()))
@@ -277,13 +337,30 @@ impl Strip {
                         .automation_name(tr!(PreviewFile, name)),
                 ),
                 None => View::from(FontIcon::new().font_size(16.).opacity(0.65).glyph(
-                    if state.is_none() {
-                        "\u{eb9f}"
+                    if has_load_error {
+                        "\u{e783}"
                     } else {
-                        "\u{ea39}"
+                        "\u{eb9f}"
                     },
                 )),
-            };
+            }];
+            if is_cloud {
+                layers.push(
+                    Border::new()
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Bottom)
+                        .margin(Thickness::new(0., 0., 4., 4.))
+                        .padding(3.)
+                        .corner_radius(10.)
+                        .background(badge_bg)
+                        .border_brush(badge_border)
+                        .border_thickness(1.)
+                        .is_hit_test_visible(false)
+                        .content(FontIcon::new().font_size(10.).glyph("\u{e753}"))
+                        .into(),
+                );
+            }
+            let (bg, border) = tile_colors(light, selected);
             let target = path.clone();
             let tile = Button::new()
                 .style(ButtonStyle::Subtle)
@@ -298,20 +375,12 @@ impl Strip {
                         .width(size - 8.)
                         .height(56.)
                         .corner_radius(7.)
-                        .background(if selected {
-                            Color::argb(42, 94, 205, 255)
-                        } else {
-                            Color::argb(16, 255, 255, 255)
-                        })
-                        .border_thickness(2.)
-                        .border_brush(if selected {
-                            Color::argb(255, 103, 205, 255)
-                        } else {
-                            Color::argb(0, 0, 0, 0)
-                        })
-                        .content(image),
+                        .background(bg)
+                        .border_thickness(if selected { 2. } else { 1. })
+                        .border_brush(border)
+                        .content(Grid::new().children(layers)),
                 )
-                .tooltip(path.to_string_lossy());
+                .tooltip(tile_tooltip(&name, has_load_error, is_cloud));
             items.push(keyed(index, tile));
         }
         items.push(keyed(
@@ -374,5 +443,39 @@ mod tests {
         assert!(!strip.follow);
         assert_eq!(strip.previews.len(), 1);
         assert_eq!(strip.left(count), 900_000.);
+    }
+
+    #[test]
+    fn filmstrip_cloud_placeholder_error_tooltip_and_case_insensitive_seed() {
+        assert_eq!(tile_tooltip("photo.heic", false, false), "photo.heic");
+        assert_eq!(
+            tile_tooltip("photo.heic", true, false),
+            tr!(FilmstripThumbnailLoadErrorFormat, "photo.heic")
+        );
+        assert_eq!(
+            tile_tooltip("photo.heic", false, true),
+            tr!(FilmstripCloudPlaceholderFormat, "photo.heic")
+        );
+        let (light_bg, light_border) = tile_colors(true, false);
+        let (dark_bg, dark_border) = tile_colors(false, false);
+        assert_ne!(light_bg, dark_bg);
+        assert_ne!(light_border, dark_border);
+
+        let mut strip = Strip::default();
+        strip.album.paths = vec![
+            PathBuf::from(r"C:\Dir\X0001.png"),
+            PathBuf::from(r"C:\Dir\X0002.png"),
+        ]
+        .into();
+        strip.widths.reset(2);
+        strip.ready(vec![(1, None, true)]);
+        assert_eq!(strip.cloud.get(&1), Some(&true));
+        let dummy = Preview {
+            aspect: 1.5,
+            bmp: std::sync::Arc::from(Vec::<u8>::new()),
+        };
+        strip.seed(std::path::Path::new(r"C:\Dir\x0002.png"), &dummy);
+        assert!(strip.previews.get(&1).and_then(Option::as_ref).is_some());
+        assert_eq!(strip.cloud.get(&1), Some(&false));
     }
 }

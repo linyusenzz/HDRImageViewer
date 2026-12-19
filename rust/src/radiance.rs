@@ -1,75 +1,179 @@
-//! Radiance RGBE / XYZE, decoded one scanline at a time into linear scRGB.
-use super::{Image, Pixels, pixel_count};
+//! Radiance RGBE / XYZE, decoded one scanline at a time into scene-linear RGBA16F.
+use super::{Image, Load, MAX_SOURCE_SIDE, Pixels, pixel_count, plane_size};
+use crate::exr::f32_to_half;
 use std::io::{self, BufRead, Error, ErrorKind::InvalidData, Read};
+
+const MAX_HEADER_BYTES: u64 = 64 * 1024;
+const MAX_PREVIEW_SOURCE_PIXELS: u64 = 268_435_456;
+const OPAQUE_ALPHA_HALF: u16 = 0x3c00;
 
 fn bad(message: impl Into<String>) -> Error {
     Error::new(InvalidData, message.into())
 }
 
-pub(super) fn decode(mut input: impl BufRead) -> io::Result<Image> {
-    let mut header = input.by_ref().take(64 * 1024);
-    let mut line = String::new();
+fn read_header_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<()> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf)?;
+    if n == 0 || buf.last() != Some(&b'\n') {
+        return Err(bad("Truncated or oversized Radiance header"));
+    }
+    buf.pop();
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct BoxSpan {
+    i0: u32,
+    w0: f32,
+    i1: u32,
+    w1: f32,
+}
+
+fn build_box_spans(src_len: u32, dst_len: u32) -> Vec<BoxSpan> {
+    let inv_scale = f64::from(dst_len) / f64::from(src_len);
+    (0..src_len)
+        .map(|i| {
+            let u0 = f64::from(i) * inv_scale;
+            let u1 = f64::from(i + 1) * inv_scale;
+            let d0 = (u0.floor() as u32).min(dst_len - 1);
+            let boundary = f64::from(d0 + 1);
+            if u1 <= boundary || d0 >= dst_len - 1 {
+                BoxSpan {
+                    i0: d0,
+                    w0: (u1 - u0) as f32,
+                    i1: d0,
+                    w1: 0.0,
+                }
+            } else {
+                BoxSpan {
+                    i0: d0,
+                    w0: (boundary - u0).max(0.0) as f32,
+                    i1: d0 + 1,
+                    w1: (u1 - boundary).max(0.0) as f32,
+                }
+            }
+        })
+        .collect()
+}
+
+pub(super) fn decode(
+    mut input: impl BufRead,
+    max_side: Option<u32>,
+    limit: Option<u64>,
+) -> io::Result<Load<Image>> {
+    let mut header = input.by_ref().take(MAX_HEADER_BYTES);
+    let mut line = Vec::with_capacity(128);
     let mut exposure = 1.0_f64;
     let mut format = None;
     let mut signature = false;
+    let mut line_index = 0usize;
     loop {
-        let first = line.is_empty();
-        line.clear();
-        header.read_line(&mut line)?;
-        if !line.ends_with('\n') {
-            return Err(bad("Truncated or oversized Radiance header"));
-        }
-        if first && line.starts_with("#?") {
-            signature = true;
-        }
-        if line.trim().is_empty() {
+        read_header_line(&mut header, &mut line)?;
+        if line.is_empty() {
             break;
         }
-        if let Some((key, value)) = line.trim().split_once('=') {
-            if key.trim().eq_ignore_ascii_case("FORMAT") {
-                format = Some(match value.trim().to_ascii_lowercase().as_str() {
-                    "32-bit_rle_rgbe" => false,
-                    "32-bit_rle_xyze" => true,
-                    _ => return Err(bad("Unsupported Radiance format")),
+        if line_index == 0 && line.starts_with(b"#?") {
+            signature = true;
+            line_index += 1;
+            continue;
+        }
+        line_index += 1;
+        if line.starts_with(b"#") {
+            continue;
+        }
+        if let Some(eq) = line.iter().position(|&b| b == b'=') {
+            let key = line[..eq].trim_ascii();
+            let value = line[eq + 1..].trim_ascii();
+            if key.eq_ignore_ascii_case(b"FORMAT") {
+                format = Some(if value.eq_ignore_ascii_case(b"32-bit_rle_rgbe") {
+                    false
+                } else if value.eq_ignore_ascii_case(b"32-bit_rle_xyze") {
+                    true
+                } else {
+                    return Err(bad("Unsupported Radiance format"));
                 });
-            } else if key.trim().eq_ignore_ascii_case("EXPOSURE") {
-                exposure *= value
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| bad("Invalid exposure"))?;
+            } else if key.eq_ignore_ascii_case(b"EXPOSURE")
+                && let Ok(text) = std::str::from_utf8(value)
+                && let Ok(parsed) = text.parse::<f64>()
+                && parsed.is_finite()
+                && parsed > 0.0
+            {
+                let next = exposure * parsed;
+                if next.is_finite() && next > 0.0 {
+                    exposure = next;
+                }
             }
         }
     }
-    if (!signature && format.is_none()) || !exposure.is_finite() || exposure <= 0.0 {
+    if !signature && format.is_none() {
         return Err(bad("Invalid Radiance header"));
     }
-    line.clear();
-    header.read_line(&mut line)?;
-    let tokens: Vec<_> = line.split_ascii_whitespace().collect();
-    let [major, rows, minor, cols] = tokens[..] else {
+    read_header_line(&mut header, &mut line)?;
+    let res = std::str::from_utf8(&line).map_err(|_| bad("Invalid Radiance resolution line"))?;
+    let tokens: Vec<_> = res.split_ascii_whitespace().collect();
+    let [major, rows_str, minor, cols_str] = tokens[..] else {
         return Err(bad("Invalid Radiance dimensions"));
     };
-    let axis = |name: &str| match name {
-        "+X" => Ok((true, false)),
-        "-X" => Ok((true, true)),
-        "-Y" => Ok((false, false)),
-        "+Y" => Ok((false, true)),
+    let axis = |name: &str| match name.as_bytes() {
+        [b'+', b'X' | b'x'] => Ok((true, false)),
+        [b'-', b'X' | b'x'] => Ok((true, true)),
+        [b'-', b'Y' | b'y'] => Ok((false, false)),
+        [b'+', b'Y' | b'y'] => Ok((false, true)),
         _ => Err(bad("Invalid Radiance axis")),
     };
     let (transpose, flip_rows) = axis(major)?;
     let (minor_x, flip_cols) = axis(minor)?;
-    if transpose == minor_x || !line.ends_with('\n') {
+    if transpose == minor_x {
         return Err(bad("Invalid Radiance resolution line"));
     }
-    let rows: u32 = rows.parse().map_err(|_| bad("Invalid row count"))?;
-    let cols: u32 = cols.parse().map_err(|_| bad("Invalid column count"))?;
+    let parse_dim = |s: &str, msg: &str| -> io::Result<u32> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad(msg));
+        }
+        s.parse::<u32>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| bad(msg))
+    };
+    let rows = parse_dim(rows_str, "Invalid row count")?;
+    let cols = parse_dim(cols_str, "Invalid column count")?;
     let (width, height) = if transpose {
         (rows, cols)
     } else {
         (cols, rows)
     };
-    let count = pixel_count(width, height, 16).map_err(bad)?;
+    let target = max_side
+        .filter(|&side| side > 0 && width.max(height) > side)
+        .map(|side| {
+            let max = width.max(height);
+            let scale = f64::from(side) / f64::from(max);
+            (
+                ((f64::from(width) * scale).round() as u32).max(1),
+                ((f64::from(height) * scale).round() as u32).max(1),
+            )
+        });
+    let (out_width, out_height) = target.unwrap_or((width, height));
+    if target.is_some()
+        && (!(1..=MAX_SOURCE_SIDE).contains(&width)
+            || !(1..=MAX_SOURCE_SIDE).contains(&height)
+            || u64::from(width) * u64::from(height) > MAX_PREVIEW_SOURCE_PIXELS)
+    {
+        return Err(bad(format!(
+            "Image dimensions exceed preview limits ({width} × {height})"
+        )));
+    }
+    let count = pixel_count(out_width, out_height, 8).map_err(bad)?;
+    if let Some(available) = limit {
+        let bytes = plane_size(out_width, out_height, 8, false);
+        if bytes > available {
+            return Ok(Load::OverBudget(bytes));
+        }
+    }
 
+    let xyze = format == Some(true);
     // Avoid evaluating exponentials per pixel. RGBE shares one exponent per triplet.
     let scales: [f32; 256] = std::array::from_fn(|i| {
         if i == 0 {
@@ -78,49 +182,120 @@ pub(super) fn decode(mut input: impl BufRead) -> io::Result<Image> {
             (2.0_f64.powi(i as i32 - 136) / exposure).min(65504.0) as f32
         }
     });
-    let mut row = vec![[0; 4]; cols as usize];
-    let mut pixels = vec![[0.0; 4]; count];
-    for r in 0..rows {
-        scanline(&mut input, &mut row)?;
-        let a = if flip_rows { rows - 1 - r } else { r };
-        for (c, &[x, y, z, e]) in row.iter().enumerate() {
-            let b = if flip_cols {
-                cols - 1 - c as u32
-            } else {
-                c as u32
-            };
-            let (u, v) = if transpose { (a, b) } else { (b, a) };
-            let [x, y, z] = [x, y, z].map(|m| {
-                if m == 0 {
-                    0.0
+    let decode_rgb = |[x, y, z, e]: [u8; 4]| -> [f32; 3] {
+        let scale = scales[e as usize];
+        if scale == 0.0 {
+            return [0.0; 3];
+        }
+        let x = if x == 0 {
+            0.0
+        } else {
+            (x as f32 + 0.5) * scale
+        };
+        let y = if y == 0 {
+            0.0
+        } else {
+            (y as f32 + 0.5) * scale
+        };
+        let z = if z == 0 {
+            0.0
+        } else {
+            (z as f32 + 0.5) * scale
+        };
+        let rgb = if xyze {
+            [
+                3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+                -0.969266 * x + 1.8760108 * y + 0.041556 * z,
+                0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
+            ]
+        } else {
+            [x, y, z]
+        };
+        rgb.map(|v| v.clamp(-65504.0, 65504.0))
+    };
+
+    let mut row = vec![[0u8; 4]; cols as usize];
+    let mut half = vec![0u16; count * 4];
+    if target.is_some() {
+        let x_map = build_box_spans(width, out_width);
+        let y_map = build_box_spans(height, out_height);
+        let mut accum = vec![[0.0_f32; 4]; count];
+        for r in 0..rows {
+            scanline(&mut input, &mut row)?;
+            let a = if flip_rows { rows - 1 - r } else { r };
+            for (c, &rgbe) in row.iter().enumerate() {
+                let b = if flip_cols {
+                    cols - 1 - c as u32
                 } else {
-                    (m as f32 + 0.5) * scales[e as usize]
+                    c as u32
+                };
+                let (u, v) = if transpose { (a, b) } else { (b, a) };
+                let [red, green, blue] = decode_rgb(rgbe);
+                let xs = x_map[u as usize];
+                let ys = y_map[v as usize];
+                let mut add = |dx: u32, dy: u32, w: f32| {
+                    if w > 0.0 {
+                        let cell = &mut accum[(dy * out_width + dx) as usize];
+                        cell[0] += red * w;
+                        cell[1] += green * w;
+                        cell[2] += blue * w;
+                        cell[3] += w;
+                    }
+                };
+                add(xs.i0, ys.i0, xs.w0 * ys.w0);
+                if xs.w1 > 0.0 {
+                    add(xs.i1, ys.i0, xs.w1 * ys.w0);
                 }
-            });
-            let rgb = if format == Some(true) {
-                [
-                    3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
-                    -0.969266 * x + 1.8760108 * y + 0.041556 * z,
-                    0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
-                ]
-            } else {
-                [x, y, z]
-            };
-            let [red, green, blue] = rgb.map(|v| v.clamp(-65504.0, 65504.0));
-            pixels[(v * width + u) as usize] = [red, green, blue, 1.0];
+                if ys.w1 > 0.0 {
+                    add(xs.i0, ys.i1, xs.w0 * ys.w1);
+                    if xs.w1 > 0.0 {
+                        add(xs.i1, ys.i1, xs.w1 * ys.w1);
+                    }
+                }
+            }
+        }
+        for (dst, &[sr, sg, sb, sw]) in half.as_chunks_mut::<4>().0.iter_mut().zip(&accum) {
+            let inv_w = if sw > 0.0 { 1.0 / sw } else { 0.0 };
+            *dst = [
+                f32_to_half(sr * inv_w),
+                f32_to_half(sg * inv_w),
+                f32_to_half(sb * inv_w),
+                OPAQUE_ALPHA_HALF,
+            ];
+        }
+    } else {
+        let pixels = half.as_chunks_mut::<4>().0;
+        for r in 0..rows {
+            scanline(&mut input, &mut row)?;
+            let a = if flip_rows { rows - 1 - r } else { r };
+            for (c, &rgbe) in row.iter().enumerate() {
+                let b = if flip_cols {
+                    cols - 1 - c as u32
+                } else {
+                    c as u32
+                };
+                let (u, v) = if transpose { (a, b) } else { (b, a) };
+                let [red, green, blue] = decode_rgb(rgbe);
+                pixels[(v * width + u) as usize] = [
+                    f32_to_half(red),
+                    f32_to_half(green),
+                    f32_to_half(blue),
+                    OPAQUE_ALPHA_HALF,
+                ];
+            }
         }
     }
-    Ok(Image {
-        width,
-        height,
-        pixels: Pixels::ScRgb(pixels),
-    })
+    Ok(Load::Ready(Image {
+        width: out_width,
+        height: out_height,
+        pixels: Pixels::Half(half, 0.0),
+    }))
 }
 
 fn scanline(input: &mut impl Read, row: &mut [[u8; 4]]) -> io::Result<()> {
     let mut packet = [0; 4];
     input.read_exact(&mut packet)?;
-    if row.len() >= 8 && packet[..2] == [2, 2] && packet[2] < 128 {
+    if (8..=0x7fff).contains(&row.len()) && packet[..2] == [2, 2] && packet[2] < 128 {
         if u16::from_be_bytes([packet[2], packet[3]]) as usize != row.len() {
             return Err(bad("Radiance scanline width mismatch"));
         }
@@ -140,27 +315,30 @@ fn scanline(input: &mut impl Read, row: &mut [[u8; 4]]) -> io::Result<()> {
                 if code > 128 {
                     input.read_exact(&mut buf[..1])?;
                     let value = buf[0];
-                    buf[..len].fill(value);
+                    for pixel in run {
+                        pixel[channel] = value;
+                    }
                 } else {
                     input.read_exact(&mut buf[..len])?;
-                }
-                for (pixel, value) in run.iter_mut().zip(&buf) {
-                    pixel[channel] = *value;
+                    for (pixel, &value) in run.iter_mut().zip(&buf[..len]) {
+                        pixel[channel] = value;
+                    }
                 }
             }
         }
     } else {
         // Flat pixels and legacy RLE use the same four-byte packets.
-        let (mut pos, mut shift) = (0, 0);
+        let (mut pos, mut shift) = (0usize, 0u32);
         loop {
             if packet[..3] == [1, 1, 1] {
-                if pos == 0 || shift > 8 {
+                if pos == 0 || shift > 24 {
                     return Err(bad("Invalid Radiance repeat"));
                 }
-                let len = (packet[3] as usize) << shift;
-                if len > row.len() - pos {
+                let len = u64::from(packet[3]) << shift;
+                if len > (row.len() - pos) as u64 {
                     return Err(bad("Radiance repeat exceeds scanline"));
                 }
+                let len = len as usize;
                 let previous = row[pos - 1];
                 row[pos..pos + len].fill(previous);
                 pos += len;
@@ -182,15 +360,30 @@ fn scanline(input: &mut impl Read, row: &mut [[u8; 4]]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exr::half_to_f32;
+
+    fn half_rgba(image: Image) -> Vec<[f32; 4]> {
+        let Pixels::Half(half, gamut) = image.pixels else {
+            panic!("expected scene-linear Pixels::Half");
+        };
+        assert_eq!(gamut, 0.0);
+        assert_eq!(half.len(), (image.width * image.height * 4) as usize);
+        half.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                assert_eq!(p[3], OPAQUE_ALPHA_HALF);
+                p.map(half_to_f32)
+            })
+            .collect()
+    }
 
     #[test]
     fn hdr_flat_and_legacy_repeat_respect_exposure_and_axis_order() {
         let data = b"#?RADIANCE\nEXPOSURE=2\n\n+X 1 +Y 3\n\x80\0\0\x83\x01\x01\x01\x01\0\0\0\0";
-        let image = decode(&data[..]).unwrap();
+        let image = decode(&data[..], None, None).unwrap().ready().unwrap();
         assert_eq!((image.width, image.height), (1, 3));
-        let Pixels::ScRgb(rgb) = image.pixels else {
-            panic!()
-        };
+        let rgb = half_rgba(image);
         assert_eq!(rgb[0], [0., 0., 0., 1.]);
         assert_eq!(rgb[1], [2.0078125, 0., 0., 1.]);
         assert_eq!(rgb[2], rgb[1]);
@@ -202,19 +395,158 @@ mod tests {
         data.extend_from_slice(&[
             2, 2, 0, 8, 136, 128, 136, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 136, 129,
         ]);
-        let Pixels::ScRgb(rgb) = decode(data.as_slice()).unwrap().pixels else {
-            panic!()
-        };
+        let rgb = half_rgba(
+            decode(data.as_slice(), None, None)
+                .unwrap()
+                .ready()
+                .unwrap(),
+        );
         assert!(rgb[7][0] > 3.0 && rgb[7][1] < 0.0);
         for end in 0..data.len() {
-            assert!(decode(&data[..end]).is_err());
+            assert!(decode(&data[..end], None, None).is_err());
         }
     }
 
     #[test]
     fn rejects_oversized_or_corrupt_images() {
-        assert!(decode(&b"#?RGBE\n\n-Y 72000 +X 100000\n"[..]).is_err());
-        assert!(decode(&b"#?RGBE\n\n-Y 1 +X 1\n\x01\x01\x01\xff"[..]).is_err());
-        assert!(decode(&b"#?RGBE\n\n-Y 1 +X 8\n\x02\x02\0\x08\x89\0"[..]).is_err());
+        assert!(decode(&b"#?RGBE\n\n-Y 72000 +X 100000\n"[..], None, None).is_err());
+        assert!(decode(&b"#?RGBE\n\n-Y 1 +X 1\n\x01\x01\x01\xff"[..], None, None).is_err());
+        assert!(
+            decode(
+                &b"#?RGBE\n\n-Y 1 +X 8\n\x02\x02\0\x08\x89\0"[..],
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn prefetch_limit_stops_at_resolution_line_before_reading_scanlines() {
+        for (w, h) in [(200u32, 100u32), (20_000u32, 4u32)] {
+            let header = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n");
+            let required = plane_size(w, h, 8, false);
+            let loaded = decode(header.as_bytes(), None, Some(required - 1)).unwrap();
+            assert!(
+                matches!(loaded, Load::OverBudget(bytes) if bytes == required),
+                "{w}x{h}"
+            );
+            // Admitting the exact budget proceeds to scanlines and reports EOF on header-only data.
+            assert!(decode(header.as_bytes(), None, Some(required)).is_err());
+        }
+    }
+
+    #[test]
+    fn max_side_streams_box_downscale_for_filmstrip() {
+        // 4x2 image: left two columns red (~1.0039), right two columns green (~1.0039).
+        let mut data = b"#?RADIANCE\n\n-Y 2 +X 4\n".to_vec();
+        let red = [128u8, 0, 0, 129];
+        let green = [0u8, 128, 0, 129];
+        for _ in 0..2 {
+            data.extend_from_slice(&red);
+            data.extend_from_slice(&red);
+            data.extend_from_slice(&green);
+            data.extend_from_slice(&green);
+        }
+        let image = decode(data.as_slice(), Some(2), None)
+            .unwrap()
+            .ready()
+            .unwrap();
+        assert_eq!((image.width, image.height), (2, 1));
+        let rgb = half_rgba(image);
+        assert!((rgb[0][0] - 1.003_906_3).abs() < 0.002 && rgb[0][1] == 0.0);
+        assert!(rgb[1][0] == 0.0 && (rgb[1][1] - 1.003_906_3).abs() < 0.002);
+
+        // Downscaling to 1x1 averages red and green equally.
+        let one = decode(data.as_slice(), Some(1), None)
+            .unwrap()
+            .ready()
+            .unwrap();
+        assert_eq!((one.width, one.height), (1, 1));
+        let avg = half_rgba(one)[0];
+        assert!((avg[0] - 0.501_953_1).abs() < 0.002);
+        assert!((avg[1] - 0.501_953_1).abs() < 0.002);
+        assert_eq!(avg[2], 0.0);
+
+        // Transposed +X 4 -Y 2 (4x2) downscales identically to 2x1.
+        let mut transposed = b"#?RADIANCE\n\n+X 4 -Y 2\n".to_vec();
+        for _ in 0..2 {
+            transposed.extend_from_slice(&red);
+            transposed.extend_from_slice(&red);
+        }
+        for _ in 0..2 {
+            transposed.extend_from_slice(&green);
+            transposed.extend_from_slice(&green);
+        }
+        let t_img = decode(transposed.as_slice(), Some(2), None)
+            .unwrap()
+            .ready()
+            .unwrap();
+        assert_eq!((t_img.width, t_img.height), (2, 1));
+        let t_rgb = half_rgba(t_img);
+        assert!((t_rgb[0][0] - 1.003_906_3).abs() < 0.002 && t_rgb[0][1] == 0.0);
+        assert!(t_rgb[1][0] == 0.0 && (t_rgb[1][1] - 1.003_906_3).abs() < 0.002);
+    }
+
+    #[test]
+    fn adaptive_rle_guard_and_legacy_shift_24_handle_wide_scanlines() {
+        // Width 32768 (0x7fff + 1) starting with [2, 2, 0, 128] must NOT trigger adaptive RLE.
+        let mut w32768 = b"#?RADIANCE\n\n-Y 1 +X 32768\n".to_vec();
+        w32768.extend_from_slice(&[2, 2, 0, 128]);
+        w32768.extend_from_slice(&[1, 1, 1, 255, 1, 1, 1, 127]); // 1 + 255 + (127 << 8) = 32768
+        let image = decode(w32768.as_slice(), None, None)
+            .unwrap()
+            .ready()
+            .unwrap();
+        assert_eq!((image.width, image.height), (32768, 1));
+        let rgb = half_rgba(image);
+        assert_eq!(rgb[0], rgb[32767]);
+        assert!(rgb[0][0] > 0.0 && rgb[0][1] == rgb[0][0] && rgb[0][2] == 0.0);
+
+        // Width 65537 uses legacy RLE shift == 16 (<= 24) and starts with [2, 2, 0, 128].
+        let mut w65537 = b"#?RADIANCE\n\n-Y 1 +X 65537\n".to_vec();
+        w65537.extend_from_slice(&[2, 2, 0, 128]);
+        w65537.extend_from_slice(&[1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1]); // 1 + (1 << 16) = 65537
+        let wide = decode(w65537.as_slice(), None, None)
+            .unwrap()
+            .ready()
+            .unwrap();
+        assert_eq!((wide.width, wide.height), (65537, 1));
+        let wide_rgb = half_rgba(wide);
+        assert_eq!(wide_rgb[0], wide_rgb[65536]);
+
+        // Five consecutive repeat packets exceed shift > 24 and must be rejected.
+        let mut bad_shift = b"#?RADIANCE\n\n-Y 1 +X 2\n".to_vec();
+        bad_shift.extend_from_slice(&[128, 0, 0, 128]);
+        for _ in 0..5 {
+            bad_shift.extend_from_slice(&[1, 1, 1, 0]);
+        }
+        assert!(decode(bad_shift.as_slice(), None, None).is_err());
+    }
+
+    #[test]
+    fn header_tolerates_non_utf8_comments_whitespace_lines_bad_exposure_and_lowercase_axes() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"#?RADIANCE\r\n");
+        data.extend_from_slice(b"# non-utf8 comment \xff\xfe\xa9\r\n");
+        data.extend_from_slice(b"   \t  \r\n");
+        data.extend_from_slice(b"SOFTWARE=Radiance\xa9\n");
+        data.extend_from_slice(b"EXPOSURE=bogus\n");
+        data.extend_from_slice(b"EXPOSURE=0\n");
+        data.extend_from_slice(b"EXPOSURE=-2\n");
+        data.extend_from_slice(b"EXPOSURE=NaN\n");
+        data.extend_from_slice(b"EXPOSURE=2\n");
+        data.extend_from_slice(b"FORMAT=32-bit_rle_rgbe\r\n");
+        data.extend_from_slice(b"\r\n");
+        data.extend_from_slice(b"-y 1 +x 2\r\n");
+        data.extend_from_slice(&[128, 0, 0, 131, 0, 0, 0, 0]);
+        let image = decode(data.as_slice(), None, None)
+            .unwrap()
+            .ready()
+            .unwrap();
+        assert_eq!((image.width, image.height), (2, 1));
+        let rgb = half_rgba(image);
+        assert_eq!(rgb[0], [2.0078125, 0.0, 0.0, 1.0]);
+        assert_eq!(rgb[1], [0.0, 0.0, 0.0, 1.0]);
     }
 }

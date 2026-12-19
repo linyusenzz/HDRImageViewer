@@ -88,7 +88,10 @@ pub struct ArgsVtbl {
 #[repr(C)]
 pub struct PointVtbl {
     base: IInspectable_Vtbl,
-    before_position: [usize; 4],
+    frame_id: usize,
+    is_in_contact: usize,
+    device_type: Get<i32>,
+    pointer_id: usize,
     position: Get<windows::Foundation::Point>,
     properties: Get<Ptr>,
 }
@@ -101,6 +104,19 @@ pub struct PropertiesVtbl {
     delta: Get<i32>,
 }
 
+/// Wheel/touchpad gesture event delivered by `InputPointerSource::PointerWheelChanged`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelEvent {
+    pub delta: i32,
+    pub horizontal: bool,
+    pub ctrl: bool,
+    pub touchpad: bool,
+    pub position: windows::Foundation::Point,
+}
+
+const POINTER_DEVICE_MOUSE: i32 = 2;
+const POINTER_DEVICE_TOUCHPAD: i32 = 3;
+
 pub struct Subscription(Source, i64);
 impl Drop for Subscription {
     fn drop(&mut self) {
@@ -110,11 +126,13 @@ impl Drop for Subscription {
     }
 }
 
-fn read(args: &Args) -> Result<Option<(i32, bool, windows::Foundation::Point)>> {
+fn read(args: &Args) -> Result<WheelEvent> {
     unsafe {
         let mut raw = std::ptr::null_mut();
         (args.vtable().current_point)(args.as_raw(), &mut raw).ok()?;
         let point: Point = imp::from_abi(raw)?;
+        let mut device_type = 0i32;
+        (point.vtable().device_type)(point.as_raw(), &mut device_type).ok()?;
         let mut raw = std::ptr::null_mut();
         let mut position = windows::Foundation::Point::default();
         (point.vtable().position)(point.as_raw(), &mut position).ok()?;
@@ -122,19 +140,43 @@ fn read(args: &Args) -> Result<Option<(i32, bool, windows::Foundation::Point)>> 
         let props: Properties = imp::from_abi(raw)?;
         let mut horizontal = false;
         (props.vtable().horizontal)(props.as_raw(), &mut horizontal).ok()?;
-        if horizontal {
-            return Ok(None);
-        }
         let (mut delta, mut modifiers) = (0, 0);
         (props.vtable().delta)(props.as_raw(), &mut delta).ok()?;
         (args.vtable().modifiers)(args.as_raw(), &mut modifiers).ok()?;
-        Ok(Some((delta, modifiers & 2 != 0, position)))
+        let source_device = (device_type == POINTER_DEVICE_MOUSE)
+            .then(current_input_device_type)
+            .flatten();
+        Ok(WheelEvent {
+            delta,
+            horizontal,
+            ctrl: modifiers & 2 != 0,
+            touchpad: is_touchpad_wheel(device_type, source_device),
+            position,
+        })
     }
 }
 
-pub fn subscribe(
-    notify: impl Fn(i32, bool, windows::Foundation::Point) + Send + Sync + 'static,
-) -> Result<Subscription> {
+fn current_input_device_type() -> Option<windows::Win32::UI::Input::INPUT_MESSAGE_DEVICE_TYPE> {
+    use windows::Win32::UI::Input::{GetCurrentInputMessageSource, INPUT_MESSAGE_SOURCE};
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    unsafe { GetCurrentInputMessageSource(&mut source).ok()? };
+    Some(source.deviceType)
+}
+
+/// Precision touchpads report `PointerDeviceType::Touchpad` (3) on WinAppSDK 2.x;
+/// on older drivers that synthesize mouse wheel messages (`PointerDeviceType::Mouse`),
+/// check Win32 `GetCurrentInputMessageSource` (`IMDT_TOUCHPAD`) directly rather than
+/// guessing from sub-120 wheel deltas (which falsely classifies high-resolution mice).
+pub(crate) fn is_touchpad_wheel(
+    device_type: i32,
+    source_device: Option<windows::Win32::UI::Input::INPUT_MESSAGE_DEVICE_TYPE>,
+) -> bool {
+    device_type == POINTER_DEVICE_TOUCHPAD
+        || (device_type == POINTER_DEVICE_MOUSE
+            && source_device == Some(windows::Win32::UI::Input::IMDT_TOUCHPAD))
+}
+
+pub fn subscribe(notify: impl Fn(WheelEvent) + Send + Sync + 'static) -> Result<Subscription> {
     let islands = windows::core::factory::<Island, IslandFactory>()?;
     let sources = windows::core::factory::<Source, SourceFactory>()?;
     // This viewer has one XAML island on its UI thread at startup.
@@ -159,14 +201,66 @@ pub fn subscribe(
         let source: Source = imp::from_abi(raw)?;
         let handler = TypedEventHandler::<Source, Args>::new(move |_, args| {
             if let Some(args) = args.as_ref()
-                && let Ok(Some((delta, ctrl, position))) = read(args)
+                && let Ok(event) = read(args)
             {
-                notify(delta, ctrl, position);
+                notify(event);
             }
             Ok(())
         });
         let mut token = 0;
         (source.vtable().add)(source.as_raw(), handler.as_raw(), &mut token).ok()?;
         Ok(Subscription(source, token))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::{IMDT_MOUSE, IMDT_TOUCHPAD, IMDT_UNAVAILABLE};
+
+    #[test]
+    fn distinguishes_precision_touchpad_from_physical_mouse_wheel() {
+        // Genuine precision touchpad reported directly by WinUI PointerDeviceType::Touchpad.
+        assert!(is_touchpad_wheel(POINTER_DEVICE_TOUCHPAD, None));
+        assert!(is_touchpad_wheel(POINTER_DEVICE_TOUCHPAD, Some(IMDT_MOUSE)));
+        assert!(is_touchpad_wheel(
+            POINTER_DEVICE_TOUCHPAD,
+            Some(IMDT_TOUCHPAD)
+        ));
+
+        // Legacy precision touchpad driver synthesizing PointerDeviceType::Mouse with IMDT_TOUCHPAD.
+        assert!(is_touchpad_wheel(POINTER_DEVICE_MOUSE, Some(IMDT_TOUCHPAD)));
+
+        // Physical and high-resolution/free-spinning mice (even with sub-120 deltas, Ctrl, or tilt)
+        // must never be misclassified as precision touchpads.
+        assert!(!is_touchpad_wheel(POINTER_DEVICE_MOUSE, None));
+        assert!(!is_touchpad_wheel(POINTER_DEVICE_MOUSE, Some(IMDT_MOUSE)));
+        assert!(!is_touchpad_wheel(
+            POINTER_DEVICE_MOUSE,
+            Some(IMDT_UNAVAILABLE)
+        ));
+
+        // Other pointer device types (Touch = 0, Pen = 1) are not touchpads.
+        assert!(!is_touchpad_wheel(0, Some(IMDT_TOUCHPAD)));
+        assert!(!is_touchpad_wheel(1, Some(IMDT_TOUCHPAD)));
+
+        // End-to-end check: high-res mouse delta (30) with Ctrl or horizontal tilt stays mouse.
+        let high_res_ctrl = WheelEvent {
+            delta: 30,
+            horizontal: false,
+            ctrl: true,
+            touchpad: is_touchpad_wheel(POINTER_DEVICE_MOUSE, Some(IMDT_MOUSE)),
+            position: windows::Foundation::Point::default(),
+        };
+        assert!(!high_res_ctrl.touchpad);
+
+        let high_res_horiz = WheelEvent {
+            delta: -40,
+            horizontal: true,
+            ctrl: false,
+            touchpad: is_touchpad_wheel(POINTER_DEVICE_MOUSE, None),
+            position: windows::Foundation::Point::default(),
+        };
+        assert!(!high_res_horiz.touchpad);
     }
 }

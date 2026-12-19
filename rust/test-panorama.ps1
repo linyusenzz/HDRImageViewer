@@ -1,4 +1,4 @@
-#Requires -Version 7.3
+﻿#Requires -Version 7.3
 # Run on an interactive Chinese Windows desktop after build.ps1.
 # File generation also verifies full-resolution readback and native crops.
 param(
@@ -48,7 +48,7 @@ try {
             Write-Output "Verified panorama centre $($Matches[1]),$($Matches[2]) in source pixels"
         }
         Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
-        Assert-ViewerText '缩放 100%'
+        Assert-ViewerText '缩放: 100%'
         if ($i -eq 0) {
             $fitLabel = $fitPixels.ToString('N0', [Globalization.CultureInfo]::InvariantCulture)
             Assert-ViewerText "已分析 $fitLabel 个预览像素" -Absent
@@ -69,10 +69,10 @@ try {
             Invoke-ViewerInput invoke CropAll
             Assert-ViewerText 'CropSize Text "20003 × 128 px"'
             Invoke-ViewerInput invoke CancelCropButton
-            Assert-ViewerText '缩放 100%'
+            Assert-ViewerText '缩放: 100%'
         }
         Invoke-ViewerInput invoke ZoomFitButton
-        Assert-ViewerText '缩放 100%' -Absent
+        Assert-ViewerText '缩放: 100%' -Absent
     }
     Invoke-ViewerInput invoke PreviousImageButton
     Assert-ViewerText 'FolderPositionText Text "5 / 6"'

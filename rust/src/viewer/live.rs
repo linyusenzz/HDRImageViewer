@@ -1,13 +1,13 @@
 //! Probe only the visible image. MediaPlayer callbacks may outlive a
 //! navigation or another play of the same file, so tag each session.
 use super::*;
-use crate::motion::{Clip, find};
+use crate::motion::{Clip, find_with_cloud_policy};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     Foundation::TypedEventHandler,
     Media::{
         Core::MediaSource,
-        Playback::{MediaPlayer, MediaPlayerFailedEventArgs},
+        Playback::{MediaPlaybackState, MediaPlayer, MediaPlayerError, MediaPlayerFailedEventArgs},
     },
     core::{IInspectable, Result as WinResult},
 };
@@ -37,6 +37,45 @@ struct Playback {
     frame: i64,
     ended: i64,
     failed: i64,
+}
+
+fn format_media_error(
+    error: Option<MediaPlayerError>,
+    extended: Option<windows::core::HRESULT>,
+    message: Option<&str>,
+) -> String {
+    let kind = match error {
+        Some(MediaPlayerError::Aborted) => "Aborted",
+        Some(MediaPlayerError::NetworkError) => "NetworkError",
+        Some(MediaPlayerError::DecodingError) => "DecodingError",
+        Some(MediaPlayerError::SourceNotSupported) => "SourceNotSupported",
+        Some(MediaPlayerError::Unknown) | Some(_) => "Unknown",
+        None => "",
+    };
+    let msg = message.map(str::trim).unwrap_or_default();
+    let code = extended
+        .filter(|hr| hr.is_err())
+        .map(|hr| format!("0x{:08X}", hr.0 as u32));
+    match (kind.is_empty(), msg.is_empty(), code) {
+        (false, false, Some(code)) => format!("{kind} ({code}): {msg}"),
+        (false, false, None) => format!("{kind}: {msg}"),
+        (false, true, Some(code)) => format!("{kind} ({code})"),
+        (false, true, None) => kind.into(),
+        (true, false, Some(code)) => format!("{code}: {msg}"),
+        (true, false, None) => msg.into(),
+        (true, true, Some(code)) => code,
+        (true, true, None) => "Unknown".into(),
+    }
+}
+
+fn playback_state_label(state: MediaPlaybackState) -> &'static str {
+    match state {
+        MediaPlaybackState::Opening => "Opening",
+        MediaPlaybackState::Buffering => "Buffering",
+        MediaPlaybackState::Playing => "Playing",
+        MediaPlaybackState::Paused => "Paused",
+        _ => "None",
+    }
 }
 
 impl Playback {
@@ -79,11 +118,15 @@ impl Playback {
             MediaPlayer,
             MediaPlayerFailedEventArgs,
         >::new(move |_, args| {
-            let detail = args
-                .ok()
-                .and_then(|a| a.ErrorMessage())
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default();
+            let detail = match args.as_ref() {
+                Some(a) => {
+                    let error = a.Error().ok();
+                    let extended = a.ExtendedErrorCode().ok();
+                    let message = a.ErrorMessage().ok().map(|s| s.to_string_lossy());
+                    format_media_error(error, extended, message.as_deref())
+                }
+                None => "Unknown".into(),
+            };
             _ = sink
                 .clone()
                 .complete(Message::Live(generation, Update::Failed(detail)));
@@ -130,15 +173,49 @@ impl Live {
         self.clip = None;
         self.sound = false;
     }
+    pub(super) fn playback_diagnostics(&self) -> Option<String> {
+        let clip = self.clip.as_ref()?;
+        let muted = if self.sound { "off" } else { "on" };
+        let mut parts = vec![format!("muted {muted}")];
+        if let Some(session) = self
+            .player
+            .as_ref()
+            .and_then(|p| p.player.PlaybackSession().ok())
+        {
+            if let Ok(state) = session.PlaybackState() {
+                parts.push(format!("playback {}", playback_state_label(state)));
+            }
+            if let Ok(duration) = session.NaturalDuration()
+                && duration.duration > 0
+            {
+                let secs = duration.duration as f64 / 10_000_000.0;
+                parts.push(format!("{secs:.2}s"));
+            }
+            if let (Ok(w), Ok(h)) = (session.NaturalVideoWidth(), session.NaturalVideoHeight())
+                && w > 0
+                && h > 0
+            {
+                parts.push(format!("{w}x{h}"));
+            }
+        } else if self.active() {
+            parts.push("playback Opening".into());
+        } else {
+            parts.push("playback Idle".into());
+        }
+        parts.push(clip.kind.into());
+        Some(parts.join("; "))
+    }
+
     pub(super) fn probe(
         &mut self,
         ctx: &ComponentContext<Viewer>,
         key: Key,
         kind: crate::decode::Container,
+        skip_cloud: bool,
     ) {
         let generation = self.generation;
         self.job = Some(ctx.spawn_background(move |cancel| {
-            let clip = find(&key, kind, || cancel.is_cancelled());
+            let clip = find_with_cloud_policy(&key, kind, skip_cloud, || cancel.is_cancelled());
             Message::Live(generation, Update::Found(clip.map(Box::new)))
         }));
     }
@@ -347,5 +424,31 @@ impl Viewer {
                 )
                 .into(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_failed_formats_error_enum_hresult_and_message() {
+        assert_eq!(
+            format_media_error(
+                Some(MediaPlayerError::DecodingError),
+                Some(windows::core::HRESULT(0xC00D36C4_u32 as i32)),
+                Some("")
+            ),
+            "DecodingError (0xC00D36C4)"
+        );
+        assert_eq!(
+            format_media_error(
+                Some(MediaPlayerError::SourceNotSupported),
+                Some(windows::core::HRESULT(0)),
+                Some("Unsupported codec")
+            ),
+            "SourceNotSupported: Unsupported codec"
+        );
+        assert_eq!(format_media_error(None, None, None), "Unknown");
     }
 }

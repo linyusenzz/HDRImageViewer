@@ -1,15 +1,14 @@
-#Requires -Version 7.3
+﻿#Requires -Version 7.3
 # On a Chinese desktop, launch the same portable viewer twice with file arguments.
 param(
     [Parameter(Mandatory)][string]$Integration,
     [Parameter(Mandatory)][string]$Official,
-    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe')
+    [string]$Viewer = (Join-Path $PSScriptRoot 'target\release\hdr-image-viewer.exe'),
+    [string]$Zip
 )
 $ErrorActionPreference = 'Stop'
 $reference = Get-Item -LiteralPath $Official
-$preview = Get-Item -LiteralPath $Viewer
 if ($reference.VersionInfo.FileVersion -ne '1.0.50.0') { throw 'Expected the 1.0.50.0 reference viewer.' }
-if ($reference.FullName -eq $preview.FullName) { throw 'Provide two distinct executables.' }
 . (Join-Path $PSScriptRoot 'bench/ViewerUi.ps1')
 
 if (!('ActivationWindow' -as [type])) {
@@ -89,11 +88,20 @@ function Close-ActivationChild($Child) {
 }
 
 $root = (New-Item -ItemType Directory -Path (Join-Path $PSScriptRoot ('target\activation-' + [guid]::NewGuid().ToString('N')))).FullName
+if ($Zip) {
+    $packaged = Join-Path $root 'packaged'
+    [IO.Compression.ZipFile]::ExtractToDirectory((Get-Item -LiteralPath $Zip).FullName, $packaged)
+    $preview = Get-Item -LiteralPath (Join-Path $packaged 'HdrImageViewer.exe')
+} else {
+    $preview = Get-Item -LiteralPath $Viewer
+}
+if ($reference.FullName -eq $preview.FullName) { throw 'Provide two distinct executables.' }
+$runningNames = @($reference.BaseName, $preview.BaseName, 'HdrImageViewer', 'hdr-image-viewer' | Sort-Object -Unique)
 $old = $env:HDRIV_SETTINGS_PATH,$env:HDRIV_METADATA_CACHE_DIR,$env:HDR_VIEWER_SETTINGS_DIR,$env:WINAPP_UI_WORKFLOW_ID
 try {
     if (!$env:WINAPP_UI_WORKFLOW_ID) { $env:WINAPP_UI_WORKFLOW_ID = [guid]::NewGuid().ToString('N') }
     foreach ($build in 'official','rust') {
-        if (Get-Process -Name $reference.BaseName,$preview.BaseName -ErrorAction SilentlyContinue) {
+        if (Get-Process -Name $runningNames -ErrorAction SilentlyContinue) {
             throw 'A viewer is already running. Refusing to redirect to an unowned process.'
         }
         $exe = if ($build -eq 'official') { $reference.FullName } else { $preview.FullName }
@@ -115,8 +123,8 @@ try {
         try {
             Start-TestViewer $first.FullName
             Assert-ActivationPage $process 'initial' @('ViewerFileName Text "初始 图片.png"', 'FolderPositionText Text "1 / 1"')
-            Invoke-ViewerInput click MoreButton
-            Start-Sleep -Milliseconds 500
+            Invoke-ViewerInput invoke MoreButton
+            Assert-ActivationPage $process 'more-open' @('Button "设置"')
             Invoke-ViewerInput invoke SettingsNavigationItem --type Button
             Assert-ActivationPage $process 'settings' @('ThemeSelector ComboBox')
             $process.Refresh()
@@ -150,14 +158,14 @@ try {
             Assert-ActivationPage $process 'unchanged' $last
             if ($build -eq 'rust') {
                 Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
-                Assert-ViewerText '缩放 100%'
+                Assert-ViewerText '缩放: 100%'
                 $single = '"' + $third.FullName + '"'
                 $child = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru -ArgumentList $single
                 if (!$child.WaitForExit(10000) -or $child.ExitCode) { throw 'Repeat activation failed.' }
                 $child = $null
                 $same = @('ViewerFileName Text "冬夜 灯光.jpg"', 'FolderPositionText Text "1 / 1"')
                 Assert-ActivationPage $process 'reopened' $same
-                Assert-ViewerText '缩放 100%' -Absent
+                Assert-ViewerText '缩放: 100%' -Absent
                 $path = '"' + $first.FullName + '"'
                 $initial = @('ViewerFileName Text "初始 图片.png"', 'FolderPositionText Text "1 / 1"')
                 $child = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru -ArgumentList '--new-window',$path
