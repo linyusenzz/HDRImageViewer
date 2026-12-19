@@ -36,7 +36,9 @@ function Assert-BatchText([string]$Expected) {
 }
 
 function Invoke-BatchMenu {
-    Invoke-ViewerInput focus -w $main
+    # Opening a new batch window uses only UIA. When testing a second
+    # invocation, move focus back from the existing batch window first.
+    if ($batch) { Invoke-ViewerInput focus -w $main }
     Invoke-ViewerInput invoke MoreButton -w $main --type Button
     Start-Sleep -Milliseconds 350
     # The native overflow can have its own window. Keep the PID filter.

@@ -102,7 +102,7 @@ function Assert-ViewerText([string]$Expected, [switch]$Absent) {
 function Test-ViewerInputNeedsForeground([object[]]$InputArgs) {
     if (!$InputArgs -or $InputArgs.Count -eq 0) { return $false }
     $verb = ([string]$InputArgs[0]).ToLowerInvariant()
-    if ($verb -in @('click', 'key', 'keys', 'send-keys', 'drag', 'hover', 'touch')) {
+    if ($verb -in @('focus', 'click', 'key', 'keys', 'send-keys', 'drag', 'hover', 'touch')) {
         return $true
     }
     if ($verb -eq 'scroll') {
@@ -134,7 +134,7 @@ function Invoke-ViewerInput {
     if ($process.HasExited) { throw "Test viewer exited before $($args[0])." }
     # Pure UIA pattern and read-only actions (invoke, toggle, select, value,
     # set-value, scroll-into-view, inspect, etc.) work without foreground ownership;
-    # only gate physical pointer/keyboard actions on foreground activation.
+    # focus and physical input also require foreground ownership.
     if (Test-ViewerInputNeedsForeground $args) {
         Assert-ViewerForeground ([string]$args[0])
     }

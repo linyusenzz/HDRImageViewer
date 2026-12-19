@@ -1,5 +1,7 @@
 # Rust 版与正式版对照
 
+预览包 `5ff7d56f` 的[桌面回归、iPhone 16 Pro 实拍画质与性能数据](../PROGRESS.md#最新预览包验证结果)已更新。旧包数据用于历史对照。
+
 对照目标为 1.0.50.0（`a933a3e`）。正式版的入口见 [HomePage](../Pages/HomePage.xaml)、[设置](../Pages/SettingsPage.xaml)、[批量导出](../Pages/BatchExportWindow.xaml) 和 [更新记录](../CHANGELOG.md)。Rust 版保留独立的可执行文件，当前只适合预览。切换到 Rust 分支不影响已安装的正式版。
 
 预览包 3b7a5f66 的[Apple 样片](#apple-增益图与实拍样片)、[批量拖放和动态照片](#批量拖放和动态照片)、[双层解码与预加载](#双层解码与预加载)及[桌面实测](#heic-和-avif-桌面实测)记录本轮变化。

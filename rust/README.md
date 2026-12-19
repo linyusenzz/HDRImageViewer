@@ -1,5 +1,7 @@
 # HDR Image Viewer · Rust 预览版
 
+预览包 `5ff7d56f` 的[桌面回归、iPhone 16 Pro 实拍画质与性能数据](../PROGRESS.md#最新预览包验证结果)已更新。旧包数据用于历史对照。
+
 这一分支保留仓库根目录的 C# 1.0.50，独立运行的 Rust 查看器在 `rust/` 下。它使用 Windows Reactor 0.101.0、WinUI 3、D3D11 和 FP16 scRGB 交换链。[正式版功能对照](PARITY.md)列出当前已验证的能力、限制和待迁移项。
 
 [预览包 3b7a5f66](PARITY.md#预览包-3b7a5f66)记录了 [HEIC 和 AVIF 桌面实测](PARITY.md#heic-和-avif-桌面实测)、[Apple 增益图与实拍样片](PARITY.md#apple-增益图与实拍样片)、[双层解码与预加载](PARITY.md#双层解码与预加载)、[批量拖放和动态照片](PARITY.md#批量拖放和动态照片)。
@@ -127,6 +129,8 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 .\rust\test-languages.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-export.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-batch.ps1 -Integration .\artifacts\integration-1.0.50
+# 在同一个窗口中间隔 70 秒导出两批 JPEG，核对解码、哈希和重试
+.\rust\test-batch-idle.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-motion.ps1
 # 还需要 Windows HEVC 解码器、带 libx265 的新版 FFmpeg，SDR 显示器加 -SdrDisplay
 .\rust\test-hdr-motion.ps1

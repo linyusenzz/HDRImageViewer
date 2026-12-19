@@ -44,6 +44,9 @@ function Read-Album([string]$Scenario, [string]$Start, [int]$Count) {
         } while ($process.MainWindowHandle -eq [IntPtr]::Zero -and [datetime]::UtcNow -lt $handleDeadline)
         if ($process.MainWindowHandle -eq [IntPtr]::Zero) { throw "$build $Scenario missing main window handle." }
         $window = [Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+        # Count is the number of steps to exercise. For alias cases this is
+        # only one step, even though the directory contains several files.
+        $total = $albums[$Scenario].Count
         $last = ''
         for ($i=1; $i -le $Count; $i++) {
             $deadline = [datetime]::UtcNow.AddSeconds(5)
@@ -53,14 +56,11 @@ function Read-Album([string]$Scenario, [string]$Start, [int]$Count) {
                 try {
                     $position = (Get-AlbumControl FolderPositionText).Current.Name
                     $name = (Get-AlbumControl ViewerFileName).Current.Name
-                    $ready = $name -and $name -cne $last -and $position -match '^\d+ / \d+$' -and $position -ne '0 / 0'
-                    if ($i -gt 1) { $ready = $ready -and $position -eq "$i / $Count" }
+                    # The release first reports 1 / 1 while scanning siblings.
+                    $ready = $name -and $name -cne $last -and $position -eq "$i / $total"
                 } catch [Windows.Automation.ElementNotAvailableException] { continue }
             } while (!$ready -and [datetime]::UtcNow -lt $deadline)
             if (!$ready) { throw "$build $Scenario timeout at index $i ($name, $position)" }
-            if ($i -eq 1 -and $Count -gt 1 -and $position -ne "1 / $Count") {
-                throw "$build $Scenario opened $Start at $position instead of 1 / $Count"
-            }
             $last = $name
             $record = [pscustomobject]@{Build=$build; Album=$Scenario; Step=$i; Position=$position; File=$name}
             $record | Export-Csv -LiteralPath $log -Append

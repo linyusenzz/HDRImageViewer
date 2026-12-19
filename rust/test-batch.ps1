@@ -147,8 +147,13 @@ try {
         $null = New-Item -ItemType HardLink -Path (Join-Path $root "large$_.png") -Target $large
         "large$_.png"
     }
-    Add-BatchFiles $names
-    Assert-BatchText '完成 0 / 32'
+    # The system file-name edit truncated a single list of 32 absolute
+    # paths on a long temp path. Confirm each group reaches the queue.
+    for ($offset = 0; $offset -lt $names.Count; $offset += 8) {
+        $end = [Math]::Min($offset + 8, $names.Count)
+        Add-BatchFiles $names[$offset..($end - 1)]
+        Assert-BatchText "完成 0 / $end"
+    }
     Invoke-ViewerInput scroll QueueList --wheel -16 -w $batch
     Assert-BatchText 'QueueItem16'
     Invoke-ViewerInput invoke StartButton -w $batch

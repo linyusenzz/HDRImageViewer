@@ -862,46 +862,65 @@ mod tests {
             if mode == "G" {
                 assert!(r.source_texture().unwrap().has_gain(), "{name}");
             }
-            let frame = finish(
-                &r,
-                r.capture_rows(1., None, mode == "C", 0, BAND_PIXELS)
-                    .unwrap(),
-            );
-            assert_eq!(frame.region.size, (width, height), "{line}");
-            for (col, row) in [
-                (0, 0),
-                (width / 3, height / 4),
-                (width / 2, height / 2),
-                (width - 1, height - 1),
-            ] {
-                let x = col + frame.region.origin.0;
-                let y = row + frame.region.origin.1;
-                let (expected, rgb, nits) = frame.sample((x, y)).unwrap();
-                let (source, actual, value) = probe(&r, 1., x, y).unwrap();
-                assert_eq!(expected, source, "{line}");
-                // A translated viewport can change the last interpolated
-                // FP16 bit. Bound that difference in linear scRGB.
-                for (a, b) in rgb.into_iter().zip(actual) {
-                    assert!(
-                        (a - b).abs() <= a.abs().max(1.) / 1024.,
-                        "{line} at ({x},{y}): {a} vs {b}"
-                    );
-                }
-                let error = (0..3)
-                    .map(|i| (rgb[i] - actual[i]).abs())
-                    .fold(0f32, f32::max);
-                writeln!(
-                    probes,
-                    "{index},{x},{y},{},{},{nits},{value},{error}",
-                    source[0], source[1]
-                )
-                .unwrap();
-            }
             let out = fs::File::create_new(root.join(format!("{index}.rust.rgba16f"))).unwrap();
             let mut writer = std::io::BufWriter::new(out);
-            for value in frame.pixels.as_flattened() {
-                writer.write_all(&value.to_le_bytes()).unwrap();
+            // A full-resolution camera frame can span several GPU readbacks.
+            // Keep probe coordinates relative to the entire visible region.
+            let mut first = 0;
+            let mut checked = 0;
+            while first < height {
+                let frame = finish(
+                    &r,
+                    r.capture_rows(1., None, mode == "C", first, BAND_PIXELS)
+                        .unwrap(),
+                );
+                let whole = frame.region.whole();
+                assert_eq!(whole.size, (width, height), "{line}");
+                assert_eq!(
+                    frame.region.origin,
+                    (whole.origin.0, whole.origin.1 + first)
+                );
+                let end = first + frame.region.size.1;
+                assert!(first < end && end <= height, "{line}");
+                for (col, row) in [
+                    (0, 0),
+                    (width / 3, height / 4),
+                    (width / 2, height / 2),
+                    (width - 1, height - 1),
+                ] {
+                    if !(first..end).contains(&row) {
+                        continue;
+                    }
+                    checked += 1;
+                    let x = col + whole.origin.0;
+                    let y = row + whole.origin.1;
+                    let (expected, rgb, nits) = frame.sample((x, y)).unwrap();
+                    let (source, actual, value) = probe(&r, 1., x, y).unwrap();
+                    assert_eq!(expected, source, "{line}");
+                    // A translated viewport can change the last interpolated
+                    // FP16 bit. Bound that difference in linear scRGB.
+                    for (a, b) in rgb.into_iter().zip(actual) {
+                        assert!(
+                            (a - b).abs() <= a.abs().max(1.) / 1024.,
+                            "{line} at ({x},{y}): {a} vs {b}"
+                        );
+                    }
+                    let error = (0..3)
+                        .map(|i| (rgb[i] - actual[i]).abs())
+                        .fold(0f32, f32::max);
+                    writeln!(
+                        probes,
+                        "{index},{x},{y},{},{},{nits},{value},{error}",
+                        source[0], source[1]
+                    )
+                    .unwrap();
+                }
+                for value in frame.pixels.as_flattened() {
+                    writer.write_all(&value.to_le_bytes()).unwrap();
+                }
+                first = end;
             }
+            assert_eq!(checked, 4, "{line}");
             writer.flush().unwrap();
         }
         probes.flush().unwrap();

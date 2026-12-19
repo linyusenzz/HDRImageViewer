@@ -572,7 +572,7 @@ pub fn decode_for_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, process::Command};
+    use std::{fs, os::windows::process::CommandExt, process::Command};
 
     // Little CMS RGB profiles (D65, gamma 2.2) round-tripped through
     // JxlICCProfileEncode/Decode 0.12.0, without a surrounding codestream.
@@ -1166,7 +1166,10 @@ mod tests {
         fs::create_dir(&temp).unwrap();
         let encode = |path: &Path, name: &str| {
             let result = temp.join(name);
+            // The GUI test executable has no console. Keep the fixture encoder
+            // headless so a console close cannot interrupt it (0xc000013a).
             let status = Command::new(repo.join("external/encoders/x64/cjxl.exe"))
+                .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
                 .arg(path)
                 .arg(&result)
                 .args(["-d", "0", "-e", "3"])
@@ -1174,7 +1177,8 @@ mod tests {
                 .unwrap();
             assert!(
                 status.status.success(),
-                "{}",
+                "cjxl failed for {name} ({}): {}",
+                status.status,
                 String::from_utf8_lossy(&status.stderr)
             );
             result
