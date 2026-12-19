@@ -11,12 +11,13 @@ JxlLength|InvalidData|JPEG XL · JxlDecoderImageOutBufferSize · {}|JPEG XL 输�
 JxlPixels|MissingData|JPEG XL · RGBA · {}|JPEG XL 缺少像素
 JxlLimit|TooLarge|JPEG XL · {}|JPEG XL 文件超过预览限制
 AppDir|MissingData|{} · current_exe()|无法定位程序目录
-GainSuffix|HdrPreviewModeGainMap| {}|
+GainSuffix|HdrPreviewModeGainMap| {}| gain map
 LinearScRgb|Linear|{} scRGB|
 LinearHdr|Linear|16 bit · {} HDR|
-AppleGain|HdrPreviewModeGainMap|Apple {}|
-AdaptiveHdr|HdrPreviewModeAdaptive|{} HDR|自适应 HDR
-FullHdr|HdrPreviewModeAlternate|{}|完整 HDR
+AppleGain|HdrPreviewModeGainMap|Apple {}|Apple HDRGainMap
+AdaptiveHdr|HdrPreviewModeAdaptive|{}|Adaptive
+FullHdr|HdrPreviewModeAlternate|{}|Alternate Image
+GainMapName|HdrPreviewModeGainMap|{}|Gain Map
 OpenShortcut|ToolbarOpenImage|{} (Ctrl+O)|
 ViewerArea|SurfaceImageCanvas|{}|图片查看区
 Decoding|ExportOverlayTitle_Text|{}|正在解码并导出…
@@ -50,14 +51,11 @@ ExportImage|ViewerCommandExport|{}|导出图片
 ExitCrop|CropExit|{}|退出裁剪
 ExitCropShortcut|CropExit|{} (Esc)|退出裁剪 (Esc)
 ReloadShortcut|ToolbarReload|{} (F5)|刷新 (F5)
-ModeShortcut|InspectorSectionDisplayMode_Header|{} (G)|切换显示模式 (G)
 FullscreenShortcut|ToolbarFullScreen|{} (F11)|
 PrevShortcut|NavPrevious|{} (←)|
 NextShortcut|NavNext|{} (→)|
 HideShortcut|ViewerCloseInspector|{} (I)|
 ReadingExif|ExifReading|{}|正在读取…
-PeakSource|InspectorHeadroomSource|{}|峰值亮度来源
-TurnPage|SettingsMouseWheelNavigate|{}|翻图
 PlaybackError|StatusLivePhotoPlaybackFailed|{}|无法播放动态照片。{0}
 BackShortcut|Back|{} (Esc)|
 FitShortcut|ToolbarZoomWindow|{} (0)|适应窗口 (0)

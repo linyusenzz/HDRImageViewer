@@ -35,7 +35,13 @@ try {
         [IO.File]::WriteAllText($ini, 'language=zh-CN')
         Start-TestViewer (Join-Path $root "$tag.jpg")
         Assert-ViewerText 'CompanionVideoExpander'
-        if (!$SdrDisplay) { Assert-ViewerText 'HDR 已开启' }
+        if (!$SdrDisplay) {
+            Invoke-ViewerInput invoke DiagnosticsExpander
+            Assert-ViewerText 'RenderStatusTextBox'
+            $status = winapp ui get-value RenderStatusTextBox --type Edit -a $process.Id | Out-String
+            if ($LASTEXITCODE -or $status -notmatch 'Display\s+HDR\s+·') { throw "Expected HDR output for $tag" }
+            Invoke-ViewerInput invoke DiagnosticsExpander
+        }
         if ($tag -eq 'embedded') { Assert-ViewerText 'Motion Photo · JPEG' }
         if ($tag -in 'upright','rotated180','rotated270') { Assert-ViewerText 'Apple Live Photo' }
         if ($tag -ne 'sdr709') {

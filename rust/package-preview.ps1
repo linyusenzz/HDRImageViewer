@@ -1,13 +1,23 @@
 #Requires -Version 7.3
-# Local x64 preview only. Uses the installed Windows App Runtime.
+# Shared x64 archive builder. Uses the installed Windows App Runtime.
 [CmdletBinding()]
-param([string]$Toolchain = '1.100.1')
+param([string]$Toolchain = '1.100.1', [switch]$Release)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $id = [guid]::NewGuid().ToString('N')
 $stage = Join-Path $PSScriptRoot "target\packages\$id"
-$exe = & (Join-Path $PSScriptRoot 'build.ps1') -Toolchain $Toolchain -StageTo $stage
+$oldPeVersion = $env:HDR_VIEWER_VERSION
+try {
+    if ($Release) {
+        [xml]$official = Get-Content -Raw -LiteralPath (Join-Path $repo 'Package.appxmanifest')
+        $env:HDR_VIEWER_VERSION = $official.Package.Identity.Version
+        & (Join-Path $repo 'eng\verify-codecs.ps1') -Platform x64
+    }
+    $exe = & (Join-Path $PSScriptRoot 'build.ps1') -Toolchain $Toolchain -StageTo $stage
+} finally {
+    $env:HDR_VIEWER_VERSION = $oldPeVersion
+}
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'No staged executable.' }
 # Keep Cargo's output separate. Both packages use the release executable
 # name, which also affects first-flyout focus on some desktop configurations.
@@ -37,6 +47,14 @@ try {
 
 $version = ($metadata.packages | Where-Object id -eq $metadata.resolve.root).version
 if (!$version) { throw 'Missing package version.' }
+if ($Release) {
+    $info = (Get-Item -LiteralPath (Join-Path $stage $appName)).VersionInfo
+    if ($official.Package.Identity.Version -ne "$version.0" -or
+        $info.FileVersion -ne "$version.0" -or $info.ProductVersion -ne "$version.0") {
+        throw 'Cargo, Store and executable versions must match.'
+    }
+    Copy-Item -LiteralPath (Join-Path $repo 'eng\codecs.lock.json') -Destination $codecDir
+}
 foreach ($doc in 'LICENSE','THIRD_PARTY_NOTICES.md') {
     Copy-Item -LiteralPath (Join-Path $repo $doc) -Destination $stage
 }
@@ -55,13 +73,15 @@ $notices = foreach ($package in $metadata.packages | Where-Object source | Sort-
     "$name  $($package.license)  $($package.repository)"
 }
 $notices | Set-Content -LiteralPath (Join-Path $stage 'rust-licenses\packages.txt') -Encoding utf8
-$instructions = Join-Path $PSScriptRoot 'PREVIEW.txt'
+$instructions = Join-Path $PSScriptRoot $(if ($Release) { 'README.txt' } else { 'PREVIEW.txt' })
 if (!(Select-String -LiteralPath $instructions -SimpleMatch $appName -Quiet)) {
-    throw "Missing $appName in preview instructions."
+    throw "Missing $appName in package instructions."
 }
 Copy-Item -LiteralPath $instructions -Destination $stage
 $target = New-Item -ItemType Directory -Path (Join-Path $repo 'artifacts') -Force
-$zip = Join-Path $target.FullName "HDRImageViewer-Rust-$version-win-x64-preview-$($id.Substring(0,8)).zip"
+$zipName = if ($Release) { "HdrImageViewer-$version-win-x64-portable.zip" }
+    else { "HDRImageViewer-Rust-$version-win-x64-preview-$($id.Substring(0,8)).zip" }
+$zip = Join-Path $target.FullName $zipName
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
@@ -79,4 +99,4 @@ try {
         }
     }
 } finally { $archive.Dispose() }
-[PSCustomObject]@{ Zip = $zip; Files = $files.Count; SHA256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash }
+[PSCustomObject]@{ Version = $version; Zip = $zip; Files = $files.Count; SHA256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash }

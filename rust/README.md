@@ -1,4 +1,6 @@
-# HDR Image Viewer · Rust 预览版
+# HDR Image Viewer · Rust 2.0
+
+正式版从仓库根目录运行 `.\rust\package-msix.ps1 -Release`，将 ZIP 输出到 `artifacts`，未签名商店包输出到 `AppPackages`。仅生成正式版 ZIP 可运行 `.\rust\package-preview.ps1 -Release`。两者均要求 Cargo 与商店清单版本一致。下文的预览包和对照结果记录开发过程，“正式版”在历史对照中指 C# 1.0.50。
 
 预览包 `5ff7d56f` 的[桌面回归、iPhone 16 Pro 实拍画质与性能数据](../PROGRESS.md#最新预览包验证结果)已更新。旧包数据用于历史对照。
 
@@ -34,7 +36,7 @@ $preview = .\rust\package-msix.ps1
 
 再次运行同一位置的查看器并传入图片时，预览版会尝试复用相同配置下的主窗口。无参数启动会另开空窗口。若要将图片单独打开，在预览包目录下用 `HdrImageViewer.exe --new-window "D:\照片\示例.png"`。主窗口正在选择文件或导出时，新图片会在独立窗口打开。
 
-指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键（也可按住 Shift）、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住 Ctrl 滚动鼠标可围绕指针缩放，面板里也可以把滚轮默认行为改为缩放。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片、按 0 或 Ctrl+0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 或在信息栏里更改显示模式，可切换自适应 HDR、SDR、增益图和完整 HDR。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
+指定 Cargo 目标目录时以脚本输出的路径为准。可从命令行传入一个或多个图片路径，也可以拖入或用 Ctrl+O 多选。单张图片按文件夹自然顺序浏览，多张按传入顺序浏览。按 B 切换胶片栏，Home / End 跳至首尾，F5 重新读取当前图片并刷新目录。左右方向键（也可按住 Shift）、Page Up / Page Down 或滚轮翻图，移动鼠标可显示侧边箭头。按住鼠标右键或 Ctrl 滚动滚轮，可围绕指针缩放。单击右键仍打开菜单。在「设置」的「鼠标滚轮」中可将默认操作改为「放大缩小」。使用 + 和 - 或底部滑块调整大小，放大后按住左键平移。双击图片、按 0 或 Ctrl+0 适应窗口，Ctrl+1 切换到实际像素大小。底部的缩放百分比菜单还提供填充窗口和常用比例。双指捏合或张开时围绕两指中点缩放，也可在设置里关闭。手动缩放范围为 1% 到 800%，适应与填充可超出这个范围。按 **G** 可循环切换显示模式。也可在「详情」的「显示模式」下拉框中选择 SDR、Adaptive、Alternate Image 或 Gain Map。单层 HDR 会跳过增益图，普通 SDR 图片自动显示为 SDR。
 
 系统启用动画时，加减号、缩放按钮、缩放菜单和滚轮会平滑过渡到新倍率。连续滚动时可随时反向，拖动滑块或捏合时画面直接跟随手势。原图纹理已回收时仍能直接切换到缓存的居中 100% 和适应窗口。详见[缩放实测](PARITY.md#缩放过渡与桌面回读)。
 
@@ -72,15 +74,15 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 
 选择「SDR 预览」裁剪 JPEG、PNG、GIF 或 BMP 时，后台通过 Windows 图像解码器按原图方向和色彩配置读取选区，保留 DPI。这与正式版的保存行为一致。HDR 图片的 SDR 裁剪与屏幕显示可能有色调差异。详见[裁剪与导出对照](PARITY.md#裁剪时的缩放全屏和导出)。
 
-按 **I** 显示或隐藏信息栏，打开图片后也可以用 **Alt+Enter**。选择「详情」可查文件、解码器、HDR 信号、拍摄参数及显示设置。拍摄参数按需读取，受系统安装的元数据组件影响。自适应模式默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。完整 HDR 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。面板会显示 Windows 报告的亮度值，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。移动窗口或更改显示设置后可用「重新检测屏幕」核对。
+按 **I** 显示或隐藏信息栏，打开图片后也可以用 **Alt+Enter**。选择「详情」可查文件、解码器、HDR 信号、拍摄参数及显示模式。拍摄参数按需读取，受系统安装的元数据组件影响。Adaptive 默认使用系统峰值，也能手动设置或模拟全屏亮度限制 (ABL)。Alternate Image 显示未经显示器峰值压缩的场景。两种 HDR 模式均可调参考白。「诊断」中的渲染状态会显示屏幕亮度参数，SDR 白点按 [Windows DisplayConfig 的单位定义](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_sdr_white_level)换算。切换屏幕或更改系统显示设置时会自动更新。
 
 展开「详情」中的「诊断」，可查看当前文件路径、解码和显示模式、色彩标记、动态照片轨道信息及 D3D11 输出尺寸。JPEG 增益图显示起始字节和长度，HEIF 显示主图与辅助图编号。重建参数来自正在显示的纹理。容器里有标记但解码失败时，面板只显示实际使用的图层和模式。
 
-选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。直方图中线是系统 SDR 白点，右侧每条虚线增加一档曝光。「关于分析数值」显示与正式版相同的说明文字。像素取样显示原图坐标和当前预览的亮度、线性 scRGB 值。统计尚未完成或画面过大、没有保留快照时，可单独读取指针下的像素。开启亮度热图可查看八档亮度分布。进入分屏时热图暂停，退出分屏后自动恢复。在分屏中关闭热图可取消恢复。点击画面辅助旁的重置按钮可同时关闭热图和分屏。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。
+选择标题栏「分析」可查看当前画面亮度、RGB 通道直方图和像素取样。统计范围是当前可见的预览像素。两个版本分别保存显示模式，对照前应统一模式、白点、画布大小、缩放和取景。对于大尺寸 JPEG，C# 首次打开时可能会先缩小解码。先在原版按 Ctrl+1 加载原图，等加载完成后按 Ctrl+0 适应窗口，再比较两版读数。直方图中线是系统 SDR 白点，右侧每条虚线增加一档曝光。「关于分析数值」显示与正式版相同的说明文字。像素取样显示原图坐标和当前预览的亮度、线性 scRGB 值。统计尚未完成或画面过大、没有保留快照时，可单独读取指针下的像素。开启亮度热图可查看八档亮度分布。进入分屏时热图暂停，退出分屏后自动恢复。在分屏中关闭热图可取消恢复。点击画面辅助旁的重置按钮可同时关闭热图和分屏。分屏对比支持拖动分界线、滑块和居中按钮，左侧 SDR，右侧自适应 HDR。
 
 「色域」页显示预览的 CIE 1931 xy 分布，尚未打开图片时也可查看光谱轨迹和 D65 白点。可切换 sRGB、Display P3 和 BT.2020 边界，查看指针位置对应的 xy 坐标和色域归属。可选择忽略低于 0.01、0.1 或 1 尼特的像素。红叉代表光谱边界外的非物理色度。筛选只影响色度统计。对于含可渲染增益图的图片，开启叠加可分别查看青色 SDR、橙色 HDR 和灰色重叠区域。重叠表示处于同一个色度网格，两层亮度可能不同。「关于色域图」会根据当前模式解释单图或叠加图的读法，并提供 CIE 数据来源链接。按 F 或 F11 切换全屏，Esc 退出全屏。
 
-从「更多选项」打开「设置」或按 Ctrl+逗号。主题可跟随系统，亦可切换为亮色和暗色。Esc 返回看图。主题、预加载、显示模式、色域、滚轮、触控缩放、胶片栏和侧栏开关保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust\viewer.ini`。手动亮度和白点覆盖仅本次运行有效。设置 `HDR_VIEWER_SETTINGS_DIR` 可指定独立测试目录。
+从「更多选项」打开「设置」或按 Ctrl+逗号。主题可跟随系统，亦可切换为亮色和暗色。Esc 返回看图。HDR 图片默认使用 Adaptive，手动选择后会记住上次的模式。Adaptive 和 Alternate Image 的参考白默认均为 203 nits，包括 Apple HDRGainMap 照片。关闭手动覆盖后立即恢复 203 nits。屏幕的 SDR 白点和峰值亮度仍由系统提供。普通 SDR 图片临时使用 SDR，不会改变 HDR 偏好。主题、预加载、显示模式、色域、滚轮、触控缩放、胶片栏和侧栏开关保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust\viewer.ini`。手动亮度和白点覆盖仅本次运行有效。设置 `HDR_VIEWER_SETTINGS_DIR` 可指定独立测试目录。
 
 - HEIF、HEIC、AVIF 和 JPEG XL 使用现有的 `external/encoders/x64` 编解码组件。缺少时按照[编解码器说明](../docs/CODEC_UPGRADE_2026-10.md)恢复。仅测试 WIC 或 Radiance 可使用 `-SkipCodecs` 跳过复制。运行时保留 EXE 旁的 `encoders/x64` 目录。
 - 增益图编码需要项目锁定版本的 `libuhdr.dll` 和 `libheif-uhdr.dll`。前者来自 `python eng/build-codecs.py` 的本机构建，位于 `external/_deps/codec-upgrade/build-ultrahdr-66821e0a261a/`。后者随常规编解码组件提供。预览包会同时带上两个 DLL。
@@ -108,7 +110,7 @@ PQ 和 HLG 适用于 BT.2020 PNG、JPEG XL、10 位 AVIF 和 HEIC。浮点 TIFF�
 
 目前优先显示 PQ / HLG 主图，无法解析增益图时保留主图。HEIF 和 AVIF 需要在备用色域重建时，读取 tmap 项目关联的 nclx 或 ICC，未识别时按 Display P3 处理。scRGB 1.0 对应 80 尼特，HLG 按目标屏幕峰值调整，SDR 预览使用 1000 尼特参考峰值。
 
-显示器亮度优先采用 Windows 上报值。当峰值无效或与全屏持续亮度接近时，程序会检查当前屏幕的 EDID。若改用其标称峰值，「详情」里的峰值旁会显示 EDID。复制屏幕时不使用这项补偿。这些值未经物理校准。
+显示器亮度优先采用 Windows 上报值。当峰值无效或与全屏持续亮度接近时，程序会检查当前屏幕的 EDID。复制屏幕时不使用这项补偿。这些值未经物理校准。
 
 ## 验证
 
@@ -121,6 +123,7 @@ cargo +1.100.1 clippy --locked --release --all-targets --manifest-path rust/Carg
 
 ```powershell
 .\rust\test-ui.ps1 -Integration .\artifacts\integration-1.0.50
+.\rust\test-right-wheel.ps1 -Integration .\artifacts\integration-1.0.50
 .\rust\test-panorama.ps1
 .\rust\test-fit.ps1
 .\rust\test-fit.ps1 -Photo
@@ -229,6 +232,21 @@ cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml -- --incl
 .\rust\compare.ps1 -GainImage $photo
 .\rust\compare.ps1 -Images @($photo) -WithGainMap
 .\rust\test-apple.ps1 -Sample $photo
+```
+
+要把 D3D11 调用与透明度扫描、测光、胶片栏生成分开计时，可运行[双层图片分项测试](src/renderer/gain_bench.rs)。`$photo` 指向双层照片，长边不超过 16,384 像素。输出单位为微秒。各项使用同一份已解码数据，预热 4 次后取 61 次的中位数。`alpha scan` 强制执行完整的透明度检测，实际加载会跳过不含 Alpha 通道的 HEIF。每项独立计时，实际上传会并行处理部分工作，不能直接相加。完整加载耗时仍用 `-WithGainMap` 测量。
+
+```powershell
+$env:HDR_VIEWER_BENCH_INPUT = (Resolve-Path -LiteralPath $photo).Path
+cargo +1.100.1 test --locked --release --manifest-path rust/Cargo.toml --features reference-tests gain_stage_timings -- --ignored --nocapture
+```
+
+`-GainImage` 在原尺寸和半尺寸对照中都使用完整的主图。正式版预览解码尺寸与原图不一致时，工具会调用全分辨率加载并检查结果。控制台的 `Surface` 行记录加载前后的输入尺寸。
+
+对于含有 ISO `tmap` 的 Display P3 HEIC，可另用 [CPU 重建脚本](bench/check-iso-heic.py)核对原尺寸 Alternate Image。传入上条 `-GainImage` 命令打印的 `Reference captures in` 目录。需要支持 HEIF 增益图流组的 FFmpeg 和 FFprobe，本机使用 9.1。脚本只覆盖全范围 8 位 4:2:0、BT.601 矩阵、半尺寸单通道增益、使用主图色域的分块照片。它不适用于上面的 Apple 专有样片。结果是相对 CPU 整帧线性 RGB 的均方根误差，包含解码、插值与精度差异。
+
+```powershell
+python -X utf8 .\rust\bench\check-iso-heic.py $frames
 ```
 
 [复制图片对照](bench/ClipboardReference.cs.txt)直接调用正式版的 WIC 编码方法，将返回的 PNG 和 Rust 复制数据包中的位图逐字节比较。使用普通 SDR 图片，例如 `.\rust\compare.ps1 -ClipboardImages @('.\a.jpg','.\b.png')`。样本副本和参考输出写入 `rust/target/clipboard-*`，不会写入系统剪贴板。

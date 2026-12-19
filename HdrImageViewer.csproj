@@ -3,7 +3,9 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.26100.0</TargetPlatformMinVersion>
+    <!-- The C# app remains the 1.x reference build. Do not compile Rust benchmark output. -->
     <Version>1.0.50.0</Version>
+    <DefaultItemExcludes>$(DefaultItemExcludes);rust\target\**\*</DefaultItemExcludes>
     <RootNamespace>HdrImageViewer</RootNamespace>
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>

@@ -19,37 +19,28 @@ $sdk = Get-ChildItem -LiteralPath $kit -Directory |
 if (!$sdk) { throw 'Install the Windows SDK x64 MakePri and MakeAppx tools.' }
 $repo = Split-Path -Parent $PSScriptRoot
 [xml]$official = Get-Content -Raw -LiteralPath (Join-Path $repo 'Package.appxmanifest')
-$oldPeVersion = $env:HDR_VIEWER_VERSION
-try {
-    if ($Release) {
-        $env:HDR_VIEWER_VERSION = $official.Package.Identity.Version
-    }
-    $preview = & (Join-Path $PSScriptRoot 'package-preview.ps1') -Toolchain $Toolchain
-} finally {
-    $env:HDR_VIEWER_VERSION = $oldPeVersion
-}
+$preview = & (Join-Path $PSScriptRoot 'package-preview.ps1') -Toolchain $Toolchain -Release:$Release
 $work = Join-Path $PSScriptRoot ('target\msix\' + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $work 'layout'
 $index = Join-Path $work 'index'
 [IO.Compression.ZipFile]::ExtractToDirectory($preview.Zip, $stage)
 $exe = 'HdrImageViewer.exe'
-if ([IO.Path]::GetFileName($preview.Zip) -notmatch '^HDRImageViewer-Rust-(\d+\.\d+\.\d+)-win-x64-preview-([0-9a-fA-F]{8})\.zip$') {
-    throw 'Expected a numeric x64 preview version'
-}
-$previewVersion = "$($Matches[1]).0"
-$shortId = $Matches[2]
 if ($Release) {
     $identity = $official.Package.Identity.Name
     $identityPublisher = $official.Package.Identity.Publisher
     $publisherDisplayName = $official.Package.Properties.PublisherDisplayName
     $version = $official.Package.Identity.Version
     $associationName = $official.Package.Applications.Application.Extensions.Extension.FileTypeAssociation.Name
-    $msix = Join-Path (Split-Path -Parent $preview.Zip) "HDRImageViewer-$version-win-x64-release-$shortId.msix"
+    $displayName = $official.Package.Properties.DisplayName
+    if ($displayName -cne 'HdrImageViewer') { throw 'Expected the reserved Store name.' }
+    $out = New-Item -ItemType Directory -Path (Join-Path $repo "AppPackages\HdrImageViewer_${version}_x64_Test") -Force
+    $msix = Join-Path $out.FullName "HdrImageViewer_${version}_x64.msix"
 } else {
     $identity = 'LinYuSen.HDRImageViewer.RustPreview'
     $identityPublisher = 'CN=HDRImageViewer Rust Preview'
     $publisherDisplayName = 'LinYuSen'
-    $version = $previewVersion
+    $version = "$($preview.Version).0"
+    $displayName = 'ms-resource:AppTitle'
     $associationName = 'hdrimageviewer.rust.images'
     $msix = [IO.Path]::ChangeExtension($preview.Zip, '.msix')
 }
@@ -110,7 +101,7 @@ $manifest = Join-Path $index 'AppxManifest.xml'
   IgnorableNamespaces="uap uap3 rescap">
   <Identity Name="$identity" Publisher="$identityPublisher" Version="$version" ProcessorArchitecture="x64" />$phoneIdentityXml
   <Properties>
-    <DisplayName>ms-resource:AppTitle</DisplayName>
+    <DisplayName>$displayName</DisplayName>
     <PublisherDisplayName>$publisherDisplayName</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -122,7 +113,7 @@ $targetDeviceFamilies
   $($languages.OuterXml)
   <Applications>
     <Application Id="App" Executable="$exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="ms-resource:AppTitle" Description="ms-resource:AppxManifestDescription"
+      <uap:VisualElements DisplayName="$displayName" Description="ms-resource:AppxManifestDescription"
         BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
@@ -178,6 +169,10 @@ if ($package.Identity.Name -ne $identity -or $package.Identity.Publisher -ne $id
     throw 'Unexpected package identity or activation entry point.'
 }
 if ($Release) {
+    if ($package.Properties.DisplayName -cne 'HdrImageViewer' -or
+        $app.VisualElements.DisplayName -cne 'HdrImageViewer') {
+        throw 'Release display names must be the literal Store-reserved name.'
+    }
     $resultTdfs = @($package.Dependencies.TargetDeviceFamily)
     foreach ($expectedTdf in @($official.Package.Dependencies.TargetDeviceFamily)) {
         $matchTdf = @($resultTdfs | Where-Object {

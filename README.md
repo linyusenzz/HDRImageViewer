@@ -2,7 +2,16 @@
 
 [Rust 版开发进度](PROGRESS.md) · [已完成功能](PROGRESS.md#已完成) · [性能实测](PROGRESS.md#性能实测) · [未完成与下一步](PROGRESS.md#未完成与下一步)
 
-> 本分支包含独立的 [Rust + Windows Reactor 预览版](rust/README.md)。已接入 HDR PNG、浮点 TIFF、OpenEXR、JPEG XL、HEIF 和 GPU 增益图合成，可[查看功能差距与性能对照](rust/PARITY.md)。下文介绍原有的 C# 应用。
+## 2.0 · Rust 版
+
+本分支的 [2.0 正式版](https://github.com/linyusenzz/HDRImageViewer/releases/tag/v2.0.0) 使用 Rust、Windows Reactor、WinUI 3 和 Direct3D 11 重写。支持 HDR 和增益图浏览、亮度与色域分析、动态照片、裁剪及批量导出。详见[使用说明](rust/README.txt)、[构建与测试](rust/README.md)和[功能差异](rust/PARITY.md)。
+
+需要 Windows 11 24H2 或更高版本（x64）及 Windows App Runtime 2.x（x64，至少 2.6.4），不需要 .NET Desktop Runtime。将 `HdrImageViewer-2.0.0-win-x64-portable.zip` 完整解压到新目录，运行 `HdrImageViewer.exe`。设置单独保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust`，不会导入 1.x 的设置。
+
+准备好 Rust MSVC 工具链、Windows SDK、C++ 构建工具及固定版本的编解码库后，在 PowerShell 7.3+ 中运行 `.\rust\package-msix.ps1 -Release`，生成同一构建的便携 ZIP 和未签名商店 MSIX。
+
+<details>
+<summary>原版 C# 1.x 文档（以下运行时、格式工具和构建命令仅适用于 1.x）</summary>
 
 HDR Image Viewer 是一个面向 Windows 的 WinUI 3 图片查看器，重点支持 HDR 静态图片、gain map 图片和常见 HDR 容器的探测/预览。项目仍在快速开发中，当前目标是把 Ultra HDR、HEIF/AVIF、JPEG XL、OpenEXR 等格式的打开、显示、裁剪和导出流程逐步做完整。
 
@@ -122,12 +131,12 @@ dotnet run --project .\HdrImageViewer.csproj -p:Platform=x64 --no-build
 .\eng\publish-portable.ps1 -Version 1.0.50.0 -Platform x64
 ```
 
-`.github/workflows/release-portable.yml` 会在推送 `v*` tag 时运行同一套脚本，并把 `artifacts/HdrImageViewer-<version>-win-x64-portable.zip` 上传到 GitHub Release。可以设置仓库变量 `STORE_URL`，让 Release notes 自动包含 Microsoft Store 链接。
-
 ## 路线图
 
 - 继续推进 GPU APL reduction 和显示器 ABL soft proof。
 - 继续完善动态照片保真度：后续评估将 HDR 视频帧接入现有 renderer，让 Live Photo / Motion Photo 的动态片段更贴近静态 HDR 显示。
+
+</details>
 
 ## 许可证
 

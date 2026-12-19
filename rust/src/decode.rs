@@ -330,10 +330,14 @@ fn wic(
     // SAFETY: interfaces live inside this apartment and all output buffers
     // have room for the entire oriented frame in the requested pixel format.
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let _apartment = Apartment;
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER)?;
+        let enter = || -> WinResult<_> {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let apartment = Apartment;
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER)?;
+            Ok((apartment, factory))
+        };
+        let (_apartment, factory) = enter()?;
         let decoder = factory.CreateDecoderFromFilename(
             &HSTRING::from(path),
             None,
@@ -341,18 +345,23 @@ fn wic(
             WICDecodeMetadataCacheOnDemand,
         )?;
         let frame = decoder.GetFrame(0)?;
-        let tag = exif_orientation(&frame);
-        let orientation = transform(tag.unwrap_or(1));
         let mut markers = None;
         let container = decoder.GetContainerFormat()?;
-        if max_side.is_none()
-            && container == GUID_ContainerFormatJpeg
-            && let Some((mut meta, bytes)) =
-                crate::gain::jpeg_pair(&mut input, markers.insert(crate::gain::Jpeg::default()))
-        {
+        let pair = if max_side.is_none() && container == GUID_ContainerFormatJpeg {
+            crate::gain::jpeg_pair(&mut input, markers.insert(crate::gain::Jpeg::default()))
+        } else {
+            None
+        };
+        let tag = if markers.is_some_and(|m| m.no_exif) {
+            None
+        } else {
+            exif_orientation(&frame)
+        };
+        let orientation = transform(tag.unwrap_or(1));
+        if let Some((mut meta, bytes)) = pair {
             // Gain codes are data, not sRGB, and share the primary orientation.
             // The WIC stream borrows bytes only until the second frame is copied.
-            let read_gain = || -> WinResult<Image> {
+            let read_gain = |factory: &IWICImagingFactory| -> WinResult<Image> {
                 let stream = factory.CreateStream()?;
                 stream.InitializeFromMemory(&bytes)?;
                 let second = factory.CreateDecoderFromStream(
@@ -364,7 +373,7 @@ fn wic(
                     return Err(windows::Win32::Foundation::E_INVALIDARG.into());
                 }
                 copy_frame(
-                    &factory,
+                    factory,
                     &second.GetFrame(0)?,
                     Output::Raw,
                     orientation,
@@ -373,9 +382,9 @@ fn wic(
                 )
                 .map(|(image, _)| image)
             };
-            if let Ok(map) = read_gain() {
-                let has_icc = markers.is_some_and(|j| j.icc);
-                let output = if meta.base_gamut >= 3.0 || meta.rec709 {
+            let has_icc = markers.is_some_and(|j| j.icc);
+            let primary_output = || {
+                if meta.base_gamut >= 3.0 || meta.rec709 {
                     Output::Encoded8(Color {
                         gamut: meta.base_gamut,
                         transfer: if meta.rec709 { 1.0 } else { 0.0 },
@@ -385,17 +394,45 @@ fn wic(
                     Output::Managed(embedded_profile(&factory, &frame))
                 } else {
                     Output::Raw
-                };
+                }
+            };
+            // Decode independent JPEGs concurrently on a foreground load.
+            // Keep the original admission check before allocating a speculative
+            // primary. Only bytes and owned pixels cross the apartment boundary.
+            let copy_base =
+                |output| copy_frame(&factory, &frame, output, orientation, scratch, None);
+            // For tiny auxiliary JPEGs the cost of starting a worker exceeds
+            // the copy. Fall back locally if the thread or its WIC setup fails.
+            let mut base = None;
+            let parallel_map = if limit.is_none() && bytes.len() >= 4096 {
+                std::thread::scope(|scope| {
+                    let job = std::thread::Builder::new()
+                        .spawn_scoped(scope, || {
+                            let (_apartment, other) = enter().ok()?;
+                            Some(read_gain(&other))
+                        })
+                        .ok()?;
+                    base = Some(copy_base(primary_output()));
+                    job.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+                })
+            } else {
+                None
+            };
+            if let Ok(map) = parallel_map.unwrap_or_else(|| read_gain(&factory)) {
                 // Charge the pair only after validating the auxiliary image.
                 // An unreadable map falls back to the standalone primary.
-                if let Some(available) = limit {
-                    let bytes = output.texture_bytes(&frame)? + map.texture_bytes();
-                    if bytes > available {
-                        return Ok(Load::OverBudget(bytes));
+                let (base, managed) = if let Some(decoded) = base {
+                    decoded?
+                } else {
+                    let output = primary_output();
+                    if let Some(available) = limit {
+                        let bytes = output.texture_bytes(&frame)? + map.texture_bytes();
+                        if bytes > available {
+                            return Ok(Load::OverBudget(bytes));
+                        }
                     }
-                }
-                let (base, managed) =
-                    copy_frame(&factory, &frame, output, orientation, scratch, None)?;
+                    copy_base(output)?
+                };
                 meta.base_managed = managed;
                 *origin = Origin::Wic {
                     orientation: tag,
@@ -1035,6 +1072,36 @@ mod tests {
 
     #[test]
     #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
+    fn unreadable_parallel_jpeg_map_keeps_the_primary() {
+        let dir = Path::new(&std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
+        let mut bytes = std::fs::read(dir.join("ultrahdr-Rgb.jpg")).unwrap();
+        let mut markers = crate::gain::Jpeg::default();
+        let mut read = |bytes: &[u8]| {
+            crate::gain::jpeg_pair(std::io::Cursor::new(bytes), &mut markers).unwrap();
+            markers.span.unwrap()
+        };
+        let (start, len) = read(&bytes);
+        assert!(len >= 4096);
+        // Hide the auxiliary SOF in a COM segment. Its metadata and scan
+        // boundaries still parse, but WIC cannot decode the second image.
+        let map = &mut bytes[start as usize..][..len as usize];
+        let sof = map
+            .windows(2)
+            .position(|v| matches!(v, [0xff, 0xc0 | 0xc2]))
+            .unwrap();
+        map[sof + 1] = 0xfe;
+        assert_eq!(read(&bytes), (start, len));
+        let path = std::env::temp_dir().join(format!("hdr-bad-map-{}.jpg", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let image = load(&path);
+        std::fs::remove_file(path).unwrap();
+        let image = image.unwrap();
+        assert_eq!((image.width, image.height), (640, 320));
+        assert!(!matches!(image.pixels, Pixels::Gain(_)));
+    }
+
+    #[test]
+    #[ignore = "requires HDR_VIEWER_INTEGRATION release sample files"]
     fn gain_jpeg_prefetch_counts_both_oriented_planes() {
         let dir = Path::new(&std::env::var_os("HDR_VIEWER_INTEGRATION").unwrap()).join("codecs");
         let path = std::env::temp_dir().join(format!("hdr-budget-{}.jpg", std::process::id()));
@@ -1074,7 +1141,16 @@ mod tests {
             );
             let admitted = decode(Some(required)).ready().unwrap();
             assert_eq!(admitted.texture_bytes(), required);
-            assert!(matches!(admitted.pixels, Pixels::Gain(_)));
+            let Pixels::Gain(serial) = admitted.pixels else {
+                panic!("missing prefetched map for EXIF {orientation}");
+            };
+            for (a, b) in [(&pair.base, &serial.base), (&pair.map, &serial.map)] {
+                assert_eq!((a.width, a.height), (b.width, b.height));
+                let (Pixels::Rgba8(a), Pixels::Rgba8(b)) = (&a.pixels, &b.pixels) else {
+                    panic!("expected 8-bit gain JPEG for EXIF {orientation}");
+                };
+                assert!(a == b, "parallel decode differs for EXIF {orientation}");
+            }
         }
         std::fs::remove_file(path).unwrap();
     }

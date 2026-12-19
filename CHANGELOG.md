@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.0.0 - 2026-12-19
+
+- Rewrote the Windows x64 viewer in Rust with Windows Reactor, WinUI 3 and Direct3D 11. The portable app no longer requires the .NET Desktop Runtime.
+- Upload native image buffers directly to the GPU for HEIC and AVIF. Reuse adjacent images and cache visible regions of large photos to reduce copying when browsing and zooming.
+- Reconstruct Apple and ISO gain maps on the GPU. HDR photos open in Adaptive mode, with a default reference white of 203 nits for Adaptive and Alternate Image. Press G to compare display modes.
+- Zoom around the pointer with Ctrl + wheel or right button + wheel. Inspect luminance, color gamut and metadata, and play supported HDR motion clips in FP16 scRGB on HDR displays.
+- Export individual photos, crops or batches in SDR, single-layer HDR or gain-map formats. Cropping while preserving the original gain parameters is not supported for Apple-specific or inverse gain maps.
+- Upgrade note: 2.x uses separate settings in `%LOCALAPPDATA%\HDRImageViewer.Rust`. It does not import 1.x preferences. The viewer retains 12 interface languages.
+
+**Portable installation:** Windows 11 24H2 or later (x64) and Windows App Runtime 2.x (x64, 2.6.4 or later) are required. Extract the entire ZIP to a new folder and run `HdrImageViewer.exe`. Keep the `encoders` folder alongside it. The ZIP is unsigned and does not register file associations.
+
 ## 1.0.50.0 - 2026-12-15
 
 - Side navigation arrows now fade out when idle and return on pointer movement or a press in the image area. They stay visible while pressed or keyboard-focused, and the transition respects the Windows animation setting.

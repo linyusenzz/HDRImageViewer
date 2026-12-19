@@ -20,17 +20,21 @@ try {
     $path = Join-Path $root 'photo.heic'
     Copy-Item -LiteralPath $source.FullName -Destination $path
     Start-TestViewer $path
+    Assert-ViewerText 'HEIC HDR gain map'
     Assert-ViewerText '1512 × 850'
     Assert-ViewerText 'Display P3'
-    Assert-ViewerText 'HDR 显示模式 · 自适应 HDR'
+    Assert-ViewerText 'HDR 显示模式 · Adaptive'
+    Assert-ViewerText '自动 203 nits'
     Invoke-ViewerInput invoke DiagnosticsExpander
     Assert-ViewerText '756 × 425'
     Assert-ViewerText 'Apple HDRGainMap 1× → 7.371721×'
     Assert-ViewerText 'Headroom 0 → 2.8820 EV'
     Assert-ViewerText 'log₂ max' -Absent
-    foreach ($mode in 'SDR','增益图','完整 HDR','自适应 HDR') {
-        Invoke-ViewerInput invoke '切换增益图模式'
+    foreach ($mode in 'SDR','Gain Map','Alternate Image','Adaptive') {
+        Invoke-ViewerInput invoke HdrPreviewModeSelector
+        Invoke-ViewerInput invoke $mode --type ListItem
         Assert-ViewerText "HDR 显示模式 · $mode"
+        if ($mode -in 'Alternate Image','Adaptive') { Assert-ViewerText '自动 203 nits' }
     }
     Assert-ViewerText 'Apple HDRGainMap 1× → 7.371721×'
     Close-TestViewer

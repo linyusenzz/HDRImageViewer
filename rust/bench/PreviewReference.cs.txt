@@ -38,7 +38,7 @@ static class PreviewReference
         using var cases = new StreamWriter(Path.Combine(output, "frames.tsv"));
         int count = 0;
         async Task Capture(string name, int width, int height, string modes, int canvasWidth = 0,
-            StreamWriter decodeLog = null)
+            StreamWriter decodeLog = null, (int Width, int Height)? nativeSize = null)
         {
             var root = name.StartsWith("generated/") ? output : input;
             var loaded = await ImageDocumentLoader.LoadAsync(Path.Combine(root, name));
@@ -52,7 +52,22 @@ static class PreviewReference
             };
             // On the release's Fit page only the fitted image uses a swap chain.
             // Rust renders the whole canvas and clips the capture to this same area.
-            await renderer.LoadOffscreenForTestingAsync(loaded.Document, width, height);
+            // A native-size output surface alone still uses the viewer's bounded
+            // preview decode. Gain-photo comparisons must use the same source
+            // pixels in both renderers, including at half-size. The unattached
+            // swap chain allows the release's actual-size command to run.
+            await renderer.LoadOffscreenForTestingAsync(loaded.Document, width, height,
+                createPresentationSurface: nativeSize.HasValue);
+            if (nativeSize is { } expected)
+            {
+                var preview = (renderer.ContentPixelWidth, renderer.ContentPixelHeight);
+                if (preview != expected)
+                    await renderer.LoadFullResolutionAsync(loaded.Document, default);
+                var actual = (renderer.ContentPixelWidth, renderer.ContentPixelHeight);
+                Console.WriteLine($"Surface {width}x{height}: release input {preview} -> {actual}");
+                if (actual != expected)
+                    throw new InvalidDataException($"Expected full-size gain photo {expected}, got {actual}");
+            }
             foreach (char mode in modes)
             {
                 renderer.ViewMode = mode switch
@@ -109,9 +124,9 @@ static class PreviewReference
             Console.WriteLine($"Release {w}x{h} {pair.Primary.RenderEncodingSummary}, " +
                 $"map {pair.GainMap.PixelWidth}x{pair.GainMap.PixelHeight}, " +
                 $"max {pair.Constants.GainMapMax}, capacity {pair.Constants.HdrCapacity}");
-            await Capture(args[3], w, h, "SAHG");
+            await Capture(args[3], w, h, "SAHG", nativeSize: (w, h));
             if (w % 2 == 0 && h % 2 == 0)
-                await Capture(args[3], w / 2, h / 2, "SAHG");
+                await Capture(args[3], w / 2, h / 2, "SAHG", nativeSize: (w, h));
             return;
         }
         if (args.Length == 3 && args[2] == "--png-transfer")

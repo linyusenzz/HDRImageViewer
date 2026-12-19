@@ -873,7 +873,6 @@ impl Viewer {
         self.exif = None;
         self.hdr = false;
         self.has_gain = false;
-        self.apple = false;
         self.last_export_status = None;
         self.status.clear();
         self.format.clear();
@@ -1031,7 +1030,6 @@ mod tests {
         let mut viewer = Viewer {
             hdr: true,
             has_gain: true,
-            apple: true,
             exif: Some("Camera: Test".into()),
             last_export_status: Some("Saved as PNG: out.png".into()),
             status: "JPEG Gain Map · 100 × 100 · 1.0 KB".into(),
@@ -1043,7 +1041,6 @@ mod tests {
         assert!(viewer.exif_job.is_none());
         assert!(!viewer.hdr);
         assert!(!viewer.has_gain);
-        assert!(!viewer.apple);
         assert!(viewer.last_export_status.is_none());
         assert!(viewer.status.is_empty());
     }

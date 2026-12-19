@@ -1,6 +1,6 @@
 [package]
 name = "hdr-image-viewer"
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -21,6 +21,7 @@ windows-collections = "=0.101.0"
 windows-reactor = "=0.101.0"
 windows = { version = "=0.101.0", features = [
     "Foundation",
+    "System",
     "UI_ViewManagement",
     "Devices_Display",
     "ApplicationModel_DataTransfer",

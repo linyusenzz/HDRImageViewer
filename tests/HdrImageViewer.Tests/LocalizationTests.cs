@@ -146,6 +146,8 @@ public sealed class LocalizationTests
         foreach (var child in Directory.EnumerateDirectories(directory))
         {
             var name = Path.GetFileName(child);
+            // Cargo output includes extracted C# baselines for the Rust comparison tests.
+            if (name == "target" && Path.GetFileName(directory) == "rust") continue;
             if (name.StartsWith('.') || new[] { "bin", "obj", "artifacts", "AppPackages", "external", "native", "dist" }
                 .Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
             foreach (var file in EnumerateSourceFiles(child, pattern)) yield return file;

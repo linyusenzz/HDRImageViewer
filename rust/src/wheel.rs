@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use windows::{
     Foundation::TypedEventHandler,
+    System::VirtualKeyModifiers,
     core::{HRESULT, IInspectable_Vtbl, Interface, Result, RuntimeName, RuntimeType, imp},
 };
 
@@ -83,7 +84,7 @@ pub struct ArgsVtbl {
     base: IInspectable_Vtbl,
     current_point: Get<Ptr>,
     handled: [usize; 2],
-    modifiers: Get<u32>,
+    modifiers: Get<VirtualKeyModifiers>,
 }
 #[repr(C)]
 pub struct PointVtbl {
@@ -100,7 +101,9 @@ pub struct PropertiesVtbl {
     base: IInspectable_Vtbl,
     before_horizontal: [usize; 4],
     horizontal: Get<bool>,
-    before_delta: [usize; 8],
+    before_right: [usize; 5],
+    right_pressed: Get<bool>,
+    before_delta: [usize; 2],
     delta: Get<i32>,
 }
 
@@ -110,8 +113,15 @@ pub struct WheelEvent {
     pub delta: i32,
     pub horizontal: bool,
     pub ctrl: bool,
+    pub right_pressed: bool,
     pub touchpad: bool,
     pub position: windows::Foundation::Point,
+}
+
+impl WheelEvent {
+    pub fn right_zoom(self) -> bool {
+        self.right_pressed && self.delta != 0 && !self.horizontal && !self.touchpad
+    }
 }
 
 const POINTER_DEVICE_MOUSE: i32 = 2;
@@ -140,7 +150,11 @@ fn read(args: &Args) -> Result<WheelEvent> {
         let props: Properties = imp::from_abi(raw)?;
         let mut horizontal = false;
         (props.vtable().horizontal)(props.as_raw(), &mut horizontal).ok()?;
-        let (mut delta, mut modifiers) = (0, 0);
+        // Use this wheel packet, not the button state after dispatch to Reactor.
+        let mut right_pressed = false;
+        (props.vtable().right_pressed)(props.as_raw(), &mut right_pressed).ok()?;
+        let mut delta = 0;
+        let mut modifiers = VirtualKeyModifiers::None;
         (props.vtable().delta)(props.as_raw(), &mut delta).ok()?;
         (args.vtable().modifiers)(args.as_raw(), &mut modifiers).ok()?;
         let source_device = (device_type == POINTER_DEVICE_MOUSE)
@@ -149,7 +163,8 @@ fn read(args: &Args) -> Result<WheelEvent> {
         Ok(WheelEvent {
             delta,
             horizontal,
-            ctrl: modifiers & 2 != 0,
+            ctrl: modifiers.contains(VirtualKeyModifiers::Control),
+            right_pressed: device_type == POINTER_DEVICE_MOUSE && right_pressed,
             touchpad: is_touchpad_wheel(device_type, source_device),
             position,
         })
@@ -249,6 +264,7 @@ mod tests {
             delta: 30,
             horizontal: false,
             ctrl: true,
+            right_pressed: false,
             touchpad: is_touchpad_wheel(POINTER_DEVICE_MOUSE, Some(IMDT_MOUSE)),
             position: windows::Foundation::Point::default(),
         };
@@ -258,6 +274,7 @@ mod tests {
             delta: -40,
             horizontal: true,
             ctrl: false,
+            right_pressed: false,
             touchpad: is_touchpad_wheel(POINTER_DEVICE_MOUSE, None),
             position: windows::Foundation::Point::default(),
         };

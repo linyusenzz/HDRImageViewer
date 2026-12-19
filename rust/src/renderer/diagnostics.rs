@@ -91,7 +91,7 @@ impl Texture {
                     write!(result, " · tmap {id}").unwrap();
                 }
                 if let Some(id) = map {
-                    write!(result, " · {} {id}", tr!(HdrPreviewModeGainMap)).unwrap();
+                    write!(result, " · {} {id}", tr!(GainMapName)).unwrap();
                 }
                 result
             }

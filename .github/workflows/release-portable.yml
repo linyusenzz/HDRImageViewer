@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version, for example 1.0.10'
+        description: 'Existing release tag version, for example 2.0.0'
         required: true
 
 permissions:
@@ -16,123 +16,55 @@ permissions:
 jobs:
   release-portable:
     runs-on: windows-latest
-
+    env:
+      TAG: ${{ inputs.version && format('v{0}', inputs.version) || github.ref_name }}
     steps:
-      - name: Checkout
+      - name: Checkout tagged source
         uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Install Rust MSVC
+        shell: pwsh
+        run: rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
 
       - name: Build pinned codecs and OpenEXR bridge (x64)
         uses: ./.github/actions/build-codecs
 
-      - name: Build portable zip
+      - name: Build Rust portable zip
         id: portable
         shell: pwsh
         run: |
-          $version = '${{ github.event.inputs.version }}'
-          if ([string]::IsNullOrWhiteSpace($version)) {
-              $version = '${{ github.ref_name }}'
-              if ($version.StartsWith('v')) {
-                  $version = $version.Substring(1)
-              }
-          }
-
-          .\eng\publish-portable.ps1 -Version $version -Platform x64 -SkipNative
+          $package = .\rust\package-preview.ps1 -Release
+          if ($env:TAG -cne "v$($package.Version)") { throw 'Tag does not match the packaged version.' }
+          "zip_path=$($package.Zip)" >> $env:GITHUB_OUTPUT
 
       - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          ZIP_PATH: ${{ steps.portable.outputs.zip_path }}
           STORE_URL: ${{ vars.STORE_URL }}
         run: |
-          $version = '${{ github.event.inputs.version }}'
-          if ([string]::IsNullOrWhiteSpace($version)) {
-              $tag = '${{ github.ref_name }}'
-              $version = $tag.TrimStart('v')
-          }
-          else {
-              $tag = "v$version"
-          }
-
-          $zip = '${{ steps.portable.outputs.zip_path }}'
-          if (-not (Test-Path $zip)) {
-              throw "Portable zip not found: $zip"
-          }
-
-          $changelogPath = Join-Path $PWD 'CHANGELOG.md'
-          if (-not (Test-Path $changelogPath)) {
-              throw "CHANGELOG.md not found."
-          }
-
-          $changelogLines = Get-Content -Path $changelogPath
-          $candidateVersions = @($version)
-          if ($version -match '^\d+\.\d+\.\d+$') {
-              $candidateVersions = @("$version.0") + $candidateVersions
-          }
-
-          $sectionStart = $null
-          foreach ($candidateVersion in $candidateVersions) {
-              $pattern = '^##\s+' + [regex]::Escape($candidateVersion) + '(\s|$|-)'
-              $match = $changelogLines | Select-String -Pattern $pattern | Select-Object -First 1
-              if ($match) {
-                  $sectionStart = $match.LineNumber
-                  break
-              }
-          }
-
-          if (-not $sectionStart) {
-              throw "CHANGELOG.md does not contain a section for $version."
-          }
-
-          $nextSection = $changelogLines |
-              Select-String -Pattern '^##\s+' |
-              Where-Object { $_.LineNumber -gt $sectionStart } |
-              Select-Object -First 1
-          if ($nextSection) {
-              $changelogSection = $changelogLines[($sectionStart - 1)..($nextSection.LineNumber - 2)]
-          }
-          else {
-              $changelogSection = $changelogLines[($sectionStart - 1)..($changelogLines.Count - 1)]
-          }
-
-          $notes = @($changelogSection) + @(
-              "",
-              "## Install",
-              "",
-              "1. Download ``HdrImageViewer-$version-win-x64-portable.zip``.",
-              "2. Extract the zip to a normal folder, for example ``C:\Apps\HdrImageViewer``.",
-              "3. Run ``HdrImageViewer.exe``.",
-              "",
-              "Requires the x64 .NET 10 Desktop Runtime and Windows App Runtime 2.5. No certificate installation is required for the portable zip. Windows may show a SmartScreen warning because this GitHub build is unsigned.",
-              "",
-              "## Recommended Install",
-              "",
-              "For most users, install the Microsoft Store version so Windows handles signing and updates."
-          )
-          if (-not [string]::IsNullOrWhiteSpace($env:STORE_URL)) {
-              $notes += ""
-              $notes += "Microsoft Store: $env:STORE_URL"
-          }
-          $notes += @(
-              "",
-              "## Bundled Format Tools",
-              "",
-              "The x64 portable build includes the pinned JPEG XL, AVIF, HEIC, OpenEXR and Ultra HDR codecs and command-line tools. No separate MSYS2 installation is required for these formats.",
-              "",
-              "JPEG Ultra HDR and HEIC / AVIF ISO Gain Map exports support monochrome and RGB gain maps. Codec versions and source checksums are recorded in ``eng/codecs.lock.json``."
-          )
+          $version = $env:TAG.Substring(1)
+          $changelog = Get-Content -Raw -Encoding utf8 CHANGELOG.md
+          $pattern = '(?ms)^## ' + [regex]::Escape("$version.0") + ' .+?(?=^## |\z)'
+          $notes = [regex]::Match($changelog, $pattern).Value.Trim()
+          if (!$notes) { throw "Missing changelog for $version." }
+          if ($env:STORE_URL) { $notes += "`n`nMicrosoft Store: $env:STORE_URL" }
           $notesPath = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           $notes | Set-Content -Path $notesPath -Encoding utf8
 
-          gh release view $tag 2>$null
+          # A maintainer can publish the desktop-tested ZIP matching the Store build.
+          # Never replace it with a second build or change an existing draft.
+          $existing = gh release view $env:TAG --json assets,isDraft,isPrerelease 2>$null
           if ($LASTEXITCODE -eq 0) {
-              gh release upload $tag $zip --clobber
-              gh release edit $tag --title $tag --notes-file $notesPath
+              $release = $existing | ConvertFrom-Json
+              $name = Split-Path -Leaf $env:ZIP_PATH
+              if ($release.isDraft -or $release.isPrerelease -or $name -notin $release.assets.name) {
+                  throw 'Existing release requires manual review.'
+              }
+              Write-Host "Keeping published $name."
+              exit 0
           }
-          else {
-              gh release create $tag $zip --title $tag --notes-file $notesPath
-          }
+          gh release create $env:TAG $env:ZIP_PATH --verify-tag --title $env:TAG --notes-file $notesPath

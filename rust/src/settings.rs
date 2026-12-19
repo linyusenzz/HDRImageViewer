@@ -41,7 +41,7 @@ impl Mode {
             Self::Sdr => "SDR",
             Self::Adaptive => tr!(AdaptiveHdr),
             Self::Alternate => tr!(FullHdr),
-            Self::Gain => tr!(HdrPreviewModeGainMap),
+            Self::Gain => tr!(GainMapName),
         }
     }
 
@@ -103,6 +103,8 @@ pub struct Controls {
 }
 
 impl Controls {
+    pub const DEFAULT_REFERENCE_NITS: f32 = 203.;
+
     pub fn target(self) -> f32 {
         self.peak_nits
             .unwrap_or_else(|| self.display.default_target())
@@ -115,12 +117,10 @@ impl Controls {
             .log2()
     }
 
-    pub fn reference(self, apple: bool) -> f32 {
-        if apple {
-            self.display.white * 80.
-        } else {
-            203.
-        }
+    pub fn reference_nits(self) -> f32 {
+        self.white_nits
+            .unwrap_or(Self::DEFAULT_REFERENCE_NITS)
+            .clamp(80., 600.)
     }
 }
 
@@ -243,6 +243,22 @@ mod tests {
         controls.peak_nits = Some(200.);
         assert_eq!(controls.manual_stops(), 0.);
     }
+    #[test]
+    fn fresh_hdr_view_defaults_to_adaptive_and_preserves_explicit_modes() {
+        for input in ["", "theme=dark", "mode=invalid", "mode=99"] {
+            let mode = Preferences::parse(input).mode;
+            assert_eq!(mode.effective(true, true), Mode::Adaptive);
+            assert_eq!(mode.effective(true, false), Mode::Adaptive);
+            assert_eq!(mode.effective(false, false), Mode::Sdr);
+        }
+        for mode in Mode::ALL {
+            assert_eq!(
+                Preferences::parse(&format!("mode={}", mode as u8)).mode,
+                mode
+            );
+        }
+    }
+
     #[test]
     fn fallback_does_not_replace_preferred_mode() {
         let mode = Mode::Gain;

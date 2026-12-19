@@ -333,7 +333,7 @@ try {
     Invoke-ViewerInput invoke InspectorDetailsTab
     Confirm-Details @('JPEG @')
     Invoke-ViewerInput invoke NextImageButton
-    Confirm-Details @('pitm 1','tmap 2','增益图 3','nclx 12/13/6/1','ISO 21496-1') @('JPEG @','EXIF orientation')
+    Confirm-Details @('pitm 1','tmap 2','Gain Map 3','nclx 12/13/6/1','ISO 21496-1') @('JPEG @','EXIF orientation')
     Invoke-ViewerInput invoke InspectorGamutTab
     Confirm-Details @('GamutOverlayImage','SDR: 可实现色度','HDR: 可实现色度')
     Invoke-ViewerInput invoke InspectorDetailsTab
@@ -342,7 +342,7 @@ try {
     Invoke-ViewerInput invoke NextImageButton
     Confirm-Details @('HLG (nclx)','10 bit','nclx 9/18/9/1') @('tmap 2','ISO 21496-1','log₂ max')
     Invoke-ViewerInput invoke PreviousImageButton
-    Confirm-Details @('tmap 2','增益图 3')
+    Confirm-Details @('tmap 2','Gain Map 3')
     Invoke-ViewerInput invoke InspectorGamutTab
     Confirm-Details @('ChromaticitySampleText','可实现色度') @('GamutOverlayImage','SDR: 可实现色度')
     Invoke-ViewerInput invoke InspectorDetailsTab

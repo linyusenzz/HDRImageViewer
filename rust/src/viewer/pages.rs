@@ -522,7 +522,7 @@ impl Viewer {
                     card(
                         "\u{e962}",
                         tr!(SettingsMouseWheelBehaviorSelector_Header),
-                        tr!(SettingsWheelDescription),
+                        tr!(WheelHint),
                         select(
                             "MouseWheelBehaviorSelector",
                             tr!(SettingsMouseWheelBehaviorSelector_Header),

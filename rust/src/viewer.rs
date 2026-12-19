@@ -91,8 +91,6 @@ pub enum Action {
     Headroom(Option<usize>),
     Target(Option<f32>),
     White(Option<f32>),
-    Clip(bool),
-    WheelZoom(bool),
     Refresh,
 }
 
@@ -203,6 +201,7 @@ pub struct Viewer {
     render_status_light: Option<bool>,
     focus_timer: Option<ComponentTimer>,
     context_menu_synced: bool,
+    right_wheel_zoom: Arc<AtomicBool>,
     idle: Option<ComponentTimer>,
     restore: fit::Restore,
     last_draw: Option<std::time::Instant>,
@@ -215,11 +214,9 @@ pub struct Viewer {
     display_source: Option<display::advanced::Subscription>,
     display_task: Option<ComponentTask>,
     display_timer: Option<ComponentTimer>,
-    display_known: bool,
     kind: crate::decode::Container,
     has_gain: bool,
     hdr: bool,
-    apple: bool,
     diagnostics_open: bool,
     detail_expanded: std::collections::BTreeMap<&'static str, bool>,
     status: String,
@@ -840,7 +837,6 @@ impl Viewer {
         self.live.reset();
         self.has_gain = texture.has_gain();
         self.hdr = texture.is_hdr();
-        self.apple = texture.apple();
         if let Some(job) = self.exif_job.take() {
             job.cancel();
         }
@@ -964,6 +960,12 @@ impl Viewer {
     }
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        // Restore the canvas menu even if a page or modal consumes the release.
+        if matches!(message, Message::Drag(Contact::Up(_)))
+            && let Some(menu) = &self.overflow
+        {
+            menu.canvas_menu.resume();
+        }
         // A slow shell drop must not supersede a later open, navigation or
         // page change. ComponentTask cancellation also discards queued results.
         if matches!(
@@ -1162,7 +1164,12 @@ impl Viewer {
                 .ok();
                 self.window = window;
                 let completion = ctx.completion();
+                let right_wheel = self.right_wheel_zoom.clone();
                 let sub = wheel::subscribe(move |event| {
+                    // PointerReleased can arrive before the queued zoom update.
+                    if event.right_zoom() {
+                        right_wheel.store(true, Ordering::Relaxed);
+                    }
                     _ = completion.clone().complete(Message::Wheel(event));
                 });
                 self.wheel = sub.ok();
@@ -1214,6 +1221,10 @@ impl Viewer {
                     gesture::TouchpadAction::Pan(dx, dy) => {
                         self.navigation.show(ctx);
                         self.pan_touchpad(dx, dy)?;
+                    }
+                    gesture::TouchpadAction::RightWheelZoom(delta) => {
+                        self.navigation.show(ctx);
+                        self.wheel_zoom(ctx, delta, point)?;
                     }
                     gesture::TouchpadAction::MouseWheel => {
                         self.navigation.show(ctx);
@@ -1347,7 +1358,6 @@ impl Viewer {
             Message::Action(Action::Refresh) => self.refresh(ctx),
             Message::Display(display) => {
                 self.display_task = None;
-                self.display_known = display.is_some();
                 let display = display.unwrap_or_default();
                 if self.controls.display != display {
                     self.controls.display = display;
@@ -1782,11 +1792,6 @@ impl Viewer {
                     {
                         self.controls.peak_nits = nits
                     }
-                    Action::WheelZoom(zoom) => {
-                        self.navigation.reset_wheel();
-                        self.controls.prefs.wheel_zoom = zoom;
-                    }
-                    Action::Clip(clip) => self.controls.prefs.clip = clip,
                     _ => return Ok(()),
                 }
                 if previous != self.controls {
@@ -2466,6 +2471,14 @@ impl Component for Viewer {
         }
 
         let move_sender = ctx.sender();
+        let press_sender = ctx.sender();
+        let release_sender = ctx.sender();
+        let canvas_menu = self
+            .overflow
+            .as_ref()
+            .map(|m| Rc::downgrade(&m.canvas_menu));
+        let on_press = self.right_wheel_zoom.clone();
+        let on_release = self.right_wheel_zoom.clone();
         let sampler = self
             .tools
             .sampler(loaded && self.inspector_visible() && self.tab != 0, ctx);
@@ -2485,12 +2498,14 @@ impl Component for Viewer {
             .automation_name(tr!(ViewerArea))
             .content(Grid::new().children(surface))
             .capture_pointer_on_press(true)
-            .on_pointer_pressed(ctx.callback(|p: PointerEventInfo| {
-                Message::Drag(if p.is_left_button_pressed {
+            .on_pointer_pressed(RoutedCallback::new(move |p: PointerEventInfo| {
+                on_press.store(false, Ordering::Relaxed);
+                _ = press_sender.send(Message::Drag(if p.is_left_button_pressed {
                     Contact::Down(p.pointer_id, (p.x, p.y))
                 } else {
                     Contact::Cancel
-                })
+                }));
+                false
             }))
             .on_pointer_moved(move |p: PointerEventInfo| {
                 if p.is_left_button_pressed {
@@ -2500,9 +2515,15 @@ impl Component for Viewer {
                     sample(p.x, p.y);
                 }
             })
-            .on_pointer_released(
-                ctx.callback(|p: PointerEventInfo| Message::Drag(Contact::Up(p.pointer_id))),
-            )
+            .on_pointer_released(RoutedCallback::new(move |p: PointerEventInfo| {
+                if on_release.swap(false, Ordering::Relaxed)
+                    && let Some(menu) = canvas_menu.as_ref().and_then(|m| m.upgrade())
+                {
+                    menu.suspend();
+                }
+                _ = release_sender.send(Message::Drag(Contact::Up(p.pointer_id)));
+                false
+            }))
             .on_pointer_canceled(ctx.callback(|()| Message::Drag(Contact::Cancel)))
             .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(Contact::Cancel)))
             .on_double_tapped(action(Action::Scale(Zoom::Fit)));

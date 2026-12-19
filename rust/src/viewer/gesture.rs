@@ -97,10 +97,11 @@ pub(super) enum TouchpadAction {
     Pinch(i32),
     Pan(f64, f64),
     MouseWheel,
+    RightWheelZoom(i32),
 }
 
 /// Classify a wheel event when precision touchpad gestures are enabled or disabled.
-/// - Physical mouse wheel (including Ctrl+Wheel) always falls through to `MouseWheel`.
+/// - A held right button zooms independently of the mouse wheel preference.
 /// - Precision touchpad pinch (`ctrl == true`) is gated by `pinch_enabled`.
 /// - Precision touchpad 2-finger scroll pans the image when zoomed (`zoom > 1.0`) and
 ///   `pinch_enabled` is true; otherwise vertical scroll falls through to normal wheel behavior.
@@ -135,6 +136,9 @@ pub(super) fn classify_wheel(
     }
     if event.horizontal {
         return TouchpadAction::Ignore;
+    }
+    if event.right_zoom() {
+        return TouchpadAction::RightWheelZoom(event.delta);
     }
     TouchpadAction::MouseWheel
 }
@@ -267,6 +271,50 @@ mod tests {
     }
 
     #[test]
+    fn right_wheel_zooms_without_reclassifying_touchpad_or_tilt() {
+        use crate::wheel::WheelEvent;
+        let wheel = WheelEvent {
+            delta: -30,
+            horizontal: false,
+            ctrl: false,
+            right_pressed: true,
+            touchpad: false,
+            position: Default::default(),
+        };
+        for pinch in [false, true] {
+            assert_eq!(
+                classify_wheel(wheel, pinch, false),
+                TouchpadAction::RightWheelZoom(-30)
+            );
+            let up = WheelEvent {
+                delta: 120,
+                ctrl: true,
+                ..wheel
+            };
+            assert_eq!(
+                classify_wheel(up, pinch, true),
+                TouchpadAction::RightWheelZoom(120)
+            );
+        }
+        for ignored in [
+            WheelEvent {
+                horizontal: true,
+                ..wheel
+            },
+            WheelEvent { delta: 0, ..wheel },
+        ] {
+            assert_eq!(classify_wheel(ignored, true, true), TouchpadAction::Ignore);
+        }
+        let pad = WheelEvent {
+            touchpad: true,
+            ctrl: true,
+            ..wheel
+        };
+        assert_eq!(classify_wheel(pad, true, true), TouchpadAction::Pinch(-30));
+        assert_eq!(classify_wheel(pad, false, true), TouchpadAction::Ignore);
+    }
+
+    #[test]
     fn touchpad_pinch_and_two_finger_pan_respect_setting_without_breaking_mouse() {
         use crate::wheel::WheelEvent;
         let pt = windows::Foundation::Point { X: 100., Y: 100. };
@@ -275,6 +323,7 @@ mod tests {
             horizontal: false,
             ctrl: true,
             touchpad: true,
+            right_pressed: false,
             position: pt,
         };
         assert_eq!(
@@ -288,6 +337,7 @@ mod tests {
             horizontal: false,
             ctrl: true,
             touchpad: false,
+            right_pressed: false,
             position: pt,
         };
         assert_eq!(
@@ -300,6 +350,7 @@ mod tests {
             horizontal: true,
             ctrl: false,
             touchpad: true,
+            right_pressed: false,
             position: pt,
         };
         assert_eq!(

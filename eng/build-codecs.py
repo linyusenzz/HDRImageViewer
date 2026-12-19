@@ -184,7 +184,7 @@ def main():
                     raise RuntimeError(f"Unresolved dependency: {source.name} -> {dependency}")
 
     copy_closure(["cjxl.exe", "djxl.exe", "jxlinfo.exe", "avifenc.exe", "avifdec.exe",
-                  "heif-enc.exe", "heif-dec.exe", "libheif.dll", "ultrahdr_app.exe"], tools)
+                  "heif-enc.exe", "heif-dec.exe", "libheif.dll", "ultrahdr_app.exe", "libuhdr.dll"], tools)
     copy_closure(["HdrImageViewer.Native.dll"], native)
     shutil.copytree(prefix / "share/licenses", tools / "licenses")
     for name in (ultra_source.name, "openexr-3.5.1", heif_source.name):

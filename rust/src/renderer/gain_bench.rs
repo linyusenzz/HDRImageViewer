@@ -63,7 +63,7 @@ fn gain_stage_timings() {
         let base = Uploader::plane_data(&pair.base, false).unwrap();
         let map = Uploader::plane_data(&pair.map, true).unwrap();
         let size = Some((base.width, base.height));
-        let mut times: [Vec<f64>; 6] = Default::default();
+        let mut times: [Vec<f64>; 8] = Default::default();
         for r in 0..65 {
             let t0 = Instant::now();
             let mut primary = base.samples(size).unwrap();
@@ -82,21 +82,42 @@ fn gain_stage_timings() {
             renderer.select(texture);
             let t6 = Instant::now();
             renderer.flush();
+            let t7 = Instant::now();
+            black_box(base.has_transparency());
+            let t8 = Instant::now();
+            let mut commands = None;
+            // SAFETY: the same validated planes are kept alive for both calls.
+            let mut submit = |p: PixelPlane<'_>| unsafe {
+                uploader
+                    .upload(p.width, p.height, p.encoding, &p.data(), &mut commands)
+                    .unwrap()
+            };
+            let textures = [submit(base), submit(map)];
+            if let Some(context) = commands {
+                unsafe {
+                    let list = created(|out| context.FinishCommandList(false, Some(out))).unwrap();
+                    renderer.context.ExecuteCommandList(&list, true);
+                }
+            }
+            let t9 = Instant::now();
+            drop(textures);
+            renderer.flush();
             if r >= 4 {
-                for (samples, t) in times
-                    .iter_mut()
-                    .zip([t0, t1, t2, t3, t4, t5, t6].windows(2))
-                {
+                for (samples, t) in times.iter_mut().zip(
+                    [t0, t1, t2, t3, t4, t5, t6]
+                        .windows(2)
+                        .chain([t7, t8, t9].windows(2)),
+                ) {
                     samples.push((t[1] - t[0]).as_secs_f64() * 1e6);
                 }
             }
         }
-        let [capture, curves, stats, thumb, bare, all] = times.map(|mut v| {
+        let [capture, curves, stats, thumb, bare, all, alpha, driver] = times.map(|mut v| {
             v.sort_unstable_by(f64::total_cmp);
             v[v.len() / 2]
         });
         println!(
-            "{} us: capture {capture:.1}, curves {curves:.1}, stats {stats:.1}, thumbnail {thumb:.1}, without thumbnail {bare:.1}, all {all:.1}",
+            "{} us: capture {capture:.1}, curves {curves:.1}, stats {stats:.1}, thumbnail {thumb:.1}, without thumbnail {bare:.1}, all {all:.1}, alpha scan {alpha:.1}, D3D {driver:.1}",
             path.file_name().unwrap().to_string_lossy()
         );
     }

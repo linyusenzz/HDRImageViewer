@@ -310,6 +310,7 @@ pub struct ElementFlyoutVtbl {
     base: IInspectable_Vtbl,
     before_context_flyout: [usize; 39],
     context_flyout: Get<Ptr>,
+    set_context_flyout: unsafe extern "system" fn(Ptr, Ptr) -> HRESULT,
 }
 
 imp::define_winrt_interface!(
@@ -431,7 +432,45 @@ pub fn cursor_in_title_bar(window: isize) -> bool {
     }
 }
 
+// The element owns its pointer handlers. Those handlers must only hold a
+// weak reference back to the menu so dropping the window breaks the chain.
+#[derive(Default)]
+pub struct CanvasMenu {
+    owner: std::cell::RefCell<Option<ElementFlyout>>,
+    detached: std::cell::Cell<Option<IInspectable>>,
+}
+
+impl CanvasMenu {
+    // WinUI opens ContextFlyout after PointerReleased even if the release
+    // itself is handled. Temporarily detach it for this dispatch only.
+    pub fn suspend(&self) {
+        let Some(el) = self.owner.borrow().clone() else {
+            return;
+        };
+        // SAFETY: UIElement slots 39/40 get and set the same FlyoutBase.
+        unsafe {
+            if let Ok(flyout) = read::<IInspectable>(&el, el.vtable().context_flyout)
+                && (el.vtable().set_context_flyout)(el.as_raw(), std::ptr::null_mut()).is_ok()
+            {
+                self.detached.set(Some(flyout));
+            }
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Some(flyout) = self.detached.take()
+            && let Some(el) = self.owner.borrow().clone()
+        {
+            // SAFETY: Return the exact interface obtained by suspend().
+            unsafe {
+                let _ = (el.vtable().set_context_flyout)(el.as_raw(), flyout.as_raw());
+            }
+        }
+    }
+}
+
 pub struct Subscription {
+    pub canvas_menu: std::rc::Rc<CanvasMenu>,
     window: isize,
     _listener: EventRevoker,
     root: Arc<OnceLock<AgileReference<Root>>>,
@@ -463,6 +502,7 @@ pub fn subscribe(window: isize, ready: impl Fn() + Send + Sync + 'static) -> Res
     unsafe { (manager.vtable().add)(manager.as_raw(), listener.as_raw(), &mut token).ok()? };
     let remove = manager.vtable().remove;
     Ok(Subscription {
+        canvas_menu: Default::default(),
         window,
         _listener: EventRevoker::new(manager, token, remove),
         root,
@@ -747,6 +787,7 @@ impl Subscription {
             if let Ok(el) = node.cast::<ElementFlyout>() {
                 let raw = unsafe { read::<IInspectable>(&el, el.vtable().context_flyout) };
                 if let Ok(candidate) = raw.and_then(|v| v.cast::<MenuFlyout>()) {
+                    self.canvas_menu.owner.replace(Some(el));
                     flyout = Some(candidate);
                     return true;
                 }

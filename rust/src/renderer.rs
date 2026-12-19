@@ -215,6 +215,26 @@ impl Texture {
     }
 
     pub fn format_name(&self, extension: &str) -> String {
+        use crate::decode::Origin;
+        if self.has_gain() {
+            match self.origin {
+                Origin::Wic {
+                    jpeg: Some(meta), ..
+                } => {
+                    return if self.apple() {
+                        "Apple HDRGainMap JPEG"
+                    } else if meta.iso && !meta.adobe {
+                        "ISO 21496-1 JPEG gain map"
+                    } else {
+                        "Ultra HDR JPEG gain map"
+                    }
+                    .to_owned();
+                }
+                Origin::Heif { .. } => return format!("{extension} HDR gain map"),
+                Origin::Jxl { .. } => return "JPEG XL gain map".into(),
+                _ => {}
+            }
+        }
         let suffix = match self.encoding {
             _ if self.has_gain() => tr!(GainSuffix),
             Encoding::Unorm { transfer: 3., .. } => " PQ",
@@ -226,7 +246,7 @@ impl Texture {
 
     pub fn info(&self) -> String {
         let format = if self.gain.is_some() {
-            tr!(HdrPreviewModeGainMap).into()
+            tr!(GainMapName).into()
         } else {
             match self.encoding {
                 Encoding::ScRgb => tr!(LinearScRgb).into(),
@@ -256,7 +276,7 @@ impl Texture {
                 if gain.meta.apple {
                     tr!(AppleGain)
                 } else {
-                    tr!(HdrPreviewModeGainMap)
+                    tr!(GainMapName)
                 },
             )
         } else {
@@ -977,15 +997,14 @@ impl Uploader {
         let plane = Self::plane_data(image, raw)?;
         let (width, height, encoding) = (plane.width, plane.height, plane.encoding);
         let filmstrip = self.controls.prefs.filmstrip && gain_grid.is_none();
+        // libheif synthesizes opaque RGBA for sources without alpha. Keep
+        // checking actual coverage when the stream does have an alpha plane.
+        let check_alpha = !raw && !matches!(&image.pixels, Pixels::Heif(p) if !p.has_alpha);
         let sample = move || {
             (
                 plane.samples(gain_grid),
                 filmstrip.then(|| thumbnail::Preview::from_plane(plane, None)),
-                if !raw {
-                    plane.has_transparency()
-                } else {
-                    false
-                },
+                check_alpha && plane.has_transparency(),
             )
         };
         // SAFETY: the image and its validated rows live through the last
@@ -997,10 +1016,11 @@ impl Uploader {
                 self.upload(width, height, encoding, &plane.data(), deferred)
             }
         };
-        // Overlap the sparse CPU reads with the driver copying a large
-        // plane. Keep tiny images and paired gain maps on the serial path.
+        // On large primaries the coverage scan alone can take several ms.
+        // Overlap it with the driver's copy, including for gain-map JPEGs.
+        // Never start another job for an auxiliary plane.
         let (result, sampled) =
-            if gain_grid.is_none() && encoding.hdr() && plane.bytes.len() >= 8 * 1024 * 1024 {
+            if !raw && (encoding.hdr() || check_alpha) && plane.bytes.len() >= 8 * 1024 * 1024 {
                 std::thread::scope(|scope| {
                     let worker = std::thread::Builder::new().spawn_scoped(scope, sample);
                     let result = upload();
@@ -2019,7 +2039,53 @@ mod tests {
         let actual = first_pixel(&renderer).unwrap().map(half);
         let mid = ((128.0f32 / 255.0 + 0.099) / 1.099).powf(1.0 / 0.45);
         for (v, expected) in actual.iter().zip([4.0, 1.0, 1.0 + 3.0 * mid]) {
-            assert!((v - expected).abs() < 0.01, "{actual:?}");
+            assert!((v - expected * (203. / 80.)).abs() < 0.01, "{actual:?}");
+        }
+    }
+
+    #[test]
+    fn apple_auto_white_matches_manual_203_across_displays() {
+        let pixel = |v| Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba8(vec![v, v, v, 255]),
+        };
+        // Zero gain isolates the reference white from display headroom.
+        let image = crate::gain::Pair::combine(pixel(255), pixel(0), crate::apple::metadata(4.));
+        let mut r = reference_renderer(1, 1);
+        r.load(&image).unwrap();
+        for white in [1., 2., 4.] {
+            r.controls.display = crate::display::Display {
+                white,
+                peak: 50.,
+                ..test_display()
+            };
+            for mode in [Mode::Adaptive, Mode::Alternate] {
+                r.controls.prefs.mode = mode;
+                let auto = first_pixel(&r).unwrap();
+                for (manual, expected) in [(Some(203.), 203.), (Some(320.), 320.), (None, 203.)] {
+                    r.controls.white_nits = manual;
+                    let pixel = first_pixel(&r).unwrap();
+                    if expected == 203. {
+                        assert_eq!(pixel, auto);
+                    }
+                    // The preview includes output dithering and FP16 rounding.
+                    let nits = half(pixel[0]) * 80.;
+                    assert!(
+                        (nits - expected).abs() < 0.5,
+                        "{mode:?} {white} {manual:?}: {nits}"
+                    );
+                    if mode == Mode::Adaptive {
+                        let c = r
+                            .source_texture()
+                            .unwrap()
+                            .constants(r.controls, [1., 1., 0., 0.]);
+                        assert!((c.tone_map[0][3] * 80. - expected).abs() < 0.3);
+                    }
+                }
+            }
+            r.controls.prefs.mode = Mode::Sdr;
+            assert!((red(&r) - white).abs() < 0.01);
         }
     }
 
@@ -2299,6 +2365,20 @@ mod tests {
     }
 
     #[test]
+    fn fit_matches_release_with_full_resolution_source_at_half_pixel_edges() {
+        // The release's bounded decode can change aspect ratio. Compare with
+        // the original dimensions after loading at 100% and returning to fit.
+        let [w, _, _, _] = fit_rect((1370, 990), (1370., 990.), (1609, 2145));
+        assert_eq!(w, 743. / 1370.);
+        for (height, expected) in [(966, 724), (978, 734), (990, 742), (1014, 760)] {
+            let [w, h, _, _] = fit_rect((1370, height), (1370., height as f64), (3024, 4032));
+            assert_eq!((w, h), (expected as f32 / 1370., 1.));
+            let [w, h, _, _] = fit_rect((height, 1370), (height as f64, 1370.), (4032, 3024));
+            assert_eq!((w, h), (1., expected as f32 / 1370.));
+        }
+    }
+
+    #[test]
     fn comparison_uses_only_the_visible_image_for_fit_and_pan() {
         // orientation-6.jpg at 31% must retain all 170 SDR columns when
         // the same portrait image is centered on a wider canvas.
@@ -2513,6 +2593,30 @@ mod tests {
                 "side {side}: got {} expected {expected} (gamma-space darkening if ~1.09)",
                 center[0]
             );
+        }
+    }
+
+    #[test]
+    fn parallel_gain_upload_finds_alpha_outside_the_metering_grid() {
+        let mut renderer = reference_renderer(16, 8);
+        let mut pixels = vec![255; 2048 * 1024 * 4];
+        *pixels.last_mut().unwrap() = 254;
+        let base = Image {
+            width: 2048,
+            height: 1024,
+            pixels: Pixels::Rgba8(pixels),
+        };
+        let map = Image {
+            width: 1,
+            height: 1,
+            pixels: Pixels::Rgba8(vec![0, 0, 0, 255]),
+        };
+        let pair = crate::gain::Pair::combine(base, map, crate::apple::metadata(2.));
+        for filmstrip in [true, false] {
+            renderer.controls.prefs.filmstrip = filmstrip;
+            renderer.load(&pair).unwrap();
+            assert!(renderer.source_texture().unwrap().has_transparency());
+            assert_eq!(renderer.thumbnail().is_some(), filmstrip);
         }
     }
 

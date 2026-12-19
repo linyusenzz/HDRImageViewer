@@ -181,6 +181,9 @@ impl Metadata {
 /// Marker evidence is independent of whether the secondary image decoded.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Jpeg {
+    // False also covers a truncated or unrecognized header. Only a complete
+    // primary header without EXIF can rule out an orientation tag.
+    pub no_exif: bool,
     pub icc: bool,
     pub iso: bool,
     pub adobe: bool,
@@ -190,6 +193,7 @@ pub struct Jpeg {
 
 #[derive(Default)]
 struct Header {
+    possible_exif: bool,
     icc: bool,
     adobe: bool,
     iso_marker: bool,
@@ -241,9 +245,14 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
                 return Some(h);
             }
             0xe1 if data.starts_with(b"Exif\0\0") => {
+                h.possible_exif = true;
                 h.ratio = h.ratio.or_else(|| apple::maker(&data));
             }
             0xe1 => {
+                // An unknown APP1 may be accepted as EXIF by WIC. Only
+                // exclude the standard XMP packets from orientation queries.
+                h.possible_exif |= !data.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
+                    && !data.starts_with(b"http://ns.adobe.com/xmp/extension/\0");
                 if data.windows(12).any(|s| s == b"hdr-gain-map") {
                     h.marked = true;
                     h.adobe = true;
@@ -348,6 +357,7 @@ fn jpeg_layout(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Met
     const MAX: u64 = 128 * 1024 * 1024;
     let base = header(&mut file, None)?;
     *markers = Jpeg {
+        no_exif: !base.possible_exif,
         icc: base.icc,
         iso: base.iso_marker,
         adobe: base.adobe,
@@ -521,6 +531,26 @@ mod tests {
         scan_end(&mut bytes).unwrap();
         assert_eq!(bytes, &[0xff, 0xd8]);
         assert!(scan_end(&mut &data[..13]).is_none());
+    }
+
+    #[test]
+    fn jpeg_orientation_query_is_skipped_only_for_known_headers_without_exif() {
+        let can_skip = |packet: &[u8], complete: bool| {
+            let mut bytes = vec![0xff, 0xd8, 0xff, 0xe1];
+            bytes.extend(((packet.len() + 2) as u16).to_be_bytes());
+            bytes.extend(packet);
+            if complete {
+                bytes.extend([0xff, 0xda, 0, 2, 1, 0xff, 0xd9]);
+            }
+            let mut markers = Jpeg::default();
+            assert!(jpeg_pair(std::io::Cursor::new(bytes), &mut markers).is_none());
+            markers.no_exif
+        };
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x/>";
+        assert!(can_skip(xmp, true));
+        assert!(!can_skip(xmp, false));
+        assert!(!can_skip(b"Exif\0\0II", true));
+        assert!(!can_skip(b"unknown", true));
     }
 
     #[test]

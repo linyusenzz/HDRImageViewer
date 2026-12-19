@@ -79,7 +79,7 @@ try {
     Assert-ViewerText 'SideNextImageButton' -Absent
     Assert-ViewerText 'SidePreviousImageButton' -Absent
     Invoke-ViewerInput scroll '图片查看区' --wheel 1
-    Assert-ViewerText '·   增益图'
+    Assert-ViewerText '·   Gain Map'
     Assert-ViewerText 'SideNextImageButton'
     Invoke-ViewerInput scroll '图片查看区' --wheel -1
     Assert-ViewerText '16 bit · PQ'
@@ -246,8 +246,16 @@ try {
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x1b'
     Assert-ViewerText '全屏 (F11)'
     Invoke-ViewerInput invoke InspectorDetailsTab
-    Assert-ViewerText '峰值亮度来源'
-    Invoke-ViewerInput invoke '滚轮缩放'
+    Assert-ViewerText 'HDR Headroom 来源'
+    Assert-ViewerText 'DisplaySettingsExpander' -Absent
+    Assert-ViewerText 'DisplayGamutClipToggle' -Absent
+    Assert-ViewerText 'DisplayMouseWheelToggle' -Absent
+    Invoke-ViewerInput invoke MoreButton
+    Invoke-ViewerInput invoke SettingsNavigationItem --type Button
+    Assert-ViewerText '按住鼠标右键或 Ctrl'
+    Invoke-ViewerInput invoke MouseWheelBehaviorSelector
+    Invoke-ViewerInput invoke '放大缩小' --type ListItem
+    Invoke-ViewerInput invoke SettingsBackButton
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
     Assert-ViewerText '缩放: 100%'
     Invoke-ViewerInput touch '图片查看区' --gesture stretch --distance 180 --duration-ms 450
@@ -258,7 +266,7 @@ try {
     Assert-ViewerText '缩放: 100%'
     Invoke-ViewerInput scroll '图片查看区' --wheel 1
     Assert-ViewerText '缩放: 106%'
-    Invoke-ViewerInput scroll '峰值亮度来源' --wheel -1
+    Invoke-ViewerInput scroll 'HDR Headroom 来源' --wheel -1
     Start-Sleep -Milliseconds 350
     Assert-ViewerText '缩放: 106%'
     Invoke-ViewerInput set-value ZoomSlider 325
@@ -287,10 +295,12 @@ try {
     Assert-ViewerText '缩放: 325%'
     Invoke-ViewerInput touch '图片查看区' --gesture stretch --distance 180 --duration-ms 450
     Assert-ViewerText '缩放: 325%'
-    Invoke-ViewerInput invoke '切换 HDR 模式'
-    Assert-ViewerText '峰值亮度来源' -Absent
-    Invoke-ViewerInput invoke '切换 HDR 模式'
-    Assert-ViewerText '完整 HDR'
+    # Use the physical G key. Sending the uppercase character adds Shift.
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x47'
+    Assert-ViewerText 'HDR 显示模式 · SDR'
+    Assert-ViewerText 'HDR Headroom 来源' -Absent
+    Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x47'
+    Assert-ViewerText 'Alternate Image'
     Close-TestViewer
     # Explicit lists retain the chosen order even when a file disappears.
     Copy-Item -LiteralPath $gain -Destination $broken -Force
@@ -316,10 +326,11 @@ try {
     Assert-ViewerText '复制为路径' -Absent
     Invoke-ViewerInput invoke FilmstripItem2
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
-    Assert-ViewerText '完整 HDR'
+    Assert-ViewerText 'Alternate Image'
     Assert-ViewerText '关闭信息面板'
-    Invoke-ViewerInput invoke '切换增益图模式'
-    Assert-ViewerText '自适应 HDR'
+    Invoke-ViewerInput invoke HdrPreviewModeSelector
+    Invoke-ViewerInput invoke 'Adaptive' --type ListItem
+    Assert-ViewerText 'Adaptive'
     # Repeat on a gain map after changing mode, then exercise the mouse route.
     Invoke-ViewerInput click '图片查看区'
     Start-Sleep -Milliseconds 300

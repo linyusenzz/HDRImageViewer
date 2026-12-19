@@ -197,6 +197,12 @@ pub(super) struct Pass {
 
 impl Pass {
     pub(super) fn configure(&self, c: &mut Constants, source: &Texture) {
+        if source.apple() {
+            // The export pass supplies its own Apple white via DisplayMapping.x.
+            // Never bake the preview's desktop-white compensation into a crop,
+            // batch conversion or explicit reconstruction weight.
+            c.view_mode[2] = 1.;
+        }
         if self.format.use_linear_png(source) {
             // Bypass the SDR preview exposure and roll-off as well as its EOTF.
             c.source_encoding[0] = 4.;
@@ -362,7 +368,11 @@ impl Renderer {
         };
         Some(Reconstruction {
             weight: fraction(stops, 1.),
-            white,
+            white: if meta.apple && controls.prefs.mode.uses_white() {
+                controls.reference_nits() / 80.
+            } else {
+                white
+            },
             ceiling,
         })
     }
@@ -674,14 +684,19 @@ mod tests {
         assert!(!renderer.can_keep_gain());
         assert!(renderer.jpeg_crop([0, 0, 1, 1]).is_err());
 
-        // Apple uses the desktop white only when matching the preview.
+        // Preview matching uses the same reference white as the viewer.
+        // The monitor still sets the weight and explicit exports stay independent.
         renderer
             .load(&Pair::combine(pixel(), pixel(), crate::apple::metadata(4.)))
             .unwrap();
         controls.peak_nits = Some(320.);
         let (_, value) = read(&renderer, controls, None);
-        assert!((value - 4.).abs() < 0.001, "Apple: {value}");
+        assert!((value - 2. * 203. / 80.).abs() < 0.001, "Apple: {value}");
+        controls.white_nits = Some(160.);
+        assert!((read(&renderer, controls, None).1 - 4.).abs() < 0.001);
         assert!((read(&renderer, controls, Some(50.)).1 - 2.).abs() < 0.001);
+        let full = renderer.output_region(None, t).unwrap();
+        assert!((f32::from_le_bytes(full.pixels[..4].try_into().unwrap()) - 4.).abs() < 0.001);
     }
 
     #[test]

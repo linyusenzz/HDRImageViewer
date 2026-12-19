@@ -44,8 +44,10 @@ fn format_video_hdr(format: &str, brands: &[String], signal: &str, hdr_signal: b
     parts.join(" · ")
 }
 
-fn white_restore_nits(saved: Option<f32>, reference: f32) -> f32 {
-    saved.unwrap_or(reference).clamp(80., 600.)
+fn white_restore_nits(saved: Option<f32>) -> f32 {
+    saved
+        .unwrap_or(Controls::DEFAULT_REFERENCE_NITS)
+        .clamp(80., 600.)
 }
 
 fn mode_option_count(loaded: bool, hdr: bool, has_gain: bool) -> usize {
@@ -335,7 +337,6 @@ impl Viewer {
 
     fn details(&self, ctx: &ViewContext<Self>) -> Vec<View> {
         let c = self.controls;
-        let screen = c.display;
         let mode = self.mode();
         let loaded = self.current.is_some();
         let kind = if !loaded {
@@ -490,27 +491,18 @@ impl Viewer {
                     ))
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .items_source(
-                        [
-                            tr!(HdrPreviewModeSdr),
-                            tr!(HdrPreviewModeAdaptive),
-                            tr!(HdrPreviewModeAlternate),
-                            tr!(HdrPreviewModeGainMap),
-                        ]
-                        .into_iter()
-                        .take(mode_option_count(
-                            loaded,
-                            self.hdr,
-                            self.has_gain,
-                        )),
+                        Mode::ALL
+                            .into_iter()
+                            .map(Mode::label)
+                            .take(mode_option_count(loaded, self.hdr, self.has_gain)),
                     )
                     .selected_index(mode as usize)
                     .on_selection_changed(ctx.callback(|i| Message::Action(Action::Mode(i)))),
             ),
         )];
         if loaded && mode.uses_white() {
-            let reference = c.reference(self.apple);
-            let restore = white_restore_nits(c.white_saved, reference);
-            let nits = c.white_nits.unwrap_or(reference);
+            let restore = white_restore_nits(c.white_saved);
+            let nits = c.reference_nits();
             let value = if c.white_nits.is_some() {
                 format!("{nits:.0} nits")
             } else {
@@ -581,11 +573,7 @@ impl Viewer {
                     FocusKind::Adjust,
                     ComboBox::new()
                         .automation_id("HdrHeadroomModeSelector")
-                        .automation_name(if loaded {
-                            tr!(PeakSource)
-                        } else {
-                            tr!(InspectorHeadroomSource)
-                        })
+                        .automation_name(tr!(InspectorHeadroomSource))
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .items_source([
                             tr!(HdrHeadroomSystemAuto),
@@ -656,91 +644,9 @@ impl Viewer {
         details.push(group(
             tr!(InspectorSectionDisplayMode_Header),
             "DisplayModeExpander",
-            std::mem::take(&mut items),
-        ));
-        details.push(self.diagnostics(ctx));
-        if loaded && self.hdr {
-            let label = if self.has_gain {
-                tr!(ToggleGain)
-            } else {
-                tr!(ToggleHdr)
-            };
-            items.push(
-                Button::new()
-                    .content(tr!(ModeShortcut))
-                    .automation_name(label)
-                    .on_click(ctx.callback(|()| Message::Action(Action::GainMode)))
-                    .into(),
-            );
-        }
-        items.push(
-            ToggleSwitch::new()
-                .header(tr!(SettingsColorGamutMappingModeSelector_Header))
-                .automation_name(tr!(GamutClip))
-                .is_on(c.prefs.clip)
-                .off_content(tr!(WideGamut))
-                .on_content(tr!(ClipNegative))
-                .on_toggled(ctx.callback(|clip| Message::Action(Action::Clip(clip))))
-                .into(),
-        );
-        let output = if !self.display_known {
-            tr!(WorkspaceGainMapNotProbed)
-        } else if screen.hdr {
-            tr!(HdrOn)
-        } else {
-            "SDR"
-        };
-        let nits = |v: f32| {
-            if v > 0. {
-                format!("{:.0} {}", v * 80., tr!(Nits))
-            } else {
-                tr!(UnknownDisplay).into()
-            }
-        };
-        let mut facts = vec![
-            View::from(row(tr!(Monitor), output.into())),
-            row(tr!(SdrWhite), nits(screen.white)).into(),
-        ];
-        if screen.hdr {
-            let mut peak = nits(screen.peak);
-            if screen.edid_peak {
-                peak.push_str(" (EDID)");
-            }
-            facts.push(row(tr!(HistogramPeakLuminance_Text), peak).into());
-            facts.push(row(tr!(Sustained), nits(screen.sustained)).into());
-        }
-        facts.push(
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .content(tr!(DetectDisplay))
-                .automation_name(tr!(DetectDisplay))
-                .on_click(ctx.callback(|()| Message::Action(Action::Refresh)))
-                .into(),
-        );
-        items.push(
-            Border::new()
-                .corner_radius(8.)
-                .background(self.ink(16))
-                .padding(14.)
-                .content(StackPanel::new().spacing(9.).children(facts))
-                .into(),
-        );
-        items.push(
-            ToggleSwitch::new()
-                .header(tr!(SettingsMouseWheelBehaviorSelector_Header))
-                .automation_name(tr!(WheelZoom))
-                .is_enabled(self.wheel.is_some())
-                .is_on(c.prefs.wheel_zoom)
-                .off_content(tr!(TurnPage))
-                .on_content(tr!(ViewerZoom))
-                .on_toggled(ctx.callback(|zoom| Message::Action(Action::WheelZoom(zoom))))
-                .into(),
-        );
-        details.push(group(
-            tr!(DisplaySettings),
-            "DisplaySettingsExpander",
             items,
         ));
+        details.push(self.diagnostics(ctx));
         details
     }
 }
@@ -770,10 +676,10 @@ mod tests {
 
     #[test]
     fn white_override_restores_saved_value_before_reference() {
-        assert_eq!(white_restore_nits(Some(350.), 203.), 350.);
-        assert_eq!(white_restore_nits(None, 203.), 203.);
-        assert_eq!(white_restore_nits(None, 40.), 80.);
-        assert_eq!(white_restore_nits(Some(900.), 203.), 600.);
+        assert_eq!(white_restore_nits(Some(350.)), 350.);
+        assert_eq!(white_restore_nits(None), 203.);
+        assert_eq!(white_restore_nits(Some(40.)), 80.);
+        assert_eq!(white_restore_nits(Some(900.)), 600.);
     }
 
     #[test]

@@ -140,7 +140,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $Integration 'codecs\ultrahdr-Rgb.jpg') -Destination $source
     $hash = (Get-FileHash -LiteralPath $source).Hash
     Start-TestViewer $source
-    Assert-ViewerText 'JPG 增益图'
+    Assert-ViewerText 'Ultra HDR JPEG gain map'
     Invoke-ViewerInput invoke SingleLayerHdrSaveAsButton
     Assert-ViewerText 'ExportModeSelector'
     Invoke-ViewerInput invoke ExportModeSelector

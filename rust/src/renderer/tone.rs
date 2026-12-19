@@ -35,11 +35,16 @@ pub(super) fn configure(c: &mut Constants, texture: &Texture, controls: Controls
         _ if manual => 0.,
         _ => display.peak,
     };
-    let reference = controls.reference(texture.apple());
+    // CalculateGainMapSceneScale in the shared shader multiplies Apple maps
+    // by desktop white. Compensate in exposure so auto and manual 203 match
+    // without changing the monitor white used for SDR and display headroom.
+    let shader_white_nits = if texture.apple() {
+        white.max(1.) * 80.
+    } else {
+        Controls::DEFAULT_REFERENCE_NITS
+    };
     let exposure = if mode.uses_white() {
-        controls
-            .white_nits
-            .map_or(1., |n| n.clamp(80., 600.) / reference)
+        controls.reference_nits() / shader_white_nits
     } else {
         1.
     };
@@ -100,7 +105,7 @@ pub(super) fn configure(c: &mut Constants, texture: &Texture, controls: Controls
         (diffuse * exposure).max(1.)
     };
     let scale = if gain.is_some() {
-        reference / 80. * exposure
+        shader_white_nits / 80. * exposure
     } else if sdr {
         white / diffuse
     } else {

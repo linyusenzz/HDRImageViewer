@@ -82,6 +82,7 @@ crate::native::native_api! {
     heif_image_handle_release(Handle);
     heif_image_handle_get_width(Handle) -> i32;
     heif_image_handle_get_height(Handle) -> i32;
+    heif_image_handle_has_alpha_channel(Handle) -> i32;
     heif_image_handle_get_luma_bits_per_pixel(Handle) -> i32;
     heif_image_handle_get_nclx_color_profile(Handle, *mut *mut Nclx) -> Error;
     heif_image_handle_get_raw_color_profile_size(Handle) -> usize;
@@ -129,6 +130,7 @@ pub struct Plane {
     height: u32,
     stride: u32,
     pub bits: u32,
+    pub has_alpha: bool,
     nclx: Option<[i32; 4]>,
     icc: bool,
     pub pq: bool,
@@ -748,6 +750,9 @@ fn decode_plane(
         let resolved = profile::resolve(api, &handle, nclx, from_handle);
         let plane = Plane {
             _image: image,
+            // Requesting interleaved RGBA also produces an alpha byte for
+            // opaque photos. Ask about the source before moving its handle.
+            has_alpha: (api.heif_image_handle_has_alpha_channel)(handle.0) != 0,
             handle,
             input: input.clone(),
             // Never label libheif's inferred stream defaults as a box
@@ -807,7 +812,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&status.stderr)
         );
-        assert!(matches!(decode(&avif).unwrap().pixels, Pixels::Heif(_)));
+        assert!(matches!(decode(&avif).unwrap().pixels, Pixels::Heif(p) if p.has_alpha));
         // Reuse a real auxiliary monochrome codestream, with an Apple auxC
         // type and zero subtype bytes. Keep all box extents/offsets intact.
         let mut bytes = fs::read(&avif).unwrap();
@@ -820,6 +825,7 @@ mod tests {
             panic!("Apple auxiliary missing")
         };
         assert!(pair.meta.apple);
+        assert!(matches!(&pair.base.pixels, Pixels::Heif(p) if !p.has_alpha));
         assert_eq!(pair.meta.headroom, [0.0, 2.0]);
         assert_eq!(pair.map.width, pair.base.width);
         // This test uses libheif's file reader. Releasing both native planes
