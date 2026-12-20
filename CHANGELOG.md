@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1.0 - 2026-12-19
+
+- Refined the Rust title bar layout so command spacing and the drag region remain consistent across window sizes.
+- Improved title-bar dragging and settings navigation, including the active inspector command background and keyboard interaction.
+- Fixed side-navigation auto-hide interaction so the arrows reveal and remain usable without stealing clicks from the image surface.
+
 ## 2.0.0.0 - 2026-12-19
 
 - Rewrote the Windows x64 viewer in Rust with Windows Reactor, WinUI 3 and Direct3D 11. The portable app no longer requires the .NET Desktop Runtime.
