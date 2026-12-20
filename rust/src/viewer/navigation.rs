@@ -26,6 +26,7 @@ pub(super) struct Navigation {
     pub focused: bool,
     fading: bool,
     keyboard: bool,
+    pressed: Rc<Cell<bool>>,
     timer: Option<ComponentTimer>,
     pointer: Rc<Cell<Option<(f64, f64)>>>,
     last_move: Rc<Cell<Option<Instant>>>,
@@ -71,6 +72,7 @@ impl Navigation {
         let had_neighbour = self.available.iter().any(|&v| v);
         self.available = available;
         if available == [false; 2] && !self.immersive {
+            self.pressed.set(false);
             self.visible = false;
             self.keyboard = false;
             self.fading = false;
@@ -100,7 +102,13 @@ impl Navigation {
     }
 
     pub fn expire(&mut self, ctx: &ComponentContext<Viewer>) {
-        if self.keyboard || (self.immersive && (self.hover || self.focused)) {
+        if self.pressed.get() || self.keyboard || (self.immersive && (self.hover || self.focused)) {
+            // Keep navigation visible while a mouse click is in flight. The
+            // release can arrive after the idle timer on slow or remote input.
+            // Reuse the normal idle interval instead of retrying every fade
+            // frame. This matches the desktop viewer and avoids a timer loop
+            // while a button is held down.
+            self.timer = Some(ctx.set_timeout(IDLE, Message::HideArrows));
             return;
         }
         if self.fading {
@@ -180,11 +188,29 @@ impl Navigation {
                 .border_thickness(1.)
                 .opacity(if self.visible { 1. } else { 0. })
                 .is_hit_test_visible(self.visible)
+                .capture_pointer_on_press(true)
                 .on_got_focus(ctx.callback(|e: FocusEventInfo| {
                     Message::ArrowFocus(e.state == ElementFocusState::Keyboard)
                 }))
                 .on_lost_focus(ctx.callback(|_: FocusEventInfo| Message::ArrowFocus(false)))
                 .content(button);
+            let pressed = self.pressed.clone();
+            let released = pressed.clone();
+            let canceled = pressed.clone();
+            let lost = pressed.clone();
+            holder = holder
+                .on_pointer_pressed(RoutedCallback::new(move |p: PointerEventInfo| {
+                    if p.is_left_button_pressed {
+                        pressed.set(true);
+                    }
+                    false
+                }))
+                .on_pointer_released(RoutedCallback::new(move |_: PointerEventInfo| {
+                    released.set(false);
+                    false
+                }))
+                .on_pointer_canceled(move || canceled.set(false))
+                .on_pointer_capture_lost(move || lost.set(false));
             if animate {
                 holder = holder.opacity_transition(FADE);
             }
