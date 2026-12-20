@@ -80,7 +80,6 @@ pub enum Action {
     Scale(Zoom),
     GainMode,
     Inspector,
-    InspectorChecked(bool),
     CloseInspector,
     Analysis,
     Tab(usize),
@@ -160,7 +159,7 @@ pub struct Viewer {
     renderer: Option<Renderer>,
     panel: ElementRef<SwapChainPanel>,
     canvas: ElementRef<Border>,
-    inspector_toggle: ElementRef<ToggleButton>,
+    inspector_toggle: ElementRef<Button>,
     settings_switches: pages::Switches,
     binding: Option<SurfaceBinding>,
     pending_binding: Option<SurfaceBinding>,
@@ -1727,21 +1726,12 @@ impl Viewer {
                         }
                         _ = self.canvas.request_focus();
                     }
-                    Action::Inspector
-                    | Action::InspectorChecked(_)
-                    | Action::CloseInspector
-                    | Action::Analysis
+                    Action::Inspector | Action::CloseInspector | Action::Analysis
                         if !self.chrome.fullscreen() || matches!(action, Action::Inspector) =>
                     {
                         // In fullscreen the I key can request the panel for
                         // when the viewer returns to windowed mode.
                         let show = match action {
-                            Action::InspectorChecked(checked) => {
-                                if checked == self.inspector_visible() {
-                                    return Ok(());
-                                }
-                                checked
-                            }
                             Action::CloseInspector => false,
                             Action::Analysis => true,
                             _ => !self.inspector_visible(),
@@ -1919,7 +1909,6 @@ fn crop_shortcuts_preserve_file_actions_and_control_editing_keys() {
     assert!(!FocusKind::Adjust.allows(Action::Step(1), true));
     for action in [
         Action::Inspector,
-        Action::InspectorChecked(true),
         Action::Analysis,
         Action::PlayMotion,
         Action::Filmstrip(Some(false)),

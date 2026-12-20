@@ -422,7 +422,12 @@ impl Viewer {
                 .children(content);
             if matches!(cmd.action, Action::Inspector) {
                 primary.push(
-                    ToggleButton::new()
+                    Button::new()
+                        .style(if cmd.active {
+                            ButtonStyle::Accent
+                        } else {
+                            ButtonStyle::Subtle
+                        })
                         .element_ref(&self.inspector_toggle)
                         .width(layout.widths[i])
                         .min_width(32.)
@@ -431,10 +436,7 @@ impl Viewer {
                         .automation_id(cmd.id)
                         .automation_name(cmd.name)
                         .is_enabled(cmd.enabled)
-                        .is_checked(cmd.active)
-                        .on_is_checked_changed(ctx.callback(move |v: Option<bool>| {
-                            Message::Action(Action::InspectorChecked(v.unwrap_or(!cmd.active)))
-                        }))
+                        .on_click(ctx.callback(|()| Message::Action(Action::Inspector)))
                         .tooltip(cmd.tip),
                 );
                 continue;
