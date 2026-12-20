@@ -231,24 +231,12 @@ impl Viewer {
         TitleBar::new()
             .automation_id("AppTitleBar")
             .automation_name(tr!(AppTitle))
+            .title(tr!(AppTitle))
+            .is_back_button_visible(true)
+            .is_back_button_enabled(true)
             .preferred_height(WindowTitleBarHeight::Tall)
             .height(48.)
-            .content(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .margin(Thickness::new(-8., 0., 0., 0.))
-                    .spacing(8.)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        chrome::icon("\u{e72b}", tr!(Back), "SettingsBackButton")
-                            .on_click(ctx.callback(|()| Message::Action(Action::Page(Page::Image))))
-                            .tooltip(tr!(BackShortcut)),
-                        TextBlock::new()
-                            .text(tr!(AppTitle))
-                            .font_size(12.)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )),
-            )
+            .on_back_requested(ctx.callback(|()| Message::Action(Action::Page(Page::Image))))
     }
 
     pub(super) fn page_view(&self, ctx: &ViewContext<Self>) -> View {

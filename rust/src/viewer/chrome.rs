@@ -1,7 +1,11 @@
 //! The window title, photo toolbar and immersive mode share the same
 //! breakpoints as the desktop viewer. Coordinates are in DIPs here.
 use super::*;
-use windows::Win32::{Foundation::HWND, Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    Graphics::Gdi::*,
+    UI::{Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*},
+};
 
 pub(super) const INSPECTOR_WIDTH: f64 = 352.;
 
@@ -144,7 +148,7 @@ impl TitleLayout {
     const INSET: f64 = 4.;
     const BUTTON: f64 = 48.;
     const MORE: f64 = Self::BUTTON + Self::INSET;
-    const SEPARATOR: f64 = 5.;
+    const SEPARATOR: f64 = 8.;
     const RESERVED: f64 = 278.;
     const ICON_ONLY: f64 = 68.;
 
@@ -399,12 +403,12 @@ impl Viewer {
                 continue;
             }
             if i == 3 {
+                // Preserve the original command spacing without drawing a
+                // separator line through the title-bar material.
                 primary.push(
                     Border::new()
-                        .width(1.)
+                        .width(TitleLayout::SEPARATOR)
                         .height(30.)
-                        .margin(Thickness::xy((TitleLayout::SEPARATOR - 1.) / 2., 0.))
-                        .background(self.ink(42))
                         .into(),
                 );
             }
@@ -512,8 +516,8 @@ impl Viewer {
             .and_then(|k| k.path.file_name())
             .map(|n| n.to_string_lossy())
             .unwrap_or_else(|| tr!(RustTitle).into());
+        let window = self.window;
         let name = TextBlock::new()
-            .grid_column(1)
             .text(&filename)
             .automation_id("ViewerFileName")
             .margin(Thickness::new(0., 0., 12., 0.))
@@ -521,6 +525,28 @@ impl Viewer {
             .text_alignment(TextAlignment::Center)
             .text_trimming(TextTrimming::CharacterEllipsis)
             .tooltip(&*filename);
+        let name = Border::new()
+            .grid_column(1)
+            .background(Color::argb(0, 0, 0, 0))
+            // The filename is a non-interactive title-bar area. Forward a
+            // left press to the native caption handler so the window can be
+            // moved even when the automatic drag-region calculation treats
+            // the custom title content as a hit-test surface.
+            .on_pointer_pressed(RoutedCallback::new(move |p: PointerEventInfo| {
+                if p.is_left_button_pressed {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                        _ = PostMessageW(
+                            Some(HWND(window as *mut _)),
+                            WM_NCLBUTTONDOWN,
+                            WPARAM(HTCAPTION as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                false
+            }))
+            .content(name);
         let full = self.chrome.fullscreen();
         TitleBar::new()
             .automation_id("AppTitleBar")
@@ -531,12 +557,16 @@ impl Viewer {
                 WindowTitleBarHeight::Tall
             })
             .height(if full { 0. } else { 48. })
-            // LeftHeader avoids the compact ContentPresenter margin when
-            // resizing. Keep WinUI's TitleBarLeftHeaderPaddingWidth before
-            // the commands and the release's column gap before the filename.
-            .left_header(
+            // Use the TitleBar content host, like the C# viewer. It stretches
+            // across the caption area so WinUI can recompute a real drag
+            // region around the command buttons and filename.
+            .content(
                 Grid::new()
-                    .margin(Thickness::new(14., 0., 0., 0.))
+                    // TitleBar.Content adds its own 21 DIP leading inset.
+                    // Offset that host padding so commands retain the
+                    // original C# positions while the content host supplies
+                    // the draggable caption region.
+                    .margin(Thickness::new(-2., 0., 0., 0.))
                     .width(layout.content)
                     .column_spacing(12.)
                     .columns([GridLength::Auto, GridLength::STAR])
