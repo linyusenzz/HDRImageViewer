@@ -421,23 +421,13 @@ impl Viewer {
                 .spacing(8.)
                 .children(content);
             if matches!(cmd.action, Action::Inspector) {
-                let content = Border::new()
-                    .width(layout.widths[i] + 16.)
-                    .height(TitleLayout::BUTTON)
-                    .margin(Thickness::xy(-8., 0.))
-                    .background(if cmd.active {
-                        ThemeBrush::Accent
-                    } else {
-                        ThemeBrush::SolidBackground
-                    })
-                    .content(content);
                 primary.push(
                     ToggleButton::new()
                         .element_ref(&self.inspector_toggle)
                         .width(layout.widths[i])
                         .min_width(32.)
                         .height(TitleLayout::BUTTON)
-                        .content(content)
+                        .content(content.margin(Thickness::xy(-8., 0.)))
                         .automation_id(cmd.id)
                         .automation_name(cmd.name)
                         .is_enabled(cmd.enabled)
