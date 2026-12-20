@@ -148,7 +148,7 @@ impl TitleLayout {
     const INSET: f64 = 4.;
     const BUTTON: f64 = 48.;
     const MORE: f64 = Self::BUTTON + Self::INSET;
-    const SEPARATOR: f64 = 8.;
+    const SEPARATOR: f64 = 6.;
     const RESERVED: f64 = 278.;
     const ICON_ONLY: f64 = 68.;
 
