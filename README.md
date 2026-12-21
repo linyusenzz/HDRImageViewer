@@ -4,9 +4,9 @@
 
 ## 2.0 · Rust 版
 
-本分支的 [2.0 正式版](https://github.com/linyusenzz/HDRImageViewer/releases/tag/v2.0.1) 使用 Rust、Windows Reactor、WinUI 3 和 Direct3D 11 重写。支持 HDR 和增益图浏览、亮度与色域分析、动态照片、裁剪及批量导出。详见[使用说明](rust/README.txt)、[构建与测试](rust/README.md)和[功能差异](rust/PARITY.md)。
+本分支的 [2.0.2 正式版](https://github.com/linyusenzz/HDRImageViewer/releases/tag/v2.0.2) 使用 Rust、Windows Reactor、WinUI 3 和 Direct3D 11 重写。支持 HDR 和增益图浏览、亮度与色域分析、动态照片、裁剪及批量导出。详见[使用说明](rust/README.txt)、[构建与测试](rust/README.md)和[功能差异](rust/PARITY.md)。
 
-需要 Windows 11 24H2 或更高版本（x64）及 Windows App Runtime 2.x（x64，至少 2.6.4），不需要 .NET Desktop Runtime。将 `HdrImageViewer-2.0.1-win-x64-portable.zip` 完整解压到新目录，运行 `HdrImageViewer.exe`。设置单独保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust`，不会导入 1.x 的设置。
+需要 Windows 11 24H2 或更高版本（x64）及 Windows App Runtime 2.x（x64，至少 2.6.4），不需要 .NET Desktop Runtime。将 `HdrImageViewer-2.0.2-win-x64-portable.zip` 完整解压到新目录，运行 `HdrImageViewer.exe`。设置单独保存在 `%LOCALAPPDATA%\HDRImageViewer.Rust`，不会导入 1.x 的设置。
 
 准备好 Rust MSVC 工具链、Windows SDK、C++ 构建工具及固定版本的编解码库后，在 PowerShell 7.3+ 中运行 `.\rust\package-msix.ps1 -Release`，生成同一构建的便携 ZIP 和未签名商店 MSIX。
 

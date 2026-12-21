@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.2.0 - 2026-12-21
+
+- Start decoding the first photo while the window and GPU initialize. When browsing folders, the filmstrip now prefers embedded HEIF and JPEG XL previews and skips unnecessary gain-map decoding.
+- Reduce work during zooming, dragging and window resizing. The viewer now reuses GPU resources for large-image previews, luminance analysis and color-gamut plots.
+- Improve HDR export and clipboard responsiveness by reading pixels back from the GPU asynchronously. Batch exports now limit parallel jobs based on the codec and available memory, including a fix for concurrent AVIF gain-map exports.
+- Use a dedicated rendering path for SDR motion photos while preserving FP16 output for supported HDR clips.
+- Fix missed clicks on settings labels, improve title-bar dragging and update the appearance of the file information button.
+
+**Portable installation:** Extract `HdrImageViewer-2.0.2-win-x64-portable.zip` to a new folder and run `HdrImageViewer.exe`. Requires Windows 11 24H2 or later and Windows App Runtime 2.x (x64, 2.6.4 or later).
+
 ## 2.0.1.0 - 2026-12-19
 
 - Refined the Rust title bar layout so command spacing and the drag region remain consistent across window sizes.
