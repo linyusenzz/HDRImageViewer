@@ -89,7 +89,14 @@ fn gain_stage_timings() {
             // SAFETY: the same validated planes are kept alive for both calls.
             let mut submit = |p: PixelPlane<'_>| unsafe {
                 uploader
-                    .upload(p.width, p.height, p.encoding, &p.data(), &mut commands)
+                    .upload(
+                        p.width,
+                        p.height,
+                        p.encoding,
+                        &p.data(),
+                        &mut commands,
+                        false,
+                    )
                     .unwrap()
             };
             let textures = [submit(base), submit(map)];

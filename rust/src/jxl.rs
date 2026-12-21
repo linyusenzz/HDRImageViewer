@@ -2,7 +2,7 @@
 //! and returns straight alpha. Keep encoded PQ/HLG values until GPU sampling.
 use crate::{
     color::{self, Color},
-    decode::{Image, Load, Pixels, Scratch, pixel_count, plane_size},
+    decode::{Image, Load, Pixels, Scratch, check_cancelled, pixel_count, plane_size},
     gain::Pair,
 };
 #[cfg(test)]
@@ -16,6 +16,8 @@ use std::{
 
 mod encode;
 pub use encode::encode;
+mod runner;
+pub(crate) use runner::batch_threads;
 
 #[path = "jxl_gain.rs"]
 mod gain;
@@ -92,7 +94,10 @@ struct CmsInterface {
 
 const BASIC: i32 = 0x40;
 const COLOR: i32 = 0x100;
+const NEED_MORE: i32 = 2;
+const NEED_PREVIEW: i32 = 3;
 const NEED_OUTPUT: i32 = 5;
+const PREVIEW: i32 = 0x200;
 const FULL: i32 = 0x1000;
 const U8: i32 = 2;
 const U16: i32 = 3;
@@ -115,6 +120,8 @@ crate::native::native_api! {
     JxlDecoderGetICCProfileSize(Handle,i32,*mut usize)->i32;
     JxlDecoderGetColorAsICCProfile(Handle,i32,*mut u8,usize)->i32;
     JxlDecoderSetPreferredColorProfile(Handle,*const Profile)->i32;
+    JxlDecoderPreviewOutBufferSize(Handle,*const Format,*mut usize)->i32;
+    JxlDecoderSetPreviewOutBuffer(Handle,*const Format,Handle,usize)->i32;
     JxlDecoderImageOutBufferSize(Handle,*const Format,*mut usize)->i32;
     JxlDecoderSetImageOutBuffer(Handle,*const Format,Handle,usize)->i32;
 }
@@ -177,10 +184,12 @@ fn icc_color(api: &Api, dec: &Owned, target: i32) -> Option<Color> {
         {
             return None;
         }
-        let mut icc = vec![0; size];
+        let mut icc = Vec::<u8>::with_capacity(size);
         if (api.JxlDecoderGetColorAsICCProfile)(dec.0, target, icc.as_mut_ptr(), size) != 0 {
             return None;
         }
+        // Success writes the entire profile returned by GetICCProfileSize.
+        icc.set_len(size);
         color::icc(&icc)
     }
 }
@@ -377,13 +386,57 @@ fn output_color(api: &Api, dec: &Owned, info: &Info, has_cms: bool) -> Color {
     }
 }
 
+const CHUNK: usize = 64 * 1024;
+
+// The decoder may return a partial box header or signature on NEED_MORE.
+// Keep those bytes in front of the next chunk, even when BASIC/COLOR are
+// behind metadata much larger than our header window.
+fn refill(input: &mut impl Read, bytes: &mut Vec<u8>, keep: usize) -> Result<(), String> {
+    if keep > bytes.len() || keep >= CHUNK {
+        return Err(tr!(JxlLength).into());
+    }
+    let start = bytes.len() - keep;
+    bytes.copy_within(start.., 0);
+    bytes.truncate(keep);
+    input
+        .take((CHUNK - keep) as u64)
+        .read_to_end(bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Full,
+    Preview(u32),
+    Map,
+}
+
+fn use_preview(info: &Info, request: Request) -> bool {
+    let [w, h] = info.preview_size;
+    info.preview != 0
+        && w.min(h) != 0
+        && w <= info.width
+        && h <= info.height
+        && matches!(request, Request::Preview(side) if w.max(h) >= side)
+        // Allow one pixel of rounding, but reject a differently cropped or
+        // oriented preview. The strip derives its aspect from these dimensions.
+        && (u64::from(w) * u64::from(info.height))
+            .abs_diff(u64::from(h) * u64::from(info.width))
+            <= u64::from(info.width.max(info.height))
+}
+
 fn decode_stream(
-    bytes: &[u8],
-    map: bool,
+    mut input: impl Read,
+    request: Request,
     scratch: &Scratch,
     limit: Option<u64>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Load<(Image, Color, crate::decode::Origin)>, String> {
+    check_cancelled(cancelled)?;
     let api = Api::get()?;
+    let map = matches!(request, Request::Map);
+    let preview = matches!(request, Request::Preview(_));
     let mut info = Info::default();
     let mut color = Color::default();
     let mut format = Format {
@@ -392,18 +445,16 @@ fn decode_stream(
         endianness: 1,
         align: 0,
     };
-    let mut pixels = None;
+    let mut bytes = Vec::with_capacity(CHUNK);
+    let mut rgba8 = Vec::<u8>::new();
+    let mut rgba16 = Vec::<u16>::new();
+    let mut target = None;
+    let pixels;
     // Output allocations and input outlive the decoder, including error exits.
     // The runner must be dropped after the decoder.
     unsafe {
         let threads = Threads::get().ok();
-        let runner = threads.and_then(|t| {
-            let count = std::thread::available_parallelism()
-                .map_or(2, usize::from)
-                .min(12);
-            let worker = (t.JxlThreadParallelRunnerCreate)(ptr::null_mut(), count);
-            (!worker.is_null()).then(|| Owned(worker, t.JxlThreadParallelRunnerDestroy))
-        });
+        let runner = threads.and_then(|t| runner::Lease::acquire(t, preview));
         let raw = (api.JxlDecoderCreate)(ptr::null_mut());
         if raw.is_null() {
             return Err(tr!(JxlDecoder).into());
@@ -413,7 +464,7 @@ fn decode_stream(
             check((api.JxlDecoderSetParallelRunner)(
                 raw,
                 t.JxlThreadParallelRunner,
-                pool.0,
+                pool.raw(),
             ))?;
         }
         check((api.JxlDecoderSetUnpremultiplyAlpha)(raw, 1))?;
@@ -428,11 +479,23 @@ fn decode_stream(
         } else {
             false
         };
-        check((api.JxlDecoderSubscribeEvents)(raw, BASIC | COLOR | FULL))?;
-        check((api.JxlDecoderSetInput)(raw, bytes.as_ptr(), bytes.len()))?;
-        (api.JxlDecoderCloseInput)(raw);
+        let events = BASIC | COLOR | FULL | if preview { PREVIEW } else { 0 };
+        check((api.JxlDecoderSubscribeEvents)(raw, events))?;
+        let mut need_input = true;
         loop {
+            check_cancelled(cancelled)?;
+            if need_input {
+                // ReleaseInput also returns zero before the first SetInput.
+                let keep = (api.JxlDecoderReleaseInput)(raw);
+                refill(&mut input, &mut bytes, keep)?;
+                check((api.JxlDecoderSetInput)(raw, bytes.as_ptr(), bytes.len()))?;
+                if bytes.len() < CHUNK {
+                    (api.JxlDecoderCloseInput)(raw);
+                }
+                need_input = false;
+            }
             match (api.JxlDecoderProcessInput)(raw) {
+                NEED_MORE if bytes.len() == CHUNK => need_input = true,
                 BASIC => {
                     check((api.JxlDecoderGetBasicInfo)(raw, &mut info))?;
                     pixel_count(info.width, info.height, 4)?;
@@ -449,36 +512,74 @@ fn decode_stream(
                         }
                     }
                 }
-                NEED_OUTPUT if pixels.is_none() => {
+                status @ (NEED_OUTPUT | NEED_PREVIEW) if target.is_none() => {
+                    check_cancelled(cancelled)?;
+                    let (event, [width, height], get_size, set_output) = if status == NEED_PREVIEW {
+                        (
+                            PREVIEW,
+                            info.preview_size,
+                            api.JxlDecoderPreviewOutBufferSize,
+                            api.JxlDecoderSetPreviewOutBuffer,
+                        )
+                    } else {
+                        (
+                            FULL,
+                            [info.width, info.height],
+                            api.JxlDecoderImageOutBufferSize,
+                            api.JxlDecoderSetImageOutBuffer,
+                        )
+                    };
                     let bpp = if format.kind == U8 { 4 } else { 8 };
-                    let count = pixel_count(info.width, info.height, bpp)?;
+                    let count = pixel_count(width, height, bpp)?;
                     let mut size = 0;
-                    check((api.JxlDecoderImageOutBufferSize)(raw, &format, &mut size))?;
+                    check(get_size(raw, &format, &mut size))?;
                     if size != count * bpp {
                         return Err(tr!(JxlLength).into());
                     }
                     let data = if format.kind == U8 {
-                        let mut out = vec![0u8; size];
-                        let data = out.as_mut_ptr().cast();
-                        pixels = Some(if !map && color == Color::default() {
-                            Pixels::Rgba8(out)
-                        } else {
-                            Pixels::Encoded8(out, color)
-                        });
-                        data
+                        rgba8.reserve_exact(size);
+                        rgba8.spare_capacity_mut().as_mut_ptr().cast()
                     } else {
-                        let mut out = scratch.words(count * 4);
-                        let data = out.as_mut_ptr().cast();
-                        pixels = Some(if format.kind == F16 {
-                            Pixels::Half(out, color.gamut)
-                        } else {
-                            Pixels::Encoded16(out, color)
-                        });
-                        data
+                        rgba16 = scratch.word_buffer(size / 2);
+                        rgba16.spare_capacity_mut().as_mut_ptr().cast()
                     };
-                    check((api.JxlDecoderSetImageOutBuffer)(raw, &format, data, size))?;
+                    check(set_output(raw, &format, data, size))?;
+                    target = Some((event, size));
                 }
-                FULL => break,
+                event @ (PREVIEW | FULL) => {
+                    let (_, size) = target
+                        .take()
+                        .filter(|(expected, _)| *expected == event)
+                        .ok_or(tr!(JxlPixels))?;
+                    if event == PREVIEW {
+                        if !use_preview(&info, request) {
+                            // Subscriptions are fixed before BASIC is available.
+                            // An undersized preview must be consumed before FULL.
+                            scratch.recycle(std::mem::take(&mut rgba16));
+                            continue;
+                        }
+                        [info.width, info.height] = info.preview_size;
+                    }
+                    // SAFETY: the matching completion event guarantees all
+                    // tightly packed RGBA channels were written. No length
+                    // is exposed on rejected, truncated or cancelled frames.
+                    pixels = if format.kind == U8 {
+                        rgba8.set_len(size);
+                        if !map && color == Color::default() {
+                            Pixels::Rgba8(rgba8)
+                        } else {
+                            Pixels::Encoded8(rgba8, color)
+                        }
+                    } else {
+                        rgba16.set_len(size / 2);
+                        if format.kind == F16 {
+                            Pixels::Half(rgba16, color.gamut)
+                        } else {
+                            Pixels::Encoded16(rgba16, color)
+                        }
+                    };
+                    break;
+                }
                 status => {
                     return Err(format!(
                         "JPEG XL · {} · JXL_DEC_FULL_IMAGE ({status})",
@@ -492,7 +593,8 @@ fn decode_stream(
         Image {
             width: info.width,
             height: info.height,
-            pixels: pixels.ok_or(tr!(JxlPixels))?,
+            has_alpha: info.alpha_bits > 0,
+            pixels,
         },
         color,
         crate::decode::Origin::Jxl {
@@ -512,6 +614,8 @@ pub fn decode(path: &Path, scratch: &Scratch) -> Result<Image, String> {
         scratch,
         &mut crate::decode::Origin::default(),
         None,
+        None,
+        &|| false,
     )?
     .ready()
     .ok_or_else(|| tr!(LoadingCancelled).into())
@@ -528,33 +632,45 @@ fn should_attach_gain_map(transfer: f32, meta: &crate::gain::Metadata) -> bool {
 }
 
 pub fn decode_for_view(
-    file: BufReader<File>,
+    mut file: BufReader<File>,
     scratch: &Scratch,
     origin: &mut crate::decode::Origin,
     limit: Option<u64>,
+    max_side: Option<u32>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Load<Image>, String> {
     const LIMIT: u64 = 512 << 20;
+    check_cancelled(cancelled)?;
     let len = file.get_ref().metadata().map_err(|e| e.to_string())?.len();
     if len > LIMIT {
         return Err(tr!(JxlLimit).into());
     }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(LIMIT)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    let (base, color, source) = match decode_stream(&bytes, false, scratch, limit)? {
-        Load::Ready(decoded) => decoded,
-        Load::OverBudget(required) => return Ok(Load::OverBudget(required)),
-        Load::Offline => return Ok(Load::Offline),
-    };
+    let request = max_side.map_or(Request::Full, Request::Preview);
+    let (base, color, source) =
+        match decode_stream(file.by_ref().take(len), request, scratch, limit, cancelled)? {
+            Load::Ready(decoded) => decoded,
+            Load::OverBudget(required) => return Ok(Load::OverBudget(required)),
+            Load::Offline => return Ok(Load::Offline),
+        };
+    check_cancelled(cancelled)?;
     *origin = source;
-    if color.transfer <= 3.0
-        && let Some(payload) = gain::payload(&bytes)
+    if max_side.is_none()
+        && color.transfer <= 3.0
+        && matches!(
+            source,
+            crate::decode::Origin::Jxl {
+                container: true,
+                ..
+            }
+        )
+        && let Some(payload) = gain::read_payload(&mut file, len, cancelled)
         && let Some((mut meta, codes)) = gain::parse(&payload)
         && should_attach_gain_map(color.transfer, &meta)
     {
         let remaining = limit.map(|available| available.saturating_sub(base.texture_bytes()));
-        match decode_stream(codes, true, scratch, remaining) {
+        let map = decode_stream(codes, Request::Map, scratch, remaining, cancelled);
+        check_cancelled(cancelled)?;
+        match map {
             Ok(Load::Ready((map, _, _))) => {
                 meta.base_gamut = color.gamut;
                 meta.rec709 = color.transfer == 1.0;
@@ -566,6 +682,7 @@ pub fn decode_for_view(
             Ok(Load::Offline) | Err(_) => {}
         }
     }
+    check_cancelled(cancelled)?;
     Ok(Load::Ready(base))
 }
 
@@ -775,6 +892,101 @@ mod tests {
         );
     }
 
+    #[test]
+    fn preview_requires_the_flag_adequate_size_and_matching_aspect() {
+        let mut info = Info {
+            width: 2000,
+            height: 4000,
+            preview_size: [120, 240],
+            ..Info::default()
+        };
+        assert!(!use_preview(&info, Request::Preview(240)));
+        info.preview = 1;
+        assert!(use_preview(&info, Request::Preview(240)));
+        assert!(!use_preview(&info, Request::Preview(241)));
+        assert!(!use_preview(&info, Request::Full));
+        assert!(!use_preview(&info, Request::Map));
+        info.preview_size = [121, 240];
+        assert!(use_preview(&info, Request::Preview(240)));
+        for size in [[122, 240], [240, 120], [240, 0], [2048, 4096]] {
+            info.preview_size = size;
+            assert!(!use_preview(&info, Request::Preview(240)));
+        }
+        info.width = info.height;
+        info.preview_size = [1, 240];
+        assert!(!use_preview(&info, Request::Preview(240)));
+    }
+
+    #[test]
+    fn embedded_preview_uses_its_own_pixels_and_falls_back_to_the_full_frame() {
+        // Two solid RGB frames encoded with cjxl -d 0 -e 9 --container=0.
+        // The 10-byte header signals a 256² blue preview before 512² red.
+        const STREAM: &[u8] = &[
+            0xff, 0x0a, 0xf8, 0x1f, 0xe1, 0x02, 0x01, 0xc5, 0x25, 0x01, 0x08, 0x02, 0x01, 0x00,
+            0x60, 0x00, 0x4b, 0x18, 0x8b, 0x15, 0x80, 0x5d, 0xfe, 0x7f, 0xec, 0xde, 0x5f, 0x00,
+            0x36, 0x86, 0x0f, 0x09, 0xf1, 0x6e, 0x8b, 0x5b, 0xfc, 0x13, 0xcd, 0x00, 0x08, 0x02,
+            0x01, 0x00, 0x38, 0x00, 0x00, 0x00, 0xc0, 0x03, 0x3c, 0xc0, 0x03, 0x3c, 0x00, 0x4b,
+            0x18, 0x8b, 0x15, 0x6c, 0xe9, 0xde, 0xff, 0xff, 0x03, 0x00, 0x30, 0x01, 0x00, 0x03,
+            0xfe, 0x80, 0x02, 0xe0, 0xf8, 0x3a, 0x7c, 0xd7, 0x9e, 0xf3, 0xf9, 0xe3, 0x15, 0x24,
+            0x03, 0xfe, 0x80, 0x02, 0xe0, 0xf8, 0x3a, 0x7c, 0xd7, 0x9e, 0xf3, 0xf9, 0xe3, 0x15,
+            0x24, 0x03, 0xfe, 0x80, 0x02, 0xe0, 0xf8, 0x3a, 0x7c, 0xd7, 0x9e, 0xf3, 0xf9, 0xe3,
+            0x15, 0x24, 0x03, 0xfe, 0x80, 0x02, 0xe0, 0xf8, 0x3a, 0x7c, 0xd7, 0x9e, 0xf3, 0xf9,
+            0xe3, 0x15, 0x24,
+        ];
+        for (request, side, expected) in [
+            (Request::Preview(240), 256, [0, 0, 255, 255]),
+            (Request::Preview(257), 512, [255, 0, 0, 255]),
+            (Request::Full, 512, [255, 0, 0, 255]),
+        ] {
+            let (image, _, _) =
+                decode_stream(STREAM, request, &Scratch::default(), None, &|| false)
+                    .unwrap()
+                    .ready()
+                    .unwrap();
+            assert_eq!((image.width, image.height), (side, side));
+            let Pixels::Rgba8(data) = image.pixels else {
+                panic!()
+            };
+            assert_eq!(data.len(), (side * side * 4) as usize);
+            assert!(data.as_chunks::<4>().0.iter().all(|p| *p == expected));
+        }
+    }
+
+    #[test]
+    fn header_budget_stops_after_one_chunk_and_split_box_headers_survive() {
+        use std::io::Cursor;
+        let scratch = Scratch::default();
+        let srgb = fallback_profile(&Info::default());
+        let stream = encode_lossless_rgb8(&[13, 27, 51], Some(&srgb), None);
+        let mut padded = stream.clone();
+        padded.resize(CHUNK * 3, 0);
+        let mut file = Cursor::new(padded);
+        let result = decode_stream(&mut file, Request::Full, &scratch, Some(1), &|| false).unwrap();
+        assert!(matches!(result, Load::OverBudget(n) if n == plane_size(2, 2, 4, true)));
+        assert_eq!(file.position(), CHUNK as u64);
+
+        let mut container = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+        let pad = CHUNK - container.len() - 3;
+        container.extend((pad as u32).to_be_bytes());
+        container.extend(b"free");
+        container.resize(CHUNK - 3, 0);
+        container.extend(((stream.len() + 8) as u32).to_be_bytes());
+        container.extend(b"jxlc");
+        container.extend(stream);
+        let mut file = Cursor::new(&container);
+        assert!(decode_stream(&mut file, Request::Full, &scratch, None, &|| true).is_err());
+        assert_eq!(file.position(), 0);
+        let (image, _, _) =
+            decode_stream(&mut file, Request::Preview(240), &scratch, None, &|| false)
+                .unwrap()
+                .ready()
+                .unwrap();
+        let Pixels::Rgba8(px) = image.pixels else {
+            panic!()
+        };
+        assert_eq!(px, [13, 27, 51, 255].repeat(4));
+    }
+
     crate::native::native_api! {
         TestEncoder,"libjxl.dll";
         JxlEncoderCreate(Handle)->Handle;
@@ -795,16 +1007,24 @@ mod tests {
         profile: Option<&Profile>,
         icc: Option<&[u8]>,
     ) -> Vec<u8> {
+        encode_rgb_square(2, &rgb.repeat(4), profile, icc)
+    }
+
+    fn encode_rgb_square(
+        side: u32,
+        pixels: &[u8],
+        profile: Option<&Profile>,
+        icc: Option<&[u8]>,
+    ) -> Vec<u8> {
         let api = TestEncoder::get().unwrap();
-        let pixels = rgb.repeat(4); // 2x2 RGB8
         unsafe {
             let raw = (api.JxlEncoderCreate)(ptr::null_mut());
             assert!(!raw.is_null());
             let _enc = Owned(raw, api.JxlEncoderDestroy);
             let mut info = Info::default();
             (api.JxlEncoderInitBasicInfo)(&mut info);
-            info.width = 2;
-            info.height = 2;
+            info.width = side;
+            info.height = side;
             info.bits = 8;
             info.original = 1;
             assert_eq!((api.JxlEncoderSetBasicInfo)(raw, &info), 0);
@@ -843,6 +1063,44 @@ mod tests {
                     return out;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lossless_frame_spanning_multiple_chunks_preserves_every_pixel() {
+        let mut state = 1_u32;
+        let pixels: Vec<u8> = (0..256 * 256 * 3)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let profile = fallback_profile(&Info::default());
+        let stream = encode_rgb_square(256, &pixels, Some(&profile), None);
+        assert!(stream.len() > CHUNK * 2);
+        let (image, _, _) = decode_stream(
+            stream.as_slice(),
+            Request::Full,
+            &Scratch::default(),
+            None,
+            &|| false,
+        )
+        .unwrap()
+        .ready()
+        .unwrap();
+        let Pixels::Rgba8(data) = image.pixels else {
+            panic!()
+        };
+        assert_eq!(data.len(), 256 * 256 * 4);
+        for (px, &[r, g, b]) in data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixels.as_chunks::<3>().0)
+        {
+            assert_eq!(*px, [r, g, b, 255]);
         }
     }
 
@@ -928,10 +1186,17 @@ mod tests {
         let swapped = build_linear_v2_icc(srgb_g, srgb_r, srgb_b);
         assert_eq!(color::icc(&swapped), None);
         let swapped_jxl = encode_lossless_rgb8(&[255, 0, 0], None, Some(&swapped));
-        let (img, color, _) = decode_stream(&swapped_jxl, false, &Scratch::default(), None)
-            .unwrap()
-            .ready()
-            .unwrap();
+        let (img, color, _) = decode_stream(
+            swapped_jxl.as_slice(),
+            Request::Full,
+            &Scratch::default(),
+            None,
+            &|| false,
+        )
+        .unwrap()
+        .ready()
+        .unwrap();
+        assert!(!img.has_alpha);
         assert_eq!(color, Color::default());
         let Pixels::Rgba8(px) = img.pixels else {
             panic!("expected sRGB Rgba8 after CMS transform");
@@ -953,10 +1218,16 @@ mod tests {
             ..Profile::default()
         };
         let gamma_jxl = encode_lossless_rgb8(&[128, 128, 128], Some(&custom_gamma), None);
-        let (img, color, _) = decode_stream(&gamma_jxl, false, &Scratch::default(), None)
-            .unwrap()
-            .ready()
-            .unwrap();
+        let (img, color, _) = decode_stream(
+            gamma_jxl.as_slice(),
+            Request::Full,
+            &Scratch::default(),
+            None,
+            &|| false,
+        )
+        .unwrap()
+        .ready()
+        .unwrap();
         assert_eq!(color, Color::default());
         let Pixels::Rgba8(px) = img.pixels else {
             panic!("expected sRGB Rgba8 for custom gamma JXL");
@@ -977,10 +1248,16 @@ mod tests {
             ..Profile::default()
         };
         let dci_jxl = encode_lossless_rgb8(&[128, 128, 128], Some(&dci), None);
-        let (img, color, _) = decode_stream(&dci_jxl, false, &Scratch::default(), None)
-            .unwrap()
-            .ready()
-            .unwrap();
+        let (img, color, _) = decode_stream(
+            dci_jxl.as_slice(),
+            Request::Full,
+            &Scratch::default(),
+            None,
+            &|| false,
+        )
+        .unwrap()
+        .ready()
+        .unwrap();
         assert_eq!(color, Color::default());
         let Pixels::Rgba8(px) = img.pixels else {
             panic!("expected sRGB Rgba8 for DCI JXL");
@@ -1073,6 +1350,21 @@ mod tests {
                 let path = dir.join(format!("hdr-jxl-{label}-{inverse}-{pid}.jxl"));
                 fs::write(&path, &container).unwrap();
                 let decoded = decode(&path, &Scratch::default()).unwrap();
+                let preview = crate::decode::preview(&path).unwrap();
+                assert!(matches!(preview.pixels, Pixels::Encoded16(_, _)));
+                if inverse {
+                    let budget = preview.texture_bytes();
+                    let loaded = decode_for_view(
+                        BufReader::new(File::open(&path).unwrap()),
+                        &Scratch::default(),
+                        &mut crate::decode::Origin::default(),
+                        Some(budget),
+                        None,
+                        &|| false,
+                    )
+                    .unwrap();
+                    assert!(matches!(loaded, Load::OverBudget(n) if n == decoded.texture_bytes()));
+                }
                 let _ = fs::remove_file(&path);
 
                 if inverse {
@@ -1158,6 +1450,27 @@ mod tests {
     }
 
     #[test]
+    fn gain_boxes_are_bounded_and_brotli_can_span_input_and_output_chunks() {
+        use std::io::Cursor;
+        let data: Vec<u8> = (0..CHUNK * 3 + 17)
+            .map(|n| (n.wrapping_mul(1234567) >> 11) as u8)
+            .collect();
+        for (kind, bytes) in [(b"jhgm", data.clone()), (b"brob", brob(&data))] {
+            let mut container = b"\0\0\0\x0cjxlc1234\0\0\0\x01".to_vec();
+            container.extend(kind);
+            container.extend((bytes.len() as u64 + 16).to_be_bytes());
+            container.extend(bytes);
+            let mut reader = BufReader::with_capacity(17, Cursor::new(&container));
+            let len = container.len() as u64;
+            assert!(gain::read_payload(&mut reader, len, &|| true).is_none());
+            assert!(gain::read_payload(&mut reader, len - 1, &|| false).is_none());
+            let decoded = gain::read_payload(&mut reader, len, &|| false).unwrap();
+            assert_eq!(decoded.len(), data.len());
+            assert!(decoded == data);
+        }
+    }
+
+    #[test]
     #[ignore = "requires the release integration samples and the pinned cjxl encoder"]
     fn lossless_alpha_linear_and_gain_maps() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -1188,7 +1501,9 @@ mod tests {
         let Pixels::Rgba8(png) = crate::decode::load(&icon).unwrap().pixels else {
             panic!()
         };
-        let Pixels::Rgba8(jxl) = decode(&alpha, &Scratch::default()).unwrap().pixels else {
+        let decoded = decode(&alpha, &Scratch::default()).unwrap();
+        assert!(decoded.has_alpha);
+        let Pixels::Rgba8(jxl) = decoded.pixels else {
             panic!()
         };
         assert_eq!(png.len(), jxl.len());
@@ -1265,7 +1580,7 @@ mod tests {
         // gamma, so only verify their brob envelope and compact primaries.
         for (name, expected) in [("Bt709", 0.0), ("Bt2100", 2.0), ("DisplayP3", 1.0)] {
             let file = fs::read(source.join(format!("bundle-{name}.jxl"))).unwrap();
-            let mut payload = gain::payload(&file).unwrap().into_owned();
+            let mut payload = gain::payload(&file).unwrap();
             assert!(gain::parse(&payload).is_none());
             // Give the in-memory copy a unit gamma so the metadata validator
             // can proceed to the original compact color and codestream fields.

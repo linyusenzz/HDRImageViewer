@@ -1,6 +1,6 @@
 //! libheif 1.23 primary images and ISO gain maps. The decoder owns the pixels until
 //! D3D11 has consumed the initial texture data. No full-size CPU copy is made.
-use crate::decode::{Image, Load, Origin, Pixels, plane_size};
+use crate::decode::{Image, Load, Origin, Pixels, check_cancelled, plane_size};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     path::Path,
@@ -64,6 +64,8 @@ crate::native::native_api! {
     heif_context_read_from_memory_without_copy(Handle, *const c_void, usize, Handle) -> Error;
     heif_context_get_primary_image_handle(Handle, *mut Handle) -> Error;
     heif_image_handle_get_item_id(Handle) -> u32;
+    heif_image_handle_get_list_of_thumbnail_IDs(Handle,*mut u32,i32)->i32;
+    heif_image_handle_get_thumbnail(Handle,u32,*mut Handle)->Error;
     heif_image_handle_get_list_of_auxiliary_image_IDs(Handle,i32,*mut u32,i32)->i32;
     heif_image_handle_get_auxiliary_image_handle(Handle,u32,*mut Handle)->Error;
     heif_image_handle_get_auxiliary_type(Handle,*mut *const c_char)->Error;
@@ -208,6 +210,7 @@ pub fn decode_for_view(
     input: std::io::BufReader<std::fs::File>,
     origin: &mut Origin,
     request: Request,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Load<Image>, String> {
     use std::io::Read;
     // Reuse the probe handle for small stills. Keep large and motion-photo
@@ -222,18 +225,30 @@ pub fn decode_for_view(
         if bytes.len() != len as usize {
             return Err(tr!(FileChanged).into());
         }
-        return read(path, Some(bytes), origin, request);
+        return read_checked(path, Some(bytes), origin, request, cancelled);
     }
     drop(input);
-    read(path, None, origin, request)
+    read_checked(path, None, origin, request, cancelled)
 }
 
+#[cfg(test)]
 fn read(
     path: &Path,
     bytes: Option<Vec<u8>>,
     origin: &mut Origin,
     request: Request,
 ) -> Result<Load<Image>, String> {
+    read_checked(path, bytes, origin, request, &|| false)
+}
+
+fn read_checked(
+    path: &Path,
+    bytes: Option<Vec<u8>>,
+    origin: &mut Origin,
+    request: Request,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Load<Image>, String> {
+    check_cancelled(cancelled)?;
     let api = Api::get()?;
     let input = bytes.map(Arc::new);
     // SAFETY: the input outlives the local context on every error path.
@@ -260,18 +275,41 @@ fn read(
         let mut raw = ptr::null_mut();
         (api.heif_context_get_primary_image_handle)(context.0, &mut raw).check()?;
         let handle = Owned::new(raw, api.heif_image_handle_release)?;
+        check_cancelled(cancelled)?;
+        let id = (api.heif_image_handle_get_item_id)(handle.0);
         let limit = match request {
             Request::Full(limit) => limit,
-            Request::Filmstrip => None,
+            Request::Filmstrip => {
+                if let Some(mut thumb) = thumbnail(api, &handle, &input, cancelled)? {
+                    let Pixels::Heif(plane) = &mut thumb.pixels else {
+                        unreachable!()
+                    };
+                    if needs_p3(api, &context, &handle, plane) {
+                        plane.gamut = Some(1.);
+                        plane.p3 = true;
+                    }
+                    *origin = Origin::Heif {
+                        primary: id,
+                        nclx: handle_nclx(api, &handle),
+                        icc: (api.heif_image_handle_get_raw_color_profile_size)(handle.0) != 0,
+                        map: None,
+                        tmap: None,
+                    };
+                    return Ok(Load::Ready(thumb));
+                }
+                None
+            }
         };
-        let primary = match decode_plane(api, handle, &input, limit)? {
+        check_cancelled(cancelled)?;
+        let mut primary = match decode_plane(api, handle, &input, limit)? {
             Load::Ready(image) => image,
             skipped => return Ok(skipped),
         };
-        let Pixels::Heif(base) = &primary.pixels else {
+        check_cancelled(cancelled)?;
+        let cost = primary.texture_bytes();
+        let Pixels::Heif(base) = &mut primary.pixels else {
             unreachable!()
         };
-        let id = (api.heif_image_handle_get_item_id)(base.handle.0);
         *origin = Origin::Heif {
             primary: id,
             nclx: base.nclx,
@@ -279,36 +317,195 @@ fn read(
             map: None,
             tmap: None,
         };
-        // The filmstrip uses only the base plane and its transfer. An unknown
-        // SDR gamut still needs auxiliary detection for Apple's Display P3 fallback.
-        let gamut = base.profile_gamut();
-        let hdr_base = base.pq || base.hlg;
-        if matches!(request, Request::Filmstrip) && (hdr_base || gamut.is_some()) {
+        if matches!(request, Request::Filmstrip) {
+            if needs_p3(api, &context, &base.handle, base) {
+                base.gamut = Some(1.);
+                base.p3 = true;
+            }
             return Ok(Load::Ready(primary));
         }
-        let map_pair = if hdr_base {
-            decode_tmap(api, &context, base, path, true)
-        } else {
-            decode_map(api, &context, base, path)
+        let remaining = limit.map(|available| available - cost);
+        let result = decode_map(api, &context, base, path, remaining, cancelled);
+        check_cancelled(cancelled)?;
+        let (map, mut meta, map_id, tmap) = match result {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok(Load::Ready(primary)),
+            Err(bytes) => return Ok(Load::OverBudget(cost + bytes)),
         };
-        if let Some((map, mut meta, map_id, tmap)) = map_pair {
-            *origin = Origin::Heif {
-                primary: id,
-                nclx: base.nclx,
-                icc: base.icc,
-                map: Some(map_id),
-                tmap,
-            };
-            meta.base_gamut = gamut.unwrap_or(if meta.apple { 1. } else { 0. });
-            meta.rec709 = base.rec709;
-            return Ok(Load::Ready(crate::gain::Pair::combine(primary, map, meta)));
-        }
-        Ok(Load::Ready(primary))
+        *origin = Origin::Heif {
+            primary: id,
+            nclx: base.nclx,
+            icc: base.icc,
+            map: Some(map_id),
+            tmap,
+        };
+        meta.base_gamut = base
+            .profile_gamut()
+            .unwrap_or(if meta.apple { 1. } else { 0. });
+        meta.rec709 = base.rec709;
+        Ok(Load::Ready(crate::gain::Pair::combine(primary, map, meta)))
     }
+}
+
+fn nclx_tags(api: &Api, profile: *mut Nclx) -> Option<[i32; 4]> {
+    if profile.is_null() {
+        return None;
+    }
+    // SAFETY: both nclx getters return a fresh profile with this release.
+    unsafe {
+        let tags = [
+            (*profile).primaries,
+            (*profile).transfer,
+            (*profile).matrix,
+            (*profile).full_range as i32,
+        ];
+        (api.heif_nclx_color_profile_free)(profile);
+        Some(tags)
+    }
+}
+
+fn handle_nclx(api: &Api, handle: &Owned) -> Option<[i32; 4]> {
+    let mut profile = ptr::null_mut();
+    // SAFETY: this handle stays live throughout the query.
+    let status = unsafe { (api.heif_image_handle_get_nclx_color_profile)(handle.0, &mut profile) };
+    if status.code == 0 {
+        nclx_tags(api, profile)
+    } else {
+        None
+    }
+}
+
+fn thumbnail_size([w, h]: [i32; 2], [tw, th]: [i32; 2]) -> bool {
+    // Allow rounding to integral dimensions, but never a differently cropped
+    // or rotated thumbnail. Preserve the primary aspect in the filmstrip.
+    tw.max(th) >= 240
+        && tw > 0
+        && th > 0
+        && tw <= w
+        && th <= h
+        && (i64::from(w) * i64::from(th) - i64::from(h) * i64::from(tw)).abs()
+            <= i64::from(w.max(h))
+}
+
+fn thumbnail_color(a: profile::Resolved, b: profile::Resolved) -> bool {
+    a.gamut == b.gamut && a.transfer == b.transfer && (a.gamut.is_some() || (!a.icc && !b.icc))
+}
+
+fn thumbnail_allowed(color: profile::Resolved, depth: i32) -> bool {
+    // A high-bit-depth primary can carry HDR tags only in the compressed
+    // stream. Don't infer those from a separate thumbnail stream.
+    (color.gamut.is_some() && !matches!(color.transfer, 0 | 2))
+        || (depth == 8 && !color.icc && matches!(color.transfer, 0 | 1 | 2 | 6 | 13 | 14 | 15))
+}
+
+fn decoded_color(expected: profile::Resolved, gamut: Option<f32>, flags: [bool; 4]) -> bool {
+    let transfer = expected.transfer;
+    expected.gamut == gamut
+        && flags
+            == [
+                transfer == 16,
+                transfer == 18,
+                matches!(transfer, 1 | 6 | 14 | 15),
+                transfer == 8,
+            ]
+}
+
+fn thumbnail(
+    api: &Api,
+    primary: &Owned,
+    input: &Option<Arc<Vec<u8>>>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Image>, String> {
+    // SAFETY: thumbnail handles share the live native context. Each returned
+    // plane owns its own handle and retains the shared input.
+    unsafe {
+        let mut ids = [0; 32];
+        let n = (api.heif_image_handle_get_list_of_thumbnail_IDs)(
+            primary.0,
+            ids.as_mut_ptr(),
+            ids.len() as i32,
+        );
+        if n <= 0 {
+            return Ok(None);
+        }
+        let size = |h: &Owned| {
+            [
+                (api.heif_image_handle_get_width)(h.0),
+                (api.heif_image_handle_get_height)(h.0),
+            ]
+        };
+        let color = |h: &Owned| {
+            let nclx = handle_nclx(api, h);
+            profile::resolve(api, h, nclx, nclx.is_some())
+        };
+        let dimensions = size(primary);
+        let alpha = (api.heif_image_handle_has_alpha_channel)(primary.0);
+        let depth = (api.heif_image_handle_get_luma_bits_per_pixel)(primary.0);
+        let mut primary_color = None;
+        for &id in ids.iter().take(n as usize) {
+            check_cancelled(cancelled)?;
+            let mut raw = ptr::null_mut();
+            if (api.heif_image_handle_get_thumbnail)(primary.0, id, &mut raw).code != 0 {
+                continue;
+            }
+            let Ok(thumb) = Owned::new(raw, api.heif_image_handle_release) else {
+                continue;
+            };
+            if !thumbnail_size(dimensions, size(&thumb))
+                || (api.heif_image_handle_has_alpha_channel)(thumb.0) != alpha
+            {
+                continue;
+            }
+            let expected = *primary_color.get_or_insert_with(|| color(primary));
+            if !thumbnail_allowed(expected, depth) {
+                return Ok(None);
+            }
+            if !thumbnail_color(expected, color(&thumb)) {
+                continue;
+            }
+            check_cancelled(cancelled)?;
+            if let Ok(Load::Ready(image)) = decode_plane(api, thumb, input, None)
+                && thumbnail_size(dimensions, [image.width as i32, image.height as i32])
+                && let Pixels::Heif(p) = &image.pixels
+                && decoded_color(expected, p.gamut, [p.pq, p.hlg, p.rec709, p.linear])
+            {
+                check_cancelled(cancelled)?;
+                return Ok(Some(image));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn needs_p3(api: &Api, context: &Owned, primary: &Owned, plane: &Plane) -> bool {
+    !plane.pq
+        && !plane.hlg
+        && plane.gamut.is_none()
+        && tmap(api, context, primary).is_none()
+        && auxiliaries(api, primary, true)
+            .next()
+            .is_some_and(|(_, meta, _)| meta.apple)
 }
 
 fn should_attach_gain_map(hdr_base: bool, meta: &crate::gain::Metadata) -> bool {
     !hdr_base || meta.headroom[0] > meta.headroom[1]
+}
+
+type Gain = (Image, crate::gain::Metadata, u32, Option<u32>);
+
+// An invalid optional map falls back to the base. Budget rejection must
+// instead reach the cache with the full texture cost.
+fn auxiliary_plane(
+    api: &Api,
+    aux: Owned,
+    base: &Plane,
+    limit: Option<u64>,
+) -> Result<Option<Image>, u64> {
+    match decode_plane(api, aux, &base.input, limit) {
+        Ok(Load::Ready(image)) => Ok(Some(image)),
+        Ok(Load::OverBudget(bytes)) => Err(bytes),
+        _ => Ok(None),
+    }
 }
 
 fn decode_tmap(
@@ -316,30 +513,35 @@ fn decode_tmap(
     context: &Owned,
     base: &Plane,
     path: &Path,
-    hdr_base: bool,
-) -> Option<(Image, crate::gain::Metadata, u32, Option<u32>)> {
+    limit: Option<u64>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Gain>, u64> {
     // SAFETY: the primary handle remains live for all tmap/auxiliary lookups.
     // The auxiliary plane retains its own handle and shared input.
     unsafe {
-        let (item, id, mut meta) = tmap(api, context, &base.handle)?;
-        if !should_attach_gain_map(hdr_base, &meta) {
-            return None;
+        let Some((item, id, mut meta)) = tmap(api, context, &base.handle) else {
+            return Ok(None);
+        };
+        if !should_attach_gain_map(base.pq || base.hlg, &meta) {
+            return Ok(None);
         }
         let mut raw = ptr::null_mut();
         if (api.heif_context_get_image_handle)(context.0, id, &mut raw).code == 0
             && let Ok(aux) = Owned::new(raw, api.heif_image_handle_release)
-            && let Ok(Load::Ready(map)) = decode_plane(api, aux, &base.input, None)
+            && !cancelled()
+            && let Some(map) = auxiliary_plane(api, aux, base, limit)?
         {
             if !meta.use_base
+                && !cancelled()
                 && let Some(gamut) =
                     properties::alternate(path, base.input.as_deref().map(Vec::as_slice), item)
             {
                 meta.alternate_gamut = gamut;
             }
-            return Some((map, meta, id, Some(item)));
+            return Ok(Some((map, meta, id, Some(item))));
         }
     }
-    None
+    Ok(None)
 }
 
 fn decode_map(
@@ -347,13 +549,36 @@ fn decode_map(
     context: &Owned,
     base: &Plane,
     path: &Path,
-) -> Option<(Image, crate::gain::Metadata, u32, Option<u32>)> {
-    if let Some(found) = decode_tmap(api, context, base, path, false) {
-        return Some(found);
+    limit: Option<u64>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Gain>, u64> {
+    let tmap = decode_tmap(api, context, base, path, limit, cancelled)?;
+    if tmap.is_some() || base.pq || base.hlg || cancelled() {
+        return Ok(tmap);
     }
-    let primary = &base.handle;
-    // SAFETY: the primary handle remains live for all auxiliary lookups.
-    // Either type of auxiliary plane retains its own handle and shared input.
+    for (aux, mut meta, id) in auxiliaries(api, &base.handle, false) {
+        if cancelled() {
+            break;
+        }
+        if let Some(map) = auxiliary_plane(api, aux, base, limit)? {
+            if !meta.use_base
+                && let Pixels::Heif(p) = &map.pixels
+                && let Some(gamut) = p.profile_gamut()
+            {
+                meta.alternate_gamut = gamut;
+            }
+            return Ok(Some((map, meta, id, None)));
+        }
+    }
+    Ok(None)
+}
+
+fn auxiliaries(
+    api: &Api,
+    primary: &Owned,
+    gamut_only: bool,
+) -> impl Iterator<Item = (Owned, crate::gain::Metadata, u32)> {
+    // SAFETY: both references outlive this lazy iterator and its metadata reads.
     unsafe {
         let mut ids = [0; 32];
         let n = (api.heif_image_handle_get_list_of_auxiliary_image_IDs)(
@@ -362,52 +587,48 @@ fn decode_map(
             ids.as_mut_ptr(),
             ids.len() as i32,
         );
-        let count = usize::try_from(n).unwrap_or(0).min(ids.len());
         let mut primary_mime = None;
-        for &id in &ids[..count] {
-            let mut raw = ptr::null_mut();
-            if (api.heif_image_handle_get_auxiliary_image_handle)(primary.0, id, &mut raw).code != 0
-            {
-                continue;
+        let headroom = move |handle: &Owned| {
+            if gamut_only {
+                return None;
             }
-            let Ok(aux) = Owned::new(raw, api.heif_image_handle_release) else {
-                continue;
-            };
-            let mut kind = ptr::null();
-            if (api.heif_image_handle_get_auxiliary_type)(aux.0, &mut kind).code != 0
-                || kind.is_null()
-            {
-                continue;
-            }
-            let aux_kind = classify_aux_type(CStr::from_ptr(kind).to_bytes());
-            (api.heif_image_handle_release_auxiliary_type)(aux.0, &mut kind);
-            let Some(is_apple_aux) = aux_kind else {
-                continue;
-            };
-            let primary_xmp =
-                primary_mime.get_or_insert_with(|| read_metadata_blocks(api, primary, c"mime"));
-            let aux_xmp = read_metadata_blocks(api, &aux, c"mime");
-            let Some(mut meta) = resolve_aux_metadata(
-                is_apple_aux,
-                primary_xmp.iter().map(Vec::as_slice),
-                aux_xmp.iter().map(Vec::as_slice),
-                || find_metadata(api, primary, c"Exif", crate::apple::maker),
-                || find_metadata(api, &aux, c"Exif", crate::apple::maker),
-            ) else {
-                continue;
-            };
-            if let Ok(Load::Ready(map)) = decode_plane(api, aux, &base.input, None) {
-                if !meta.use_base
-                    && let Pixels::Heif(p) = &map.pixels
-                    && let Some(gamut) = p.profile_gamut()
+            metadata_blocks(api, handle, c"Exif", usize::MAX)
+                .find_map(|bytes| crate::apple::maker(&bytes))
+        };
+        let mime = |handle: &Owned| {
+            metadata_blocks(api, handle, c"mime", 16 * 1024 * 1024).collect::<Vec<_>>()
+        };
+        ids.into_iter()
+            .take(n.max(0) as usize)
+            .filter_map(move |id| {
+                let mut raw = ptr::null_mut();
+                if (api.heif_image_handle_get_auxiliary_image_handle)(primary.0, id, &mut raw).code
+                    != 0
                 {
-                    meta.alternate_gamut = gamut;
+                    return None;
                 }
-                return Some((map, meta, id, None));
-            }
-        }
+                let aux = Owned::new(raw, api.heif_image_handle_release).ok()?;
+                let mut kind = ptr::null();
+                if (api.heif_image_handle_get_auxiliary_type)(aux.0, &mut kind).code != 0
+                    || kind.is_null()
+                {
+                    return None;
+                }
+                let aux_kind = classify_aux_type(CStr::from_ptr(kind).to_bytes());
+                (api.heif_image_handle_release_auxiliary_type)(aux.0, &mut kind);
+                let is_apple_aux = aux_kind?;
+                let primary_xmp = primary_mime.get_or_insert_with(|| mime(primary));
+                let aux_xmp = mime(&aux);
+                let meta = resolve_aux_metadata(
+                    is_apple_aux,
+                    primary_xmp.iter().map(Vec::as_slice),
+                    aux_xmp.iter().map(Vec::as_slice),
+                    || headroom(primary),
+                    || headroom(&aux),
+                )?;
+                Some((aux, meta, id))
+            })
     }
-    None
 }
 
 fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
@@ -454,150 +675,18 @@ fn resolve_aux_metadata<'a>(
 }
 
 fn xmp_gain_metadata(bytes: &[u8]) -> Option<crate::gain::Metadata> {
-    const ISO_NS: &str = "http://ns.iso.org/iso21496-1/1.0/";
-    const ADOBE_NS: &str = "http://ns.adobe.com/hdr-gain-map/1.0/";
-    let slice = crate::apple::xmp_slice(bytes)?;
-    let text = String::from_utf8_lossy(slice);
-    let doc = roxmltree::Document::parse(text.trim_end_matches('\0')).ok()?;
-    for ns in [ISO_NS, ADOBE_NS] {
-        if let Some(meta) = parse_xmp_namespace(&doc, ns) {
-            return Some(meta);
-        }
-    }
-    None
+    let text = String::from_utf8_lossy(crate::apple::xmp_slice(bytes)?);
+    crate::gain::Metadata::xmp(&text)
 }
 
-fn parse_xmp_namespace(doc: &roxmltree::Document<'_>, ns: &str) -> Option<crate::gain::Metadata> {
-    let field = |keys: &[&str]| {
-        keys.iter().find_map(|&key| {
-            doc.descendants().find_map(|n| {
-                if let Some(v) = n.attribute((ns, key)) {
-                    return Some(v.to_owned());
-                }
-                n.has_tag_name((ns, key)).then(|| {
-                    n.descendants()
-                        .filter(|n| n.is_text())
-                        .filter_map(|n| n.text())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-            })
-        })
-    };
-    // A primary XMP packet with only Version is not reconstruction metadata.
-    field(&["GainMapMax"])?;
-    let number = |keys: &[&str], default: f32| {
-        field(keys).map_or(Some(default), |s| s.trim().parse::<f32>().ok())
-    };
-    let flag = |keys: &[&str], default: bool| {
-        field(keys).map_or(default, |s| {
-            s.trim().eq_ignore_ascii_case("true") || s.trim() == "1"
-        })
-    };
-    let specs: [(&[&str], f32); 5] = [
-        (&["GainMapMin"], 0.0),
-        (&["GainMapMax"], 1.0),
-        (&["Gamma"], 1.0),
-        (&["OffsetSDR", "OffsetSdr"], 1.0 / 64.0),
-        (&["OffsetHDR", "OffsetHdr"], 1.0 / 64.0),
-    ];
-    let mut params = [[0.0; 4]; 5];
-    for (row, (keys, default)) in params.iter_mut().zip(specs) {
-        let Some(values) = field(keys) else {
-            row[..3].fill(default);
-            continue;
-        };
-        let channels = values
-            .split(|c: char| c.is_whitespace() || c == ',')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.parse::<f32>())
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        match channels.as_slice() {
-            [v] => row[..3].fill(*v),
-            [_, _, _] => row[..3].copy_from_slice(&channels),
-            _ => return None,
-        }
-    }
-    let headroom = [
-        number(&["HDRCapacityMin", "HdrCapacityMin"], 0.0)?,
-        number(&["HDRCapacityMax", "HdrCapacityMax"], params[1][0])?,
-    ];
-    let [a, b] = headroom;
-    let valid = params
-        .iter()
-        .flatten()
-        .all(|v| v.is_finite() && v.abs() <= 64.0)
-        && (0..3).all(|i| params[2][i] > 0.0 && params[0][i] <= params[1][i])
-        && (0.0..=64.0).contains(&a)
-        && (0.0..=64.0).contains(&b);
-    if !valid {
-        return None;
-    }
-    let mut result = crate::gain::Metadata {
-        params,
-        headroom,
-        apple: false,
-        use_base: flag(&["UseBaseColorSpace"], true),
-        base_gamut: 0.0,
-        alternate_gamut: 1.0,
-        rec709: false,
-        base_managed: false,
-    };
-    if flag(&["BaseRenditionIsHDR", "BaseRenditionIsHdr"], false) {
-        result.headroom.reverse();
-        result.params.swap(3, 4);
-        // The same map now describes the inverse transform.
-        for row in &mut result.params[..2] {
-            for v in row {
-                *v = -*v;
-            }
-        }
-    }
-    Some(result)
-}
-
-fn read_metadata_blocks(api: &Api, handle: &Owned, kind: &CStr) -> Vec<Vec<u8>> {
-    const MAX_TOTAL: usize = 16 * 1024 * 1024;
-    let mut blocks = Vec::new();
-    let mut total = 0usize;
-    // SAFETY: handle is live; libheif writes exactly the advertised metadata
-    // size into each output buffer.
-    unsafe {
-        let mut ids = [0; 16];
-        let n = (api.heif_image_handle_get_list_of_metadata_block_IDs)(
-            handle.0,
-            kind.as_ptr(),
-            ids.as_mut_ptr(),
-            ids.len() as i32,
-        );
-        let count = usize::try_from(n).unwrap_or(0).min(ids.len());
-        for &id in &ids[..count] {
-            let size = (api.heif_image_handle_get_metadata_size)(handle.0, id);
-            if !(1..=4 * 1024 * 1024).contains(&size) || total + size > MAX_TOTAL {
-                continue;
-            }
-            let mut data = vec![0u8; size];
-            if (api.heif_image_handle_get_metadata)(handle.0, id, data.as_mut_ptr().cast()).code
-                != 0
-            {
-                continue;
-            }
-            total += size;
-            blocks.push(data);
-        }
-    }
-    blocks
-}
-
-fn find_metadata<T>(
+fn metadata_blocks(
     api: &Api,
     handle: &Owned,
     kind: &CStr,
-    mut parse: impl FnMut(&[u8]) -> Option<T>,
-) -> Option<T> {
-    // SAFETY: handle is live; libheif writes exactly the advertised metadata
-    // size into the output buffer.
+    mut remaining: usize,
+) -> impl Iterator<Item = Vec<u8>> {
+    // SAFETY: the borrowed handle remains live and immutable. On success
+    // libheif copies exactly the reported size. Publish only those bytes.
     unsafe {
         let mut ids = [0; 16];
         let n = (api.heif_image_handle_get_list_of_metadata_block_IDs)(
@@ -606,24 +695,24 @@ fn find_metadata<T>(
             ids.as_mut_ptr(),
             ids.len() as i32,
         );
-        let count = usize::try_from(n).unwrap_or(0).min(ids.len());
-        for &id in &ids[..count] {
-            let size = (api.heif_image_handle_get_metadata_size)(handle.0, id);
-            if !(1..=4 * 1024 * 1024).contains(&size) {
-                continue;
-            }
-            let mut data = vec![0u8; size];
-            if (api.heif_image_handle_get_metadata)(handle.0, id, data.as_mut_ptr().cast()).code
-                != 0
-            {
-                continue;
-            }
-            if let Some(found) = parse(&data) {
-                return Some(found);
-            }
-        }
+        ids.into_iter()
+            .take(n.max(0) as usize)
+            .filter_map(move |id| {
+                let size = (api.heif_image_handle_get_metadata_size)(handle.0, id);
+                if !(1..=4 * 1024 * 1024).contains(&size) || size > remaining {
+                    return None;
+                }
+                let mut data = Vec::<u8>::with_capacity(size);
+                if (api.heif_image_handle_get_metadata)(handle.0, id, data.as_mut_ptr().cast()).code
+                    != 0
+                {
+                    return None;
+                }
+                data.set_len(size);
+                remaining -= size;
+                Some(data)
+            })
     }
-    None
 }
 
 fn tmap(api: &Api, context: &Owned, primary: &Owned) -> Option<(u32, u32, crate::gain::Metadata)> {
@@ -699,8 +788,7 @@ fn decode_plane(
         let w = (api.heif_image_handle_get_width)(handle.0);
         let h = (api.heif_image_handle_get_height)(handle.0);
         dimensions(w, h, size, w.max(0) as usize * size)?;
-        // Use the declared primary only for speculative admission. The
-        // cache checks the actual decoded dimensions and any map together.
+        // The auxiliary receives only the unused part of the primary's budget.
         if let Some(available) = limit {
             let bytes = plane_size(w as u32, h as u32, size as u64, false);
             if bytes > available {
@@ -729,25 +817,25 @@ fn decode_plane(
             ));
         }
 
-        let mut profile = ptr::null_mut();
-        let mut status = (api.heif_image_handle_get_nclx_color_profile)(handle.0, &mut profile);
-        let from_handle = status.code == 0 && !profile.is_null();
-        if !from_handle {
-            status = (api.heif_image_get_nclx_color_profile)(image.0, &mut profile);
+        if let Some(available) = limit
+            && (width, height) != (w, h)
+        {
+            let bytes = plane_size(width as u32, height as u32, size as u64, false);
+            if bytes > available {
+                return Ok(Load::OverBudget(bytes));
+            }
         }
-        let nclx = if status.code == 0 && !profile.is_null() {
-            let tags = [
-                (*profile).primaries,
-                (*profile).transfer,
-                (*profile).matrix,
-                (*profile).full_range as i32,
-            ];
-            (api.heif_nclx_color_profile_free)(profile);
-            Some(tags)
-        } else {
-            None
-        };
-        let resolved = profile::resolve(api, &handle, nclx, from_handle);
+        let declared = handle_nclx(api, &handle);
+        let nclx = declared.or_else(|| {
+            let mut profile = ptr::null_mut();
+            let status = (api.heif_image_get_nclx_color_profile)(image.0, &mut profile);
+            if status.code == 0 {
+                nclx_tags(api, profile)
+            } else {
+                None
+            }
+        });
+        let resolved = profile::resolve(api, &handle, nclx, declared.is_some());
         let plane = Plane {
             _image: image,
             // Requesting interleaved RGBA also produces an alpha byte for
@@ -757,7 +845,7 @@ fn decode_plane(
             input: input.clone(),
             // Never label libheif's inferred stream defaults as a box
             // supplied by the container in the diagnostic panel.
-            nclx: if from_handle { nclx } else { None },
+            nclx: declared,
             icc: resolved.icc,
             data,
             width: width as u32,
@@ -777,6 +865,7 @@ fn decode_plane(
         Ok(Load::Ready(Image {
             width: plane.width(),
             height: plane.height(),
+            has_alpha: plane.has_alpha,
             pixels: Pixels::Heif(plane),
         }))
     }
@@ -785,6 +874,152 @@ fn decode_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_preserves_geometry_transfer_and_gamut() {
+        assert!(thumbnail_size([4000, 3000], [240, 180]));
+        assert!(thumbnail_size([3000, 4000], [181, 240]));
+        assert!(!thumbnail_size([4000, 3000], [239, 179]));
+        assert!(!thumbnail_size([4000, 3000], [240, 240]));
+        assert!(!thumbnail_size([4000, 3000], [180, 240]));
+        let p3 = profile::Resolved {
+            icc: true,
+            gamut: Some(1.),
+            transfer: 13,
+        };
+        assert!(thumbnail_color(p3, profile::Resolved { icc: false, ..p3 }));
+        assert!(!thumbnail_color(
+            p3,
+            profile::Resolved { transfer: 16, ..p3 }
+        ));
+        assert!(!thumbnail_color(
+            p3,
+            profile::Resolved { gamut: None, ..p3 }
+        ));
+        assert!(!thumbnail_color(
+            p3,
+            profile::Resolved {
+                gamut: Some(0.),
+                ..p3
+            }
+        ));
+        let untagged = profile::Resolved {
+            icc: false,
+            gamut: None,
+            transfer: 2,
+        };
+        assert!(thumbnail_allowed(untagged, 8));
+        assert!(!thumbnail_allowed(untagged, 10));
+        assert!(!thumbnail_allowed(
+            profile::Resolved {
+                icc: true,
+                ..untagged
+            },
+            8
+        ));
+        assert!(decoded_color(p3, Some(1.), [false; 4]));
+        assert!(!decoded_color(p3, Some(0.), [false; 4]));
+        for i in 0..4 {
+            let mut flags = [false; 4];
+            flags[i] = true;
+            assert!(!decoded_color(p3, Some(1.), flags));
+        }
+    }
+
+    #[test]
+    fn gain_map_admission_includes_both_planes_and_honors_cancellation() {
+        use crate::renderer::output::{Bitmap, ExportFormat, GainCodec};
+        let mut encoded = Vec::new();
+        let codec = GainCodec::Avif;
+        crate::gain::encode(
+            &mut encoded,
+            Bitmap {
+                format: ExportFormat::Gain(codec, false),
+                width: 64,
+                height: 64,
+                pixels: [0, 60, 0, 60, 0, 60, 0, 60].repeat(64 * 64),
+            },
+            codec,
+            false,
+        )
+        .unwrap();
+        let load = |request, cancel: &dyn Fn() -> bool| {
+            read_checked(
+                Path::new("test.avif"),
+                Some(encoded.clone()),
+                &mut Origin::default(),
+                request,
+                cancel,
+            )
+        };
+        let full = load(Request::Full(None), &|| false)
+            .unwrap()
+            .ready()
+            .unwrap();
+        let Pixels::Gain(pair) = &full.pixels else {
+            panic!("missing gain map")
+        };
+        let required = full.texture_bytes();
+        let preview = load(Request::Filmstrip, &|| false)
+            .unwrap()
+            .ready()
+            .unwrap();
+        assert!(matches!(preview.pixels, Pixels::Heif(_)));
+        assert_eq!(preview.texture_bytes(), pair.base.texture_bytes());
+        assert!(
+            matches!(load(Request::Full(Some(required - 1)), &|| false), Ok(Load::OverBudget(n)) if n == required)
+        );
+        assert!(
+            matches!(load(Request::Full(Some(required)), &|| false), Ok(Load::Ready(img)) if img.texture_bytes() == required)
+        );
+        let calls = std::cell::Cell::new(0);
+        let cancelled = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 5
+        };
+        assert!(load(Request::Full(None), &cancelled).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the pinned heif-enc encoder and libheif"]
+    fn embedded_thumbnail_decodes_instead_of_primary() {
+        use std::{fs, process::Command};
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let stem = std::env::temp_dir().join(format!("hdr-thumb-{}", std::process::id()));
+        let png = stem.with_extension("png");
+        let heic = stem.with_extension("heic");
+        let mut encoder = png::Encoder::new(fs::File::create(&png).unwrap(), 512, 320);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![125; 512 * 320 * 3])
+            .unwrap();
+        let result = Command::new(repo.join("external/encoders/x64/heif-enc.exe"))
+            .args(["-t", "256", "-o"])
+            .arg(&heic)
+            .arg(&png)
+            .output()
+            .unwrap();
+        fs::remove_file(png).unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let bytes = fs::read(&heic).unwrap();
+        fs::remove_file(&heic).unwrap();
+        let image = read(
+            &heic,
+            Some(bytes),
+            &mut Origin::default(),
+            Request::Filmstrip,
+        )
+        .unwrap()
+        .ready()
+        .unwrap();
+        assert_eq!((image.width, image.height), (256, 160));
+    }
 
     #[test]
     #[ignore = "requires the pinned avifenc encoder and libheif"]

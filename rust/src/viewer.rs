@@ -66,7 +66,7 @@ impl FocusKind {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Action {
     Page(Page),
     Open,
@@ -97,8 +97,9 @@ pub enum Message {
     Shortcut(Action, Arc<AtomicBool>),
     ZoomSliderStep(i32),
     ZoomSlider(f32),
-    ZoomFrame,
-    PanelFrame,
+    Frame,
+    RequestFrame,
+    SettingsError(String),
     PeakSliderStep(i32),
     Live(u64, live::Update),
     Preference(pages::Change),
@@ -140,6 +141,7 @@ pub enum Message {
     ReleaseScratch,
     Restored(u64, Key, Result<Box<Prepared>, String>),
     ResumePreload(Key),
+    First(Result<(Key, Box<Prepared>), String>),
     Ready(Key, Result<Load<Box<Prepared>>, String>),
     Drag(Contact),
 }
@@ -153,7 +155,7 @@ enum SurfaceBinding {
 
 #[derive(Default)]
 pub struct Viewer {
-    pending_key: Rc<Cell<Option<Arc<AtomicBool>>>>,
+    pending_key: ShortcutScope,
     live: live::Live,
     batch: crate::batch::Handle,
     renderer: Option<Renderer>,
@@ -199,12 +201,14 @@ pub struct Viewer {
     render_status_in_flight: bool,
     render_status_light: Option<bool>,
     focus_timer: Option<ComponentTimer>,
-    context_menu_synced: bool,
+    context_menu_requested: bool,
     right_wheel_zoom: Arc<AtomicBool>,
     idle: Option<ComponentTimer>,
     restore: fit::Restore,
     last_draw: Option<std::time::Instant>,
     settle_jump: Option<ComponentTimer>,
+    predecode: Option<cache::Predecode>,
+    first_worker: Option<(PathBuf, ComponentTask)>,
     worker: Option<(Key, ComponentTask)>,
     requested: Option<Key>,
     controls: Controls,
@@ -219,6 +223,7 @@ pub struct Viewer {
     diagnostics_open: bool,
     detail_expanded: std::collections::BTreeMap<&'static str, bool>,
     status: String,
+    status_cache: std::cell::RefCell<Option<chrome::Status>>,
     format: String,
     decoder: String,
     pub(super) last_export_status: Option<String>,
@@ -238,7 +243,11 @@ pub struct Viewer {
     steps: i32,
     magnification: Zoom,
     zoom_motion: Option<zoom::Motion>,
-    motion_settings: Option<windows::UI::ViewManagement::UISettings>,
+    animations_enabled: bool,
+    frame_now: Option<std::time::Instant>,
+    frames: Option<ElementObservation>,
+    moves: Rc<gesture::Moves>,
+    settings_writer: crate::settings::Writer,
     contacts: gesture::Contacts,
 }
 
@@ -266,9 +275,18 @@ impl Action {
 const MAX_RESTART_ACTION_ATTEMPTS: u8 = 2;
 const MAX_RENDER_STATUS_STYLE_ATTEMPTS: u8 = 2;
 
-impl Viewer {
-    fn shortcut_scope(&self, kind: FocusKind, control: impl Into<View>) -> Border {
-        let pending = self.pending_key.clone();
+#[derive(Clone, Default)]
+struct ShortcutScope(Rc<Cell<Option<Arc<AtomicBool>>>>);
+
+impl PartialEq for ShortcutScope {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl ShortcutScope {
+    fn wrap(&self, kind: FocusKind, control: impl Into<View>) -> Border {
+        let pending = self.0.clone();
         Border::new()
             .on_preview_key_down(RoutedCallback::new(move |key| {
                 if let Some(allowed) = pending.take()
@@ -279,6 +297,12 @@ impl Viewer {
                 false // let the focused control handle its own editing keys
             }))
             .content(control)
+    }
+}
+
+impl Viewer {
+    fn shortcut_scope(&self, kind: FocusKind, control: impl Into<View>) -> Border {
+        self.pending_key.wrap(kind, control)
     }
 
     // Reactor exposes Slider.StepFrequency (pointer snapping), but not
@@ -306,6 +330,46 @@ impl Viewer {
                 }))
                 .content(slider),
         )
+    }
+
+    fn frame_now(&self) -> std::time::Instant {
+        self.frame_now.unwrap_or_else(std::time::Instant::now)
+    }
+
+    fn sync_frames(&mut self, ctx: &ComponentContext<Self>) {
+        // Keep a burst on one subscription until a frame has no input.
+        let active = self.moves.pending()
+            || self.moves.sampled.get()
+            || self.zoom_motion.is_some()
+            || self.panels.moving()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(Renderer::pending_present);
+        self.moves.observing.set(active);
+        if !active {
+            self.frames = None;
+        } else if self.frames.is_none() {
+            let sender = ctx.sender();
+            self.frames = Some(self.panel.observe_surface(move |event| {
+                if matches!(event, SwapChainPanelEvent::Rendering) {
+                    _ = sender.send(Message::Frame);
+                }
+            }));
+        }
+    }
+
+    fn apply_moves(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        for contact in self.moves.take() {
+            self.handle(Message::Drag(contact), ctx)?;
+        }
+        if let Some(point) = self.moves.crop.take() {
+            self.handle(Message::Crop(crop::Update::Move(point)), ctx)?;
+        }
+        if let Some(value) = self.moves.split.take() {
+            self.handle(Message::Tools(analysis::Update::Position(value)), ctx)?;
+        }
+        Ok(())
     }
 
     fn draw_inner(&mut self, mark_analysis_dirty: bool) -> Result<(), String> {
@@ -359,7 +423,11 @@ impl Viewer {
         self.loading = false;
         self.opening_at_launch = false;
         self.attaching = false;
-        let requested_path = self.requested.take().map(|k| k.path);
+        let first_path = self.first_worker.take().map(|(path, task)| {
+            task.cancel();
+            path
+        });
+        let requested_path = self.requested.take().map(|k| k.path).or(first_path);
         let resume_path = self
             .pending
             .take()
@@ -367,6 +435,7 @@ impl Viewer {
             .or_else(|| self.current.as_ref().map(|k| k.path.clone()));
         let previous_binding = self.binding.take().or_else(|| self.pending_binding.take());
         self.renderer = None;
+        self.status_cache.get_mut().take();
         (previous_binding, resume_path)
     }
 
@@ -478,6 +547,7 @@ impl Viewer {
     fn finish_attached(&mut self, result: Result<(), String>) -> Result<Option<PathBuf>, String> {
         self.attaching = false;
         if let Err(e) = result {
+            self.predecode = None;
             if let Some(binding) = self.binding.take() {
                 self.pending_binding = Some(binding);
             }
@@ -609,6 +679,12 @@ impl Viewer {
             return Ok(());
         }
         let resized = self.viewport != (width, height) || self.viewport_scale != (scale_x, scale_y);
+        if !resized
+            && self.renderer.is_some()
+            && self.binding == Some(SurfaceBinding::Panel(binding))
+        {
+            return Ok(());
+        }
         if resized {
             self.finish_zoom();
         }
@@ -699,6 +775,19 @@ impl Viewer {
         }
         self.direction = if steps < 0 { -1 } else { 1 };
         self.retry = files::retry_direction(steps);
+        if let Some(first) = self.predecode.take()
+            && steps == 0
+            && path == first.path
+            && !self.reload
+            && let Some(renderer) = self.renderer.as_ref()
+        {
+            let device = renderer.uploader();
+            let worker = ctx.spawn_background(move |cancel| {
+                Message::First(first.submit(&device, move || cancel.is_cancelled()))
+            });
+            self.first_worker = Some((path, worker));
+            return;
+        }
         let catalog = self.catalog.clone();
         let explicit = self.explicit.clone();
         ctx.spawn_background(move |cancel| {
@@ -754,8 +843,20 @@ impl Viewer {
         }
         let target = key.clone();
         let task = ctx.spawn_background(move |cancel| {
-            let result = target.prepare(&device, limit, || cancel.is_cancelled());
-            Message::Ready(target, result)
+            use crate::decode::Container;
+            let kind = Container::from_extension(&target.path);
+            let prepare = move || {
+                let result = target.prepare(&device, limit, || cancel.is_cancelled());
+                Message::Ready(target, result)
+            };
+            match kind {
+                Container::Heif
+                | Container::Avif
+                | Container::Jxl
+                | Container::Exr
+                | Container::Radiance => prepare(),
+                _ => crate::decode::on_imaging_worker(prepare),
+            }
         });
         self.worker = Some((key, task));
         Ok(())
@@ -834,6 +935,9 @@ impl Viewer {
     ) -> Result<(), String> {
         self.loading = false;
         self.live.reset();
+        self.moves.split.take();
+        self.moves.crop.take();
+        self.status_cache.get_mut().take();
         self.has_gain = texture.has_gain();
         self.hdr = texture.is_hdr();
         if let Some(job) = self.exif_job.take() {
@@ -903,8 +1007,6 @@ impl Viewer {
             self.kind,
             self.controls.prefs.loading.skip_cloud,
         );
-        self.context_menu_synced = false;
-        _ = ctx.run_window(|_| Message::SyncContextMenu);
         if let Some(last) = self.skipped.last() {
             self.error = Some(tr!(
                 SkippedImages,
@@ -958,9 +1060,33 @@ impl Viewer {
         }
     }
 
+    fn canvas_menu_visible(&self) -> bool {
+        self.page == Page::Image && self.current.is_some() && self.crop.is_none()
+    }
+
+    fn sync_canvas_menu(&mut self, has_root: bool, schedule: impl FnOnce() -> bool) {
+        // Reactor retains the flyout when only the current image changes.
+        // Decorate it after the menu mounts or the XamlRoot becomes available.
+        if self.canvas_menu_visible() {
+            if has_root && !self.context_menu_requested {
+                self.context_menu_requested = schedule();
+            }
+        } else if self.context_menu_requested {
+            self.context_menu_requested = false;
+            if let Some(menu) = &self.overflow {
+                menu.canvas_menu.clear();
+            }
+        }
+    }
+
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        if matches!(message, Message::Crop(crop::Update::End))
+            && let Some(point) = self.moves.crop.take()
+        {
+            self.handle(Message::Crop(crop::Update::Move(point)), ctx)?;
+        }
         // Restore the canvas menu even if a page or modal consumes the release.
-        if matches!(message, Message::Drag(Contact::Up(_)))
+        if matches!(message, Message::Drag(Contact::Up(_) | Contact::Cancel))
             && let Some(menu) = &self.overflow
         {
             menu.canvas_menu.resume();
@@ -1003,8 +1129,19 @@ impl Viewer {
             return Ok(());
         }
         match message {
-            Message::ZoomFrame => self.zoom_frame(ctx)?,
-            Message::PanelFrame => self.panel_tick(),
+            Message::RequestFrame => {}
+            Message::Frame => {
+                let last_draw = self.last_draw;
+                self.moves.sampled.set(self.moves.pending());
+                self.apply_moves(ctx)?;
+                self.zoom_frame()?;
+                if last_draw == self.last_draw
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.present()?;
+                }
+            }
+            Message::SettingsError(error) => return Err(error),
             Message::ZoomSlider(_) | Message::ZoomSliderStep(_)
                 if self.page != Page::Image || self.file_actions.modal() => {}
             Message::ZoomSlider(value) => {
@@ -1108,6 +1245,9 @@ impl Viewer {
                 if self.file_actions.busy() {
                     return Err(tr!(StatusExportAlreadyInProgress).into());
                 }
+                self.settings_writer
+                    .flush()
+                    .map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
                 let launch = || -> std::io::Result<()> {
                     let mut process = std::process::Command::new(std::env::current_exe()?);
                     // Restarting a secondary window must also leave the primary alone.
@@ -1134,7 +1274,7 @@ impl Viewer {
             }
             Message::Preference(change) => {
                 if self.page == Page::Settings {
-                    self.change_preference(change)?;
+                    self.change_preference(ctx, change)?;
                 }
             }
             Message::Action(Action::Page(page)) => {
@@ -1157,6 +1297,7 @@ impl Viewer {
             }
             Message::Window(window) => {
                 let sender = ctx.completion();
+                self.context_menu_requested = false;
                 self.overflow = crate::overflow::subscribe(window, move || {
                     _ = sender.clone().complete(Message::SyncCommands);
                 })
@@ -1215,7 +1356,7 @@ impl Viewer {
                     gesture::TouchpadAction::Ignore => {}
                     gesture::TouchpadAction::Pinch(delta) => {
                         self.navigation.show(ctx);
-                        self.wheel_zoom(ctx, delta, point)?;
+                        self.wheel_zoom(delta, point)?;
                     }
                     gesture::TouchpadAction::Pan(dx, dy) => {
                         self.navigation.show(ctx);
@@ -1223,7 +1364,7 @@ impl Viewer {
                     }
                     gesture::TouchpadAction::RightWheelZoom(delta) => {
                         self.navigation.show(ctx);
-                        self.wheel_zoom(ctx, delta, point)?;
+                        self.wheel_zoom(delta, point)?;
                     }
                     gesture::TouchpadAction::MouseWheel => {
                         self.navigation.show(ctx);
@@ -1232,7 +1373,7 @@ impl Viewer {
                             event.ctrl,
                             self.controls.prefs.wheel_zoom,
                         ) {
-                            navigation::Wheel::Zoom => self.wheel_zoom(ctx, event.delta, point)?,
+                            navigation::Wheel::Zoom => self.wheel_zoom(event.delta, point)?,
                             navigation::Wheel::Step(steps) => {
                                 self.handle(Message::Action(Action::Step(steps)), ctx)?
                             }
@@ -1261,24 +1402,12 @@ impl Viewer {
             Message::WindowEvent(display::WindowEvent::CloseDialog) => {
                 self.file_actions.close_with_window(ctx);
             }
-            Message::SyncCommands => {
-                self.sync_commands(ctx);
-                if !self.context_menu_synced
-                    && self.current.is_some()
-                    && let Some(menu) = &self.overflow
-                    && menu.has_root()
-                {
-                    menu.enhance_context_menu(&Self::context_menu_specs());
-                    self.context_menu_synced = true;
-                }
-            }
+            Message::SyncCommands => self.sync_commands(ctx),
             Message::SyncContextMenu => {
-                if self.current.is_some()
+                if self.canvas_menu_visible()
                     && let Some(menu) = &self.overflow
-                    && menu.has_root()
                 {
                     menu.enhance_context_menu(&Self::context_menu_specs());
-                    self.context_menu_synced = true;
                 }
             }
             Message::StyleDeleteDialog => {
@@ -1348,13 +1477,21 @@ impl Viewer {
                     }
                 }
             }
-            Message::WindowEvent(display::WindowEvent::Output) => {
+            Message::WindowEvent(
+                event @ (display::WindowEvent::Settings | display::WindowEvent::Output),
+            ) => {
+                if matches!(event, display::WindowEvent::Settings) {
+                    self.animations_enabled = Self::system_animations();
+                }
                 self.display_timer = Some(ctx.set_timeout(
                     std::time::Duration::from_millis(180),
                     Message::Action(Action::Refresh),
                 ));
             }
-            Message::Action(Action::Refresh) => self.refresh(ctx),
+            Message::Action(Action::Refresh) => {
+                self.status_cache.get_mut().take();
+                self.refresh(ctx)
+            }
             Message::Display(display) => {
                 self.display_task = None;
                 let display = display.unwrap_or_default();
@@ -1571,6 +1708,7 @@ impl Viewer {
                     }
                     self.navigation.update(ctx, album.available());
                     let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
+                    self.strip.estimate_width(self.chrome.width);
                     self.strip
                         .select(album, preview, self.controls.prefs.filmstrip);
                     if self.strip_visible() {
@@ -1640,6 +1778,21 @@ impl Viewer {
                     }
                 }
             }
+            Message::First(result) => {
+                let Some((_, task)) = self.first_worker.take() else {
+                    return Ok(());
+                };
+                match result {
+                    Ok((key, item)) => {
+                        // Reuse the normal completion checks for redirects, scratch
+                        // cleanup, texture selection and neighbour scheduling.
+                        self.worker = Some((key.clone(), task));
+                        self.requested = Some(key.clone());
+                        return self.handle(Message::Ready(key, Ok(Load::Ready(item))), ctx);
+                    }
+                    Err(e) => return self.handle(Message::Located(Err(e), Vec::new()), ctx),
+                }
+            }
             Message::Ready(key, result) => {
                 if let Ok(Load::Ready(item)) = &result
                     && item.needs_cleanup()
@@ -1705,7 +1858,7 @@ impl Viewer {
                 }
             }
             Message::Action(action @ (Action::Zoom(_) | Action::Scale(_))) => {
-                self.change_zoom(ctx, action)?
+                self.change_zoom(action)?
             }
             Message::Action(action) => {
                 let previous = self.controls;
@@ -1789,10 +1942,7 @@ impl Viewer {
                         self.draw()?;
                     }
                     if previous.prefs != self.controls.prefs {
-                        self.controls
-                            .prefs
-                            .save()
-                            .map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
+                        self.save_preferences(ctx, self.controls.prefs)?;
                     }
                 }
             }
@@ -2289,10 +2439,18 @@ pub(crate) fn window_visuals() -> WindowVisuals {
 }
 
 impl Component for Viewer {
-    type Input = (Vec<PathBuf>, Preferences, crate::activation::Startup);
+    type Input = (
+        Vec<PathBuf>,
+        Preferences,
+        crate::activation::Startup,
+        cache::LaunchImage,
+    );
     type Message = Message;
 
-    fn create((path, preferences, startup): &Self::Input, ctx: &ComponentContext<Self>) -> Self {
+    fn create(
+        (path, preferences, startup, first): &Self::Input,
+        ctx: &ComponentContext<Self>,
+    ) -> Self {
         let visuals = window_visuals();
         let navigation = navigation::Navigation::default();
         let file_actions = actions::FileActions::default();
@@ -2326,7 +2484,9 @@ impl Component for Viewer {
                 ..Controls::default()
             },
             visuals,
+            animations_enabled: Self::system_animations(),
             _observation: Some(observation),
+            predecode: first.take(),
             pending: path.first().cloned(),
             opening_at_launch: !path.is_empty(),
             explicit: (path.len() > 1).then(|| Arc::from(path.clone())),
@@ -2335,6 +2495,7 @@ impl Component for Viewer {
     }
 
     fn update(&mut self, message: Message, ctx: &ComponentContext<Self>) {
+        self.frame_now = Some(std::time::Instant::now());
         let previous_layout = self.panel_layout();
         if let Err(message) = self.handle(message, ctx)
             && !self.recover_device_lost(ctx)
@@ -2365,7 +2526,9 @@ impl Component for Viewer {
         if self.current.is_none() && !self.loading {
             self.crop = None;
         }
+        self.sync_canvas_menu(has_root, || ctx.run_window(|_| Message::SyncContextMenu));
         self.sync_panels(previous_layout, ctx);
+        self.sync_frames(ctx);
         self.queue_commands(ctx);
         self.sync_fit(ctx);
         self.sync_analysis(ctx);
@@ -2459,9 +2622,18 @@ impl Component for Viewer {
             );
         }
 
+        let moves = self.moves.clone();
         let move_sender = ctx.sender();
-        let press_sender = ctx.sender();
-        let release_sender = ctx.sender();
+        let contacts = self.moves.clone();
+        let sender = ctx.sender();
+        let transition = Callback::new(move |event| {
+            for sample in contacts.transition(event) {
+                _ = sender.send(Message::Drag(sample));
+            }
+        });
+        let press = transition.clone();
+        let release = transition.clone();
+        let cancel = Callback::new(move |()| transition.call(Contact::Cancel));
         let canvas_menu = self
             .overflow
             .as_ref()
@@ -2489,16 +2661,16 @@ impl Component for Viewer {
             .capture_pointer_on_press(true)
             .on_pointer_pressed(RoutedCallback::new(move |p: PointerEventInfo| {
                 on_press.store(false, Ordering::Relaxed);
-                _ = press_sender.send(Message::Drag(if p.is_left_button_pressed {
+                press.call(if p.is_left_button_pressed {
                     Contact::Down(p.pointer_id, (p.x, p.y))
                 } else {
                     Contact::Cancel
-                }));
+                });
                 false
             }))
             .on_pointer_moved(move |p: PointerEventInfo| {
-                if p.is_left_button_pressed {
-                    _ = move_sender.send(Message::Drag(Contact::Move(p.pointer_id, (p.x, p.y))));
+                if p.is_left_button_pressed && moves.record(p.pointer_id, (p.x, p.y)) {
+                    _ = move_sender.send(Message::RequestFrame);
                 }
                 if let Some(sample) = &sampler {
                     sample(p.x, p.y);
@@ -2510,11 +2682,11 @@ impl Component for Viewer {
                 {
                     menu.suspend();
                 }
-                _ = release_sender.send(Message::Drag(Contact::Up(p.pointer_id)));
+                release.call(Contact::Up(p.pointer_id));
                 false
             }))
-            .on_pointer_canceled(ctx.callback(|()| Message::Drag(Contact::Cancel)))
-            .on_pointer_capture_lost(ctx.callback(|()| Message::Drag(Contact::Cancel)))
+            .on_pointer_canceled(cancel.clone())
+            .on_pointer_capture_lost(cancel)
             .on_double_tapped(action(Action::Scale(Zoom::Fit)));
 
         let scene = self.navigation.overlay(
@@ -2522,9 +2694,9 @@ impl Component for Viewer {
             ctx,
             viewing && self.crop.is_none(),
             self.light(),
-            self.animations_enabled_cached(),
+            self.animations_enabled,
         );
-        let scene = if viewing && loaded && self.crop.is_none() {
+        let scene = if self.canvas_menu_visible() {
             scene.menu(self.context_menu(ctx))
         } else {
             scene
@@ -2535,7 +2707,7 @@ impl Component for Viewer {
         if !viewing {
             content.push(keyed("page", self.page_view(ctx)));
         } else if let Some(crop) = &self.crop {
-            content.push(keyed("crop", crop.overlay(ctx, self.viewport)));
+            content.push(keyed("crop", crop.overlay(ctx, self.viewport, &self.moves)));
             content.push(keyed("crop-tools", crop.panel(ctx, self)));
             content.push(keyed("toolbar", self.toolbar(ctx)));
         } else if self.opening_at_launch {
@@ -2581,7 +2753,7 @@ impl Component for Viewer {
         }
         let key_sender = ctx.sender();
         let modal = self.file_actions.modal_guard.clone();
-        let pending = self.pending_key.clone();
+        let pending = self.pending_key.0.clone();
         let cropping = self.crop.is_some();
         let keys = RoutedCallback::new(move |key| {
             pending.take();

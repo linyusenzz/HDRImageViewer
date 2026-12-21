@@ -324,6 +324,19 @@ fn video_metadata_bit_depth_brands_hdr_signal_and_unknown_hevc_profile() {
     assert!(vp9_pq.has_hdr_signal());
     assert!(vp9_pq.signal().contains("PQ"));
 
+    for length in [8, 9] {
+        let children = [
+            atom_bytes(b"vpcC", &[1, 0, 0, 0, 2, 41, 0xa2, 9, 16][..length]),
+            atom_bytes(b"colr", b"nclx\0\x09\0\x10\0\x09"),
+        ]
+        .concat();
+        let video = probe_track(b"mp42\0\0\0\0vp09", b"vp09", &children);
+        assert!(video.signal().contains("10 bit"));
+        assert!(video.signal().contains("PQ"));
+        assert!(!video.signal().contains(tr!(LimitedRange)));
+        assert!(!video.signal().contains(tr!(FullRange)));
+    }
+
     let avcc_10 = [
         1, 110, 0, 41, 0xff, 0xe1, 0, 3, 0x67, 0x6e, 0x00, 1, 0, 2, 0x68, 0xce, 0xfd, 0xfa, 0xfa, 0,
     ];
@@ -392,6 +405,9 @@ fn prefers_embedded_then_mov_without_hydrating_offline_files() {
     }
     let still_key = Key::read(still).unwrap();
     let offline_sidecar = locate(&still_key, Container::Jpeg, true, |_| false, || false).unwrap();
+    assert!(
+        matches!(offline_sidecar.clone().open_cancellable(|| true), Err(e) if e == tr!(LoadingCancelled))
+    );
     assert!(
         offline_sidecar.embedded.is_none()
             && offline_sidecar.offline

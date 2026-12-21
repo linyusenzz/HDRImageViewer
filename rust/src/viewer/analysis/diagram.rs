@@ -15,15 +15,11 @@ impl Viewer {
         use crate::renderer::analysis::CHANNELS;
         let [r, g, b] = self.tools.layers.surface();
         let width = histogram_width(self.inspector_width());
-        let bitmap = snapshot.map(|s| s.histogram.clone()).unwrap_or_else(|| {
-            self.tools
-                .empty_histogram
-                .get_or_init(|| crate::renderer::analysis::empty_histogram(self.tools.layers.light))
-                .clone()
-        });
+        let bitmap = snapshot
+            .map(|s| s.histogram.clone())
+            .or_else(|| self.tools.empty_histogram.clone());
         let mut chart = vec![View::from(
-            Image::new()
-                .source_data(EncodedImage::new(bitmap))
+            plot_image(bitmap)
                 .stretch(Stretch::Fill)
                 .automation_id("LuminanceHistogram")
                 .automation_name(tr!(HistogramDescription)),
@@ -182,7 +178,7 @@ impl Viewer {
             ))
     }
 
-    pub(super) fn xy_plot(&self, bitmap: Arc<[u8]>, comparison: bool) -> View {
+    pub(super) fn xy_plot(&self, bitmap: Option<Arc<[u8]>>, comparison: bool) -> View {
         let layers = self.tools.layers;
         let width = gamut_width(self.inspector_width());
         let plot = width - 50.;
@@ -206,8 +202,7 @@ impl Viewer {
             ("ChromaticityCanvas", tr!(GamutDiagramDescription))
         };
         let mut display = vec![View::from(
-            Image::new()
-                .source_data(EncodedImage::new(bitmap))
+            plot_image(bitmap)
                 .stretch(Stretch::Fill)
                 .width(plot)
                 .height(height)
@@ -283,6 +278,14 @@ impl Viewer {
             .automation_id("GamutPlotSurface")
             .content(Grid::new().children(display))
             .into()
+    }
+}
+
+fn plot_image(bitmap: Option<Arc<[u8]>>) -> Image {
+    let image = Image::new();
+    match bitmap {
+        Some(bytes) => image.source_data(EncodedImage::new(bytes)),
+        None => image,
     }
 }
 

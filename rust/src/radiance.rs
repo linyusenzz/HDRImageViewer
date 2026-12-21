@@ -1,7 +1,11 @@
 //! Radiance RGBE / XYZE, decoded one scanline at a time into scene-linear RGBA16F.
-use super::{Image, Load, MAX_SOURCE_SIDE, Pixels, pixel_count, plane_size};
+use super::{
+    Image, Load, MAX_SOURCE_SIDE, Pixels, Scratch, partition, pixel_count, pixel_workers,
+    plane_size,
+};
 use crate::exr::f32_to_half;
 use std::io::{self, BufRead, Error, ErrorKind::InvalidData, Read};
+use std::mem::MaybeUninit;
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 const MAX_PREVIEW_SOURCE_PIXELS: u64 = 268_435_456;
@@ -63,6 +67,8 @@ pub(super) fn decode(
     mut input: impl BufRead,
     max_side: Option<u32>,
     limit: Option<u64>,
+    scratch: &Scratch,
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<Load<Image>> {
     let mut header = input.by_ref().take(MAX_HEADER_BYTES);
     let mut line = Vec::with_capacity(128);
@@ -182,46 +188,26 @@ pub(super) fn decode(
             (2.0_f64.powi(i as i32 - 136) / exposure).min(65504.0) as f32
         }
     });
-    let decode_rgb = |[x, y, z, e]: [u8; 4]| -> [f32; 3] {
-        let scale = scales[e as usize];
-        if scale == 0.0 {
-            return [0.0; 3];
-        }
-        let x = if x == 0 {
-            0.0
-        } else {
-            (x as f32 + 0.5) * scale
-        };
-        let y = if y == 0 {
-            0.0
-        } else {
-            (y as f32 + 0.5) * scale
-        };
-        let z = if z == 0 {
-            0.0
-        } else {
-            (z as f32 + 0.5) * scale
-        };
-        let rgb = if xyze {
-            [
-                3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
-                -0.969266 * x + 1.8760108 * y + 0.041556 * z,
-                0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
-            ]
-        } else {
-            [x, y, z]
-        };
-        rgb.map(|v| v.clamp(-65504.0, 65504.0))
+    let mut half = scratch.word_buffer(count * 4);
+    let pixels = half.spare_capacity_mut()[..count * 4]
+        .as_chunks_mut::<4>()
+        .0;
+    let layout = Layout {
+        rows: rows as usize,
+        cols: cols as usize,
+        transpose,
+        flip_rows,
+        flip_cols,
     };
-
-    let mut row = vec![[0u8; 4]; cols as usize];
-    let mut half = vec![0u16; count * 4];
     if target.is_some() {
+        let mut row = vec![[MaybeUninit::uninit(); 4]; cols as usize];
+        let decode_rgb = if xyze { rgb::<true> } else { rgb::<false> };
         let x_map = build_box_spans(width, out_width);
         let y_map = build_box_spans(height, out_height);
         let mut accum = vec![[0.0_f32; 4]; count];
         for r in 0..rows {
-            scanline(&mut input, &mut row)?;
+            // Preserve the source order of additions for the preview filter.
+            let row = layout.read_rows(&mut input, r as usize, &mut row, false, cancelled)?;
             let a = if flip_rows { rows - 1 - r } else { r };
             for (c, &rgbe) in row.iter().enumerate() {
                 let b = if flip_cols {
@@ -230,7 +216,7 @@ pub(super) fn decode(
                     c as u32
                 };
                 let (u, v) = if transpose { (a, b) } else { (b, a) };
-                let [red, green, blue] = decode_rgb(rgbe);
+                let [red, green, blue] = decode_rgb(rgbe, &scales);
                 let xs = x_map[u as usize];
                 let ys = y_map[v as usize];
                 let mut add = |dx: u32, dy: u32, w: f32| {
@@ -254,58 +240,191 @@ pub(super) fn decode(
                 }
             }
         }
-        for (dst, &[sr, sg, sb, sw]) in half.as_chunks_mut::<4>().0.iter_mut().zip(&accum) {
+        for (dst, &[sr, sg, sb, sw]) in pixels.iter_mut().zip(&accum) {
             let inv_w = if sw > 0.0 { 1.0 / sw } else { 0.0 };
             *dst = [
                 f32_to_half(sr * inv_w),
                 f32_to_half(sg * inv_w),
                 f32_to_half(sb * inv_w),
                 OPAQUE_ALPHA_HALF,
-            ];
+            ]
+            .map(MaybeUninit::new);
         }
+    } else if xyze {
+        layout.full::<true>(pixels, &scales, &mut input, cancelled)?;
     } else {
-        let pixels = half.as_chunks_mut::<4>().0;
-        for r in 0..rows {
-            scanline(&mut input, &mut row)?;
-            let a = if flip_rows { rows - 1 - r } else { r };
-            for (c, &rgbe) in row.iter().enumerate() {
-                let b = if flip_cols {
-                    cols - 1 - c as u32
-                } else {
-                    c as u32
-                };
-                let (u, v) = if transpose { (a, b) } else { (b, a) };
-                let [red, green, blue] = decode_rgb(rgbe);
-                pixels[(v * width + u) as usize] = [
-                    f32_to_half(red),
-                    f32_to_half(green),
-                    f32_to_half(blue),
-                    OPAQUE_ALPHA_HALF,
-                ];
-            }
-        }
+        layout.full::<false>(pixels, &scales, &mut input, cancelled)?;
     }
+    // SAFETY: the preview initializes every accumulator's RGBA output. Full
+    // decode fills each row exactly once, including transposed/flipped axes.
+    // Truncation, cancellation and worker failure all exit before this point.
+    unsafe { half.set_len(count * 4) };
     Ok(Load::Ready(Image {
         width: out_width,
         height: out_height,
+        has_alpha: false,
         pixels: Pixels::Half(half, 0.0),
     }))
 }
 
-fn scanline(input: &mut impl Read, row: &mut [[u8; 4]]) -> io::Result<()> {
-    let mut packet = [0; 4];
-    input.read_exact(&mut packet)?;
+#[inline]
+fn rgb<const XYZE: bool>([x, y, z, e]: [u8; 4], scales: &[f32; 256]) -> [f32; 3] {
+    let scale = scales[e as usize];
+    if scale == 0.0 {
+        return [0.0; 3];
+    }
+    let x = if x == 0 {
+        0.0
+    } else {
+        (x as f32 + 0.5) * scale
+    };
+    let y = if y == 0 {
+        0.0
+    } else {
+        (y as f32 + 0.5) * scale
+    };
+    let z = if z == 0 {
+        0.0
+    } else {
+        (z as f32 + 0.5) * scale
+    };
+    let rgb = if XYZE {
+        [
+            3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+            -0.969266 * x + 1.8760108 * y + 0.041556 * z,
+            0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
+        ]
+    } else {
+        [x, y, z]
+    };
+    rgb.map(|v| v.clamp(-65504.0, 65504.0))
+}
+
+type Pixel = [MaybeUninit<u16>; 4];
+type Rgbe = [MaybeUninit<u8>; 4];
+
+struct Layout {
+    rows: usize,
+    cols: usize,
+    transpose: bool,
+    flip_rows: bool,
+    flip_cols: bool,
+}
+
+impl Layout {
+    fn read_rows<'a>(
+        &self,
+        input: &mut impl BufRead,
+        start: usize,
+        buffer: &'a mut [Rgbe],
+        orient: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<&'a [[u8; 4]]> {
+        let n = buffer.len() / self.cols;
+        assert_eq!(buffer.len(), n * self.cols);
+        for i in 0..n {
+            if (start + i).is_multiple_of(64) && cancelled() {
+                return Err(io::Error::other(tr!(LoadingCancelled)));
+            }
+            let j = if orient && self.flip_rows {
+                n - 1 - i
+            } else {
+                i
+            };
+            let row = &mut buffer[j * self.cols..(j + 1) * self.cols];
+            scanline(input, row)?;
+            if orient && self.flip_cols {
+                row.reverse();
+            }
+        }
+        // SAFETY: every scanline either returns an error or writes all four
+        // channels of each pixel. Reversing the row order is a permutation.
+        Ok(unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), buffer.len()) })
+    }
+
+    fn full<const XYZE: bool>(
+        &self,
+        pixels: &mut [Pixel],
+        scales: &[f32; 256],
+        input: &mut impl BufRead,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        let Self {
+            rows,
+            cols,
+            transpose,
+            flip_rows,
+            ..
+        } = *self;
+        let workers = pixel_workers(pixels.len());
+        // Decode RLE serially into bounded groups of complete scanlines.
+        // For a single worker keep the one-row footprint.
+        let batch = if workers == 1 {
+            1
+        } else {
+            (1_048_576 / cols).min(rows)
+        };
+        let mut buffer = vec![[MaybeUninit::uninit(); 4]; batch * cols];
+        let convert = |p| {
+            let [r, g, b] = rgb::<XYZE>(p, scales);
+            [
+                f32_to_half(r),
+                f32_to_half(g),
+                f32_to_half(b),
+                OPAQUE_ALPHA_HALF,
+            ]
+            .map(MaybeUninit::new)
+        };
+        for start in (0..rows).step_by(batch) {
+            let n = batch.min(rows - start);
+            let buf = self.read_rows(input, start, &mut buffer[..n * cols], true, cancelled)?;
+            let offset = if flip_rows { rows - start - n } else { start };
+            if transpose {
+                // Destination rows are independent, even when the scanlines
+                // are columns. Write only this group's contiguous span.
+                partition(pixels, cols.div_ceil(workers) * rows, |index, part| {
+                    for (j, row) in part.chunks_exact_mut(rows).enumerate() {
+                        let col = index / rows + j;
+                        for (i, dst) in row[offset..offset + n].iter_mut().enumerate() {
+                            *dst = convert(buf[i * cols + col]);
+                        }
+                    }
+                });
+            } else {
+                let dst = &mut pixels[offset * cols..(offset + n) * cols];
+                partition(dst, buf.len().div_ceil(workers), |index, part| {
+                    for (dst, &src) in part.iter_mut().zip(&buf[index..]) {
+                        *dst = convert(src);
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn read_packet<const N: usize>(input: &mut impl BufRead) -> io::Result<[u8; N]> {
+    if let Some(&bytes) = input.fill_buf()?.first_chunk::<N>() {
+        input.consume(N);
+        return Ok(bytes);
+    }
+    let mut bytes = [0; N];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn scanline(input: &mut impl BufRead, row: &mut [Rgbe]) -> io::Result<()> {
+    let mut packet = read_packet::<4>(input)?;
     if (8..=0x7fff).contains(&row.len()) && packet[..2] == [2, 2] && packet[2] < 128 {
         if u16::from_be_bytes([packet[2], packet[3]]) as usize != row.len() {
             return Err(bad("Radiance scanline width mismatch"));
         }
         // Adaptive RLE has an independent stream for each channel.
-        let mut buf = [0; 128];
         for channel in 0..4 {
             let mut remaining = &mut row[..];
             while !remaining.is_empty() {
-                input.read_exact(&mut buf[..1])?;
-                let code = buf[0] as usize;
+                let code = read_packet::<1>(input)?[0] as usize;
                 let len = if code > 128 { code - 128 } else { code };
                 if len == 0 || len > remaining.len() {
                     return Err(bad("Invalid Radiance RLE packet"));
@@ -313,15 +432,24 @@ fn scanline(input: &mut impl Read, row: &mut [[u8; 4]]) -> io::Result<()> {
                 let (run, tail) = remaining.split_at_mut(len);
                 remaining = tail;
                 if code > 128 {
-                    input.read_exact(&mut buf[..1])?;
-                    let value = buf[0];
+                    let [value] = read_packet(input)?;
                     for pixel in run {
-                        pixel[channel] = value;
+                        pixel[channel].write(value);
                     }
                 } else {
-                    input.read_exact(&mut buf[..len])?;
-                    for (pixel, &value) in run.iter_mut().zip(&buf[..len]) {
-                        pixel[channel] = value;
+                    let mut literal = run;
+                    while !literal.is_empty() {
+                        let bytes = input.fill_buf()?;
+                        if bytes.is_empty() {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
+                        }
+                        let take = bytes.len().min(literal.len());
+                        let (part, tail) = literal.split_at_mut(take);
+                        for (pixel, &value) in part.iter_mut().zip(bytes) {
+                            pixel[channel].write(value);
+                        }
+                        input.consume(take);
+                        literal = tail;
                     }
                 }
             }
@@ -344,14 +472,33 @@ fn scanline(input: &mut impl Read, row: &mut [[u8; 4]]) -> io::Result<()> {
                 pos += len;
                 shift += 8;
             } else {
-                row[pos] = packet;
+                row[pos] = packet.map(MaybeUninit::new);
                 pos += 1;
                 shift = 0;
             }
             if pos == row.len() {
                 break;
             }
-            input.read_exact(&mut packet)?;
+            // Process runs of flat RGBE values in the current buffer.
+            // A legacy repeat or a split packet returns to the slow path.
+            let bytes = input.fill_buf()?;
+            let mut used = 0;
+            for (&value, dst) in bytes.as_chunks::<4>().0.iter().zip(&mut row[pos..]) {
+                if value[..3] == [1, 1, 1] {
+                    break;
+                }
+                *dst = value.map(MaybeUninit::new);
+                used += 1;
+            }
+            if used != 0 {
+                input.consume(used * 4);
+                pos += used;
+                shift = 0;
+                if pos == row.len() {
+                    break;
+                }
+            }
+            packet = read_packet(input)?;
         }
     }
     Ok(())
@@ -362,7 +509,16 @@ mod tests {
     use super::*;
     use crate::exr::half_to_f32;
 
+    fn decode(
+        input: impl BufRead,
+        max_side: Option<u32>,
+        limit: Option<u64>,
+    ) -> io::Result<Load<Image>> {
+        super::decode(input, max_side, limit, &Scratch::default(), &|| false)
+    }
+
     fn half_rgba(image: Image) -> Vec<[f32; 4]> {
+        assert!(!image.has_alpha);
         let Pixels::Half(half, gamut) = image.pixels else {
             panic!("expected scene-linear Pixels::Half");
         };
@@ -376,6 +532,80 @@ mod tests {
                 p.map(half_to_f32)
             })
             .collect()
+    }
+
+    #[test]
+    fn cancelled_after_64_scanlines_in_full_and_preview() {
+        let mut data = b"#?RGBE\n\n-Y 65 +X 1\n".to_vec();
+        let prefix = data.len();
+        data.extend([128, 64, 32, 129].repeat(65));
+        for side in [None, Some(1)] {
+            let mut input = std::io::Cursor::new(&data);
+            let polls = std::cell::Cell::new(0);
+            let result = super::decode(&mut input, side, None, &Scratch::default(), &|| {
+                polls.set(polls.get() + 1);
+                polls.get() == 2
+            });
+            assert!(result.is_err());
+            assert_eq!(input.position() as usize, prefix + 64 * 4);
+        }
+    }
+
+    #[test]
+    fn parallel_rows_flip_transpose_and_reuse_the_output_even_across_batches() {
+        let scratch = Scratch::default();
+        let (rows, cols) = (1031usize, 1024usize);
+        let input = vec![0xbeef; rows * cols * 4];
+        let ptr = input.as_ptr();
+        scratch.recycle(input);
+        for (axis, transpose) in [("+Y 1031 -X 1024", false), ("-X 1031 +Y 1024", true)] {
+            let mut data = format!("#?RGBE\n\n{axis}\n").into_bytes();
+            for r in 0..rows {
+                for c in 0..cols {
+                    data.extend([r as u8, c as u8, 0, 129]);
+                }
+            }
+            let result = super::decode(
+                std::io::BufReader::with_capacity(8191, data.as_slice()),
+                None,
+                None,
+                &scratch,
+                &|| false,
+            )
+            .unwrap()
+            .ready()
+            .unwrap();
+            let Pixels::Half(words, _) = result.pixels else {
+                panic!()
+            };
+            assert_eq!(ptr, words.as_ptr());
+            let value = |x: usize| {
+                if x as u8 == 0 {
+                    0
+                } else {
+                    f32_to_half((x as u8 as f32 + 0.5) / 128.)
+                }
+            };
+            for r in 0..rows {
+                for c in 0..cols {
+                    let i = if transpose {
+                        c * rows + r
+                    } else {
+                        r * cols + c
+                    };
+                    assert_eq!(
+                        words[i * 4..i * 4 + 4],
+                        [
+                            value(rows - 1 - r),
+                            value(cols - 1 - c),
+                            0,
+                            OPAQUE_ALPHA_HALF
+                        ]
+                    );
+                }
+            }
+            scratch.recycle(words);
+        }
     }
 
     #[test]
@@ -404,6 +634,29 @@ mod tests {
         assert!(rgb[7][0] > 3.0 && rgb[7][1] < 0.0);
         for end in 0..data.len() {
             assert!(decode(&data[..end], None, None).is_err());
+        }
+    }
+
+    #[test]
+    fn split_rle_and_flat_packets_match_contiguous_buffers() {
+        let mut data = b"#?RGBE\n\n-Y 2 +X 8\n".to_vec();
+        data.extend([
+            2, 2, 0, 8, 8, 0, 1, 2, 3, 4, 5, 6, 7, 136, 70, 136, 90, 136, 129,
+        ]);
+        data.extend([3, 4, 5, 128, 6, 7, 8, 129, 9, 10, 11, 130, 1, 1, 1, 5]);
+        let reference = half_rgba(
+            decode(data.as_slice(), None, None)
+                .unwrap()
+                .ready()
+                .unwrap(),
+        );
+        assert_eq!(reference.len(), 16);
+        assert_eq!(reference[7][0], 7.5 / 128.);
+        assert!(reference[10..].iter().all(|p| p == &reference[10]));
+        for size in 1..=17 {
+            let reader = std::io::BufReader::with_capacity(size, data.as_slice());
+            let actual = decode(reader, None, None).unwrap().ready().unwrap();
+            assert_eq!(half_rgba(actual), reference, "buffer size {size}");
         }
     }
 

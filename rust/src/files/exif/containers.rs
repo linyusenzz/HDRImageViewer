@@ -3,13 +3,13 @@
 use super::{Snapshot, tiff};
 use crate::decode::Container;
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufRead, Cursor, Read, Seek, SeekFrom};
 
 const MAX_EXIF: u64 = 4 << 20;
 const MAX_META: u64 = 16 << 20;
 const MAX_BOXES: usize = 8192;
 
-pub(super) fn read(input: &mut (impl Read + Seek), len: u64) -> Option<Snapshot> {
+pub(super) fn read(input: &mut (impl BufRead + Seek), len: u64) -> Option<Snapshot> {
     let mut header = [0; 512];
     let probe = &mut header[..len.min(512) as usize];
     input.read_exact(probe).ok()?;
@@ -17,7 +17,7 @@ pub(super) fn read(input: &mut (impl Read + Seek), len: u64) -> Option<Snapshot>
         Container::Tiff => tiff::read(input),
         Container::Jpeg => {
             input.seek(SeekFrom::Start(2)).ok()?;
-            jpeg(BufReader::new(input.take((1 << 20) - 2)))
+            jpeg(input.take((1 << 20) - 2))
         }
         Container::Png => chunks(input, len, false),
         Container::WebP => {

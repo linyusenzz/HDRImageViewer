@@ -5,7 +5,7 @@ use crate::renderer::analysis::gamut::{self, Layers, PRIMARIES, THRESHOLDS};
 use crate::renderer::analysis::{Accumulator, BANDS, Measurement, Pending, Snapshot};
 use inspector::caption;
 use std::{
-    cell::{Cell, OnceCell},
+    cell::Cell,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -33,8 +33,10 @@ pub(super) struct Tools {
     pointer: Rc<Cell<Option<(f64, f64)>>>,
     probe_timer: Option<ComponentTimer>,
     probe: Probe,
-    empty_histogram: OnceCell<Arc<[u8]>>,
-    empty_gamut: OnceCell<Arc<[u8]>>,
+    empty_histogram: Option<Arc<[u8]>>,
+    empty_gamut: Option<Arc<[u8]>>,
+    empty_job: Option<ComponentTask>,
+    plot_job: Option<ComponentTask>,
     layers: Layers,
     error: Option<String>,
     version: u64,
@@ -59,9 +61,9 @@ impl Probe {
 }
 
 struct GamutPair {
-    sdr: Box<gamut::Distribution>,
-    hdr: Box<gamut::Distribution>,
-    bitmap: Arc<[u8]>,
+    sdr: Arc<gamut::Distribution>,
+    hdr: Arc<gamut::Distribution>,
+    bitmap: Option<Arc<[u8]>>,
 }
 
 pub enum Update {
@@ -74,6 +76,8 @@ pub enum Update {
     Capture(u64),
     Poll(u64),
     Done(u64, Option<Box<Snapshot>>),
+    OverlayPlot(u64, Arc<[u8]>),
+    EmptyPlots(Arc<[u8]>, Arc<[u8]>),
     Probe,
     Heat(bool),
     Compare(bool),
@@ -82,10 +86,12 @@ pub enum Update {
 
 impl Tools {
     fn analyzing(&self) -> bool {
-        self.timer.is_some() || self.job.is_some()
+        self.timer.is_some()
+            || self.job.is_some()
+            || self.pair.as_ref().is_some_and(|pair| pair.bitmap.is_none())
     }
 
-    fn set_layers(&mut self, layers: Layers) {
+    fn set_layers(&mut self, layers: Layers, ctx: &ComponentContext<Viewer>) {
         if layers == self.layers {
             return;
         }
@@ -94,22 +100,59 @@ impl Tools {
         }
         if layers.light != self.layers.light || layers.outlines != self.layers.outlines {
             self.empty_gamut.take();
+            if let Some(job) = self.empty_job.take() {
+                job.cancel();
+            }
         }
         if layers.filter != self.layers.filter {
             self.clear_probe();
         }
-        if let Some(pair) = &mut self.pair {
-            pair.bitmap = pair.sdr.plot(layers, Some(&pair.hdr));
-        }
-        if let Some(s) = &mut self.snapshot {
-            s.set_layers(layers);
-        }
         self.layers = layers;
+        self.redraw_plots(ctx);
+    }
+
+    fn prepare_axes(&mut self, ctx: &ComponentContext<Viewer>) {
+        if self.empty_gamut.is_none() && self.empty_job.is_none() {
+            let layers = self.layers;
+            let histogram = self.empty_histogram.clone();
+            self.empty_job = Some(ctx.spawn_background(move |_| {
+                let histogram = histogram
+                    .unwrap_or_else(|| crate::renderer::analysis::empty_histogram(layers.light));
+                Message::Tools(Update::EmptyPlots(histogram, layers.empty_plot()))
+            }));
+        }
+    }
+
+    fn redraw_plots(&mut self, ctx: &ComponentContext<Viewer>) {
+        if let Some(job) = self.plot_job.take() {
+            job.cancel();
+        }
+        let v = self.version;
+        let layers = self.layers;
+        if let Some(pair) = &self.pair {
+            let (sdr, hdr) = (pair.sdr.clone(), pair.hdr.clone());
+            self.plot_job = Some(ctx.spawn_background(move |_| {
+                Message::Tools(Update::OverlayPlot(v, sdr.plot(layers, Some(&hdr))))
+            }));
+        } else if let Some(snapshot) = &self.snapshot
+            && snapshot.layers() != layers
+        {
+            // Share the immutable frame and bins so probes stay available
+            // while a theme or filter change rerasterizes the diagrams.
+            let mut updated = snapshot.clone();
+            self.plot_job = Some(ctx.spawn_background(move |_| {
+                updated.set_layers(layers);
+                Message::Tools(Update::Done(v, Some(updated)))
+            }));
+        }
     }
     pub(super) fn clear(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.timer = None;
         if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+        if let Some(job) = self.plot_job.take() {
             job.cancel();
         }
         self.pending = None;
@@ -141,7 +184,7 @@ impl Tools {
             return;
         };
         let retry = |delay| Some(ctx.set_timeout(delay, Message::Tools(Update::Probe)));
-        let poll = Duration::from_millis(3);
+        let poll = Duration::from_millis(12);
         // An exact CPU frame supersedes any pending single-pixel copy, except
         // during split comparison where the cached snapshot is unsplit Adaptive HDR.
         let cached = Self::allows_snapshot_cache(
@@ -248,8 +291,12 @@ impl Viewer {
         let active =
             self.analysis_visible() && !self.renderer.as_ref().is_some_and(Renderer::has_fit_frame);
         let light = self.light();
+        let show_axes = self.tab != 0 && self.inspector_mounted();
         let t = &mut self.tools;
-        t.set_layers(Layers { light, ..t.layers });
+        t.set_layers(Layers { light, ..t.layers }, ctx);
+        if show_axes {
+            t.prepare_axes(ctx);
+        }
         // A document without a gain map clears the request even when the
         // gamut tab is hidden. Switching tabs alone must keep it.
         if !self.has_gain || self.current.is_none() {
@@ -263,6 +310,9 @@ impl Viewer {
         if !active {
             if t.active {
                 t.clear();
+                if let Some(r) = &self.renderer {
+                    r.release_analysis();
+                }
             }
         } else if !t.active || t.dirty {
             // Let the inspector take its width before the first readback.
@@ -299,6 +349,7 @@ impl Viewer {
         let t = &mut self.tools;
         match update {
             Update::ResetAssist => {
+                self.moves.split.take();
                 t.divider_drag.take();
                 t.heatmap = false;
                 t.split = None;
@@ -313,6 +364,7 @@ impl Viewer {
                 t.error = Some(tr!(AnalysisSdrNotSupported).into());
             }
             Update::Compare(v) if v != t.split.is_some() => {
+                self.moves.split.take();
                 t.divider_drag.take();
                 if v {
                     t.split = Some(t.hidden_split.take().unwrap_or(0.5));
@@ -321,15 +373,19 @@ impl Viewer {
                 }
                 self.draw()?;
             }
-            Update::Position(v) if t.split.is_some_and(|s| (s - v).abs() > 0.0001) => {
-                t.split = Some(v.clamp(0., 1.));
-                t.readback = None;
-                self.draw_preserving_analysis()?;
+            Update::Position(v) => {
+                // A slider or double-tap reset supersedes an unpresented drag.
+                self.moves.split.take();
+                if t.split.is_some_and(|s| (s - v).abs() > 0.0001) {
+                    t.split = Some(v.clamp(0., 1.));
+                    t.readback = None;
+                    self.draw_preserving_analysis()?;
+                }
             }
             Update::Overlay(enabled) => {
                 t.compare_requested = enabled && self.current.is_some() && self.has_gain
             }
-            Update::Layers(layers) if layers.filter < THRESHOLDS.len() => t.set_layers(layers),
+            Update::Layers(layers) if layers.filter < THRESHOLDS.len() => t.set_layers(layers, ctx),
             Update::Refresh => {
                 t.error = None;
                 t.dirty = true;
@@ -410,12 +466,12 @@ impl Viewer {
                 // Two sequential captures share the same version. The first
                 // readback is released before allocating the second one.
                 if let Some(sdr) = t.base.take() {
-                    let bitmap = sdr.plot(t.layers, Some(&density));
                     t.pair = Some(Box::new(GamutPair {
-                        sdr,
-                        hdr: density,
-                        bitmap,
+                        sdr: sdr.into(),
+                        hdr: density.into(),
+                        bitmap: None,
                     }));
+                    t.redraw_plots(ctx);
                 } else {
                     t.base = Some(density);
                     t.timer =
@@ -427,13 +483,25 @@ impl Viewer {
             }
             Update::Done(v, snapshot) if v == t.version => {
                 t.job = None;
+                t.plot_job = None;
                 t.snapshot = snapshot;
-                if let Some(s) = &mut t.snapshot {
-                    s.set_layers(t.layers);
+                if t.snapshot.is_some() {
+                    t.redraw_plots(ctx);
                     if t.pointer.get().is_some() {
                         return self.update_analysis(ctx, Update::Probe);
                     }
                 }
+            }
+            Update::OverlayPlot(v, bitmap) if v == t.version => {
+                t.plot_job = None;
+                if let Some(pair) = &mut t.pair {
+                    pair.bitmap = Some(bitmap);
+                }
+            }
+            Update::EmptyPlots(histogram, gamut) => {
+                t.empty_job = None;
+                t.empty_histogram = Some(histogram);
+                t.empty_gamut = Some(gamut);
             }
             Update::Probe => {
                 t.probe_timer = None;
@@ -465,6 +533,7 @@ impl Viewer {
         let bottom_margin = height * (1. - f64::from(rect.bottom));
         let center = width * f64::from(rect.divider(position));
         let marker_left = center - 16.;
+        let moves = self.moves.clone();
         let sender = ctx.sender();
         let arrow = |glyph: &'static str| {
             FontIcon::new()
@@ -514,7 +583,11 @@ impl Viewer {
                     // can deliver another move before the handle is laid out.
                     let x = p.window_x - left;
                     let fraction = (x / (right - left).max(1.)).clamp(0., 1.);
-                    _ = sender.send(Message::Tools(Update::Position(fraction as f32)));
+                    if moves.split.replace(Some(fraction as f32)).is_none()
+                        && !moves.observing.get()
+                    {
+                        _ = sender.send(Message::RequestFrame);
+                    }
                 }
             })
             .content(
@@ -748,25 +821,23 @@ impl Viewer {
         let t = &self.tools;
         let layers = t.layers;
         let (bitmap, summary) = if t.comparing {
-            t.pair.as_ref().map(|pair| {
-                let sdr = classification(pair.sdr.counts(layers.filter));
-                let hdr = classification(pair.hdr.counts(layers.filter));
-                (pair.bitmap.clone(), format!("SDR: {sdr}\nHDR: {hdr}"))
-            })
+            t.pair
+                .as_ref()
+                .filter(|pair| pair.bitmap.is_some())
+                .map(|pair| {
+                    let sdr = classification(pair.sdr.counts(layers.filter));
+                    let hdr = classification(pair.hdr.counts(layers.filter));
+                    (pair.bitmap.clone(), format!("SDR: {sdr}\nHDR: {hdr}"))
+                })
         } else {
             t.snapshot.as_ref().map(|snapshot| {
                 (
-                    snapshot.gamut.clone(),
+                    Some(snapshot.gamut.clone()),
                     classification(snapshot.distribution.counts(layers.filter)),
                 )
             })
         }
-        .unwrap_or_else(|| {
-            (
-                t.empty_gamut.get_or_init(|| layers.empty_plot()).clone(),
-                self.analysis_status().into(),
-            )
-        });
+        .unwrap_or_else(|| (t.empty_gamut.clone(), self.analysis_status().into()));
         items.push(self.xy_plot(bitmap, t.comparing));
         // Show the legend as soon as comparison is selected, including while
         // the two captures are in flight. Inserting it only after readback
@@ -789,7 +860,9 @@ impl Viewer {
                 }
             });
             membership = format!("sRGB {} · P3 {} · BT.2020 {}", gates[0], gates[1], gates[2]);
-            if !gamut::physical(point) {
+            // The first background plot initializes the CIE diagram. Avoid
+            // starting it (or blocking on its OnceLock) from a pointer event.
+            if (t.empty_gamut.is_some() || t.snapshot.is_some()) && !gamut::physical(point) {
                 membership = format!("{}\n{membership}", tr!(GamutNonPhysicalSample));
             }
             if lum < THRESHOLDS[layers.filter] {

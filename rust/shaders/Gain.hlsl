@@ -8,56 +8,8 @@
 #define NATIVE_GAIN_PLANES 1
 #include "../../Rendering/Shaders/GainMap.hlsl"
 
-float3 DecodeGainBaseTransfer(float3 encoded)
-{
-    float transfer = SourceEncoding.x;
-    if (transfer > 4.5f)
-    {
-        // Linear scene scRGB (Half, 1.0 = 80 nits) -> ISO 21496-1 units (203 nits = 1.0).
-        return encoded * (80.0f / 203.0f);
-    }
-    if (transfer > 3.5f)
-    {
-        // Linear scRGB / UNORM linear base.
-        return encoded;
-    }
-    if (transfer > 2.5f)
-    {
-        // PQ (BT.2100): PqToSceneLinear returns nits / 80; scale to ISO reference white (203 nits).
-        return PqToSceneLinear(encoded) * (80.0f / 203.0f);
-    }
-    if (transfer > 1.5f)
-    {
-        // HLG (BT.2100 / BT.2408): 1000-nit reference display (gamma = 1.2) where 75% signal = 203 nits = 1.0.
-        float3 hlgScene = max(HlgToSceneLinear(encoded), 0.0f);
-        float hlgLuma = dot(hlgScene, GetHlgLumaWeights(GainMapControl.z));
-        return hlgScene * pow(max(hlgLuma, 0.000001f), 0.2f) * (1000.0f / 203.0f);
-    }
-    return DecodeGainMapBaseSample(encoded);
-}
-
-float4 DecodeGainBaseSample4(float4 sample)
-{
-    bool narrow = OffsetHdr.w > 1.0f;
-    if (narrow)
-    {
-        sample.rgb = (sample.rgb * OffsetHdr.w - 16.0f) / 219.0f;
-        sample.a = saturate(sample.a);
-    }
-    else if (ViewerTools.w > 1.001f)
-    {
-        sample = saturate(sample * ViewerTools.w);
-    }
-    else
-    {
-        sample.a = saturate(sample.a);
-    }
-    float3 rgb = UnpremultiplyIfNeeded(sample.rgb, sample.a);
-    float3 linearRgb = narrow
-        ? DecodeGainBaseTransfer(abs(rgb)) * sign(rgb)
-        : DecodeGainBaseTransfer(rgb);
-    return float4(linearRgb, sample.a);
-}
+#include "GainBase.hlsli"
+#include "Area.hlsli"
 
 float4 ReadGainBaseLinear(int2 texel)
 {
@@ -79,16 +31,16 @@ float4 AreaSampleGainBase(float2 uv, float2 dimensions, float2 footprint)
     [loop]
     for (int y = 0; y < taps.y; ++y)
     {
+        int iy;
+        float wy = AreaWeight(start.y, end.y, base.y, stepSize.y, y, iy);
         [loop]
         for (int x = 0; x < taps.x; ++x)
         {
-            float2 lower = base + float2(x, y) * stepSize;
-            float2 a = max(start, lower);
-            float2 b = min(end, lower + stepSize);
-            int2 texel = int2((a + b) * 0.5f);
+            int ix;
+            float wx = AreaWeight(start.x, end.x, base.x, stepSize.x, x, ix);
+            int2 texel = int2(ix, iy);
             float4 sample = ReadGainBaseLinear(texel);
-            float2 size = max(b - a, 0.0f);
-            accum += float4(sample.rgb, 1.0f) * (sample.a * size.x * size.y);
+            accum += float4(sample.rgb, 1.0f) * (sample.a * wx * wy);
         }
     }
     float2 area = max(end - start, 1e-8f);
@@ -107,29 +59,29 @@ float4 MagnifyGainBase(float2 uv, float2 dimensions, float texelsPerPixel)
 
     float4 wx = ComputeCatmullRomWeights(f.x);
     float4 wy = ComputeCatmullRomWeights(f.y);
-    float wxArr[4] = { wx.x, wx.y, wx.z, wx.w };
-    float wyArr[4] = { wy.x, wy.y, wy.z, wy.w };
 
     float4 catmull = 0.0f;
     float4 c00 = 0.0f, c10 = 0.0f, c01 = 0.0f, c11 = 0.0f;
-    [unroll]
-    for (int jy = 0; jy < 4; ++jy)
+    // Keep one live set of the four central taps. Preserve row-wise
+    // summation and lerp order without duplicating the transfer decoder.
+    float4 rowSum = 0.0f;
+    [loop]
+    for (int i = 0; i < 16; ++i)
     {
-        int iy = clamp(baseTexel.y + jy - 1, 0, maxTexel.y);
-        float4 rowSum = 0.0f;
-        [unroll]
-        for (int jx = 0; jx < 4; ++jx)
+        int2 index = int2(i & 3, i >> 2);
+        int2 coord = clamp(baseTexel + index - 1, 0, maxTexel);
+        float4 tap = ReadGainBaseLinear(coord);
+        float4 premul = float4(tap.rgb * tap.a, tap.a);
+        rowSum += premul * wx[index.x];
+        if (i == 5)  c00 = premul;
+        if (i == 6)  c10 = premul;
+        if (i == 9)  c01 = premul;
+        if (i == 10) c11 = premul;
+        if (index.x == 3)
         {
-            int ix = clamp(baseTexel.x + jx - 1, 0, maxTexel.x);
-            float4 tap = ReadGainBaseLinear(int2(ix, iy));
-            float4 premul = float4(tap.rgb * tap.a, tap.a);
-            rowSum += premul * wxArr[jx];
-            if (jy == 1 && jx == 1) c00 = premul;
-            if (jy == 1 && jx == 2) c10 = premul;
-            if (jy == 2 && jx == 1) c01 = premul;
-            if (jy == 2 && jx == 2) c11 = premul;
+            catmull += rowSum * wy[index.y];
+            rowSum = 0.0f;
         }
-        catmull += rowSum * wyArr[jy];
     }
     float4 min2x2 = min(min(c00, c10), min(c01, c11));
     float4 max2x2 = max(max(c00, c10), max(c01, c11));
@@ -158,16 +110,16 @@ float3 AreaSampleGainMap(float2 uv, float2 dimensions, float2 footprint)
     [loop]
     for (int y = 0; y < taps.y; ++y)
     {
+        int iy;
+        float wy = AreaWeight(start.y, end.y, base.y, stepSize.y, y, iy);
         [loop]
         for (int x = 0; x < taps.x; ++x)
         {
-            float2 lower = base + float2(x, y) * stepSize;
-            float2 a = max(start, lower);
-            float2 b = min(end, lower + stepSize);
-            int2 texel = int2((a + b) * 0.5f);
+            int ix;
+            float wx = AreaWeight(start.x, end.x, base.x, stepSize.x, x, ix);
+            int2 texel = int2(ix, iy);
             float3 sample = saturate(SanitizeFinite3(GainMapTexture.Load(int3(texel, 0)).rgb) * Orientation.w);
-            float2 size = max(b - a, 0.0f);
-            float w = size.x * size.y;
+            float w = wx * wy;
             accum += sample * w;
             weight += w;
         }
@@ -203,7 +155,13 @@ float4 GainPSMain(VertexOutput input) : SV_TARGET
     bool directLinearBase = Orientation.y > 0.5f && (baseLevels > 1u || max(baseFootprint.x, baseFootprint.y) <= 1.001f);
     bool transparentStraightBase = SourceEncoding.y > 0.5f && Orientation.z <= 0.5f;
     [branch]
-    if (directLinearBase && !transparentStraightBase)
+    if (showGainMap)
+    {
+        // The auxiliary-plane preview is opaque and independent of the base.
+        sdr = 0.0f;
+        baseAlpha = 1.0f;
+    }
+    else [branch] if (directLinearBase && !transparentStraightBase)
     {
         float4 baseSample = SampleTextureFiltered(PrimaryTexture, uv, duvDx, duvDy, true);
         float4 decoded = DecodeGainBaseSample4(baseSample);
@@ -230,6 +188,20 @@ float4 GainPSMain(VertexOutput input) : SV_TARGET
         baseAlpha = sampled.a;
     }
 
+    // The native rendition doesn't need to filter the auxiliary plane.
+    // Adaptive inverse maps still use the display headroom below.
+    bool inverseMap = HdrCapacity.x > HdrCapacity.y;
+    [branch] if (inverseMap && !showGainMap && ViewModeParams.x > 1.5f)
+    {
+        float3 hdr = ApplyGainMapOutputMapping(ConvertGainMapBaseToBt709(sdr));
+        return ApplyViewerTools(hdr, baseAlpha, input.TexCoord, input.Position.xy);
+    }
+
+    [branch] if (!inverseMap && ViewModeParams.x < 0.5f)
+    {
+        return ApplyViewerTools(ApplySdrDisplayAdjustment(ConvertGainMapBaseToBt709(sdr)), baseAlpha, input.TexCoord, input.Position.xy);
+    }
+
     float2 gainScale = float2(GainMapMin.w, GainMapMax.w);
     float2 gainUv = uv * gainScale + float2(Gamma.w, OffsetSdr.w);
     float2 gainDuvDx = duvDx * gainScale;
@@ -251,22 +223,6 @@ float4 GainPSMain(VertexOutput input) : SV_TARGET
         recovery = saturate(recovery * Orientation.w);
     }
 
-    // Inverse maps start with HDR and reconstruct the SDR rendition.
-    // Full HDR (ViewModeParams.x > 1.5) displays the HDR base directly;
-    // Adaptive HDR (ViewModeParams.x == 1.0) applies CalculateGainMapWeight()
-    // so displayHeadroom interpolates between SDR and HDR (HDR-13).
-    bool inverseMap = HdrCapacity.x > HdrCapacity.y;
-    if (inverseMap && !showGainMap && ViewModeParams.x > 1.5f)
-    {
-        float3 hdr = ApplyGainMapOutputMapping(ConvertGainMapBaseToBt709(sdr));
-        return ApplyViewerTools(hdr, baseAlpha, input.TexCoord, input.Position.xy);
-    }
-
-    if (!inverseMap && ViewModeParams.x < 0.5f)
-    {
-        return ApplyViewerTools(ApplySdrDisplayAdjustment(ConvertGainMapBaseToBt709(sdr)), baseAlpha, input.TexCoord, input.Position.xy);
-    }
-
     if (showGainMap)
     {
         float3 gainPreview = GainMapControl.y > 0.5f
@@ -276,7 +232,7 @@ float4 GainPSMain(VertexOutput input) : SV_TARGET
     }
 
     float3 hdrBt709 = 0.0f;
-    if (GainMapControl.y > 0.5f)
+    [branch] if (GainMapControl.y > 0.5f)
     {
         float3 gain = saturate(Rec709ToLinear(recovery));
         float headroom = max(GainMapMax.x, 1.0f);

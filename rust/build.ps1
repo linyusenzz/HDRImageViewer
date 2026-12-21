@@ -95,7 +95,7 @@ if ($CompileShader) {
     if ($LASTEXITCODE -ne 0) { throw 'Fit preview shader compilation failed.' }
     $source = Join-Path $PSScriptRoot 'shaders\Export.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Export.PS.cso'
-    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /Gfa /T ps_5_0 /E ExportPSMain /Fo $shader $source | Out-Host
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E ExportPSMain /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'HDR output shader compilation failed.' }
     $source = Join-Path $PSScriptRoot 'shaders\Gain.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Gain.PS.cso'
@@ -118,6 +118,9 @@ if ($CompileShader) {
     $shader = Join-Path $PSScriptRoot 'shaders\Wide.CS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T cs_5_0 /E WideCS /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Wide reduction shader compilation failed.' }
+    $shader = Join-Path $PSScriptRoot 'shaders\Wide.Direct.CS.cso'
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T cs_5_0 /E WideDirectCS /Fo $shader $source | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Wide direct reduction shader compilation failed.' }
     $shader = Join-Path $PSScriptRoot 'shaders\Wide.Reduce.PS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E WideReducePS /D REDUCE_PIXEL=1 /Fo $shader $source | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Wide pixel reduction shader compilation failed.' }
@@ -158,15 +161,26 @@ Copy-Item -LiteralPath (Join-Path $repo 'Assets\AppIcon.ico') -Destination $outp
 if (-not $SkipCodecs) {
     $destination = Join-Path $output 'encoders\x64'
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
-    foreach ($name in $runtime) {
-        Copy-Item -LiteralPath (Join-Path $codecs $name) -Destination $destination -Force
+    function Copy-RuntimeLibrary([string]$Source) {
+        if (!$StageTo) {
+            $dll = Get-Item -LiteralPath $Source
+            $copy = Get-Item -LiteralPath (Join-Path $destination $dll.Name) -ErrorAction SilentlyContinue
+            if ($copy -and !$copy.PSIsContainer -and $copy.Length -eq $dll.Length -and
+                $copy.LastWriteTimeUtc.Ticks -eq $dll.LastWriteTimeUtc.Ticks) {
+                return
+            }
+        }
+        Copy-Item -LiteralPath $Source -Destination $destination -Force
     }
-    Copy-Item -LiteralPath $uhdr -Destination $destination -Force
+    foreach ($name in $runtime) {
+        Copy-RuntimeLibrary (Join-Path $codecs $name)
+    }
+    Copy-RuntimeLibrary $uhdr
     if (Test-Path -LiteralPath $bridge -PathType Leaf) {
-        Copy-Item -LiteralPath $bridge -Destination $destination -Force
+        Copy-RuntimeLibrary $bridge
         Get-ChildItem -LiteralPath $native -File -Filter '*.dll' |
             Where-Object { $_.Name -match '^lib(Iex|IlmThread|OpenEXR|OpenEXRCore)-[\d_]+\.dll$' } |
-            Copy-Item -Destination $destination -Force
+            ForEach-Object { Copy-RuntimeLibrary $_.FullName }
     } else {
         Write-Warning 'OpenEXR unavailable. Build native/HdrImageViewer.Native first.'
     }

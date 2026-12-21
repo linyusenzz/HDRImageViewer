@@ -1,6 +1,10 @@
 //! ISO gain maps in a JPEG XL jhgm box, optionally wrapped in brob.
 use crate::{color, gain::Metadata};
-use std::{borrow::Cow, ffi::c_void, ptr};
+use std::{
+    ffi::c_void,
+    io::{BufRead, Read, Seek},
+    ptr,
+};
 
 type Context = *mut c_void;
 crate::native::native_api! {
@@ -12,11 +16,9 @@ crate::native::native_api! {
 
 const LIMIT: usize = 128 << 20;
 
-fn expand(bytes: &[u8]) -> Option<Vec<u8>> {
+fn expand(mut input: impl BufRead, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
     let api = Brotli::get().ok()?;
-    let mut left = bytes.len();
-    let mut next = bytes.as_ptr();
-    let mut output = Vec::new();
+    let mut output = Vec::<u8>::new();
     // The decoder uses default allocators. Each call receives a fresh writable
     // slice and updates the unread input pointer inside the original buffer.
     unsafe {
@@ -26,23 +28,30 @@ fn expand(bytes: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let _state = super::Owned(raw, api.BrotliDecoderDestroyInstance);
-        while output.len() < LIMIT {
+        while output.len() < LIMIT && !cancelled() {
+            let chunk = input.fill_buf().ok()?;
+            let mut left = chunk.len();
+            let mut next = chunk.as_ptr();
             let start = output.len();
-            output.resize(start + 65536, 0u8);
-            let mut dest = output[start..].as_mut_ptr();
-            let mut space = 65536;
-            match (api.BrotliDecoderDecompressStream)(
+            let capacity = (LIMIT - start).min(super::CHUNK);
+            output.reserve(capacity);
+            let mut dest = output.spare_capacity_mut().as_mut_ptr().cast();
+            let mut space = capacity;
+            let status = (api.BrotliDecoderDecompressStream)(
                 raw,
                 &mut left,
                 &mut next,
                 &mut space,
                 &mut dest,
                 n.cast(),
-            ) {
-                1 => {
-                    output.truncate(output.len() - space);
-                    return Some(output);
-                }
+            );
+            let consumed = chunk.len().checked_sub(left)?;
+            input.consume(consumed);
+            // Only expose the bytes actually initialized by Brotli.
+            output.set_len(start + capacity.checked_sub(space)?);
+            match status {
+                1 => return Some(output),
+                2 if consumed > 0 => continue,
                 3 if space == 0 => continue,
                 _ => return None,
             }
@@ -51,25 +60,69 @@ fn expand(bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-pub(super) fn payload(mut bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
+// Seek over the codestream and unrelated metadata. Only the gain map, which
+// may appear before or after the primary image, needs a contiguous buffer.
+pub(super) fn read_payload(
+    input: &mut (impl BufRead + Seek),
+    mut remaining: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<u8>> {
+    input.rewind().ok()?;
     for _ in 0..4096 {
-        let len = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
-        let (start, end) = match len {
-            0 => (8, bytes.len()),
-            1 => (
-                16,
-                usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?,
-            ),
-            n => (8, n as usize),
+        if remaining < 8 || cancelled() {
+            return None;
+        }
+        let mut header = [0; 8];
+        input.read_exact(&mut header).ok()?;
+        let (start, end) = match u32::from_be_bytes(header[..4].try_into().ok()?) {
+            0 => (8, remaining),
+            1 if remaining >= 16 => {
+                let mut extended = [0; 8];
+                input.read_exact(&mut extended).ok()?;
+                (16, u64::from_be_bytes(extended))
+            }
+            n => (8, u64::from(n)),
         };
-        let data = bytes.get(start..end)?;
-        match bytes.get(4..8)? {
-            b"jhgm" if data.len() <= LIMIT => return Some(Cow::Borrowed(data)),
-            b"brob" if data.starts_with(b"jhgm") => return expand(&data[4..]).map(Cow::Owned),
-            _ => bytes = &bytes[end..],
+        remaining = remaining.checked_sub(end)?;
+        let mut len = end.checked_sub(start)?;
+        match &header[4..] {
+            b"jhgm" if len <= LIMIT as u64 => {
+                let mut data = Vec::with_capacity(len as usize);
+                while data.len() < len as usize {
+                    if cancelled() {
+                        return None;
+                    }
+                    let n = (len as usize - data.len()).min(super::CHUNK);
+                    if input.by_ref().take(n as u64).read_to_end(&mut data).ok()? != n {
+                        return None;
+                    }
+                }
+                return Some(data);
+            }
+            b"brob" if len >= 4 => {
+                let mut kind = [0; 4];
+                input.read_exact(&mut kind).ok()?;
+                len -= 4;
+                if &kind == b"jhgm" {
+                    return expand(input.take(len), cancelled);
+                }
+            }
+            _ => {}
+        }
+        if remaining != 0 {
+            input.seek_relative(i64::try_from(len).ok()?).ok()?;
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(super) fn payload(bytes: &[u8]) -> Option<Vec<u8>> {
+    read_payload(
+        &mut std::io::Cursor::new(bytes),
+        bytes.len() as u64,
+        &|| false,
+    )
 }
 
 pub(super) fn parse(mut bytes: &[u8]) -> Option<(Metadata, &[u8])> {

@@ -17,7 +17,6 @@ pub(super) struct Frame {
     fit: StoredView,
     actual: StoredView,
     actual_layout: [f32; 4],
-    shader: ID3D11PixelShader,
 }
 
 struct StoredView {
@@ -197,20 +196,21 @@ impl Renderer {
         let copy_only = self.scene_buffer(actual_size, true).ok();
         let actual =
             self.render_cached_view(texture, actual_layout, actual_size, &mut scratch, copy_only)?;
-        let (view, shader) = unsafe {
-            (
-                created(|out| {
-                    self.device
-                        .CreateShaderResourceView(&fit_view.buffer, None, Some(out))
-                })?,
-                created(|out| {
+        let view = unsafe {
+            if self.fit_shader.get().is_none() {
+                let shader = created(|out| {
                     self.device.CreatePixelShader(
                         include_bytes!("../../shaders/Fit.PS.cso"),
                         None,
                         Some(out),
                     )
-                })?,
-            )
+                })?;
+                let _ = self.fit_shader.set(shader);
+            }
+            created(|out| {
+                self.device
+                    .CreateShaderResourceView(&fit_view.buffer, None, Some(out))
+            })?
         };
         Ok((
             view,
@@ -221,7 +221,6 @@ impl Renderer {
                 fit: fit_view,
                 actual,
                 actual_layout,
-                shader,
             },
         ))
     }
@@ -255,7 +254,7 @@ impl Renderer {
                 clean: false,
                 export: None,
             },
-        );
+        )?;
         let origin = ((self.size.0 - size.0) / 2, (self.size.1 - size.1) / 2);
         let buffer = if size == self.size && copy_only.is_none() {
             canvas
@@ -302,6 +301,7 @@ impl Renderer {
         texture: &Texture,
         frame: &Frame,
         zoom: f32,
+        back: &ID3D11Texture2D,
         target: &ID3D11RenderTargetView,
     ) -> WinResult<()> {
         let context = &self.context;
@@ -311,14 +311,13 @@ impl Renderer {
             {
                 // render_frame has already cleared the bars. Copy the exact
                 // scRGB pixels back at their original position.
-                let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
                 let source = if layout == frame.layout {
                     &frame.fit
                 } else {
                     &frame.actual
                 };
                 context.CopySubresourceRegion(
-                    &back,
+                    back,
                     0,
                     source.origin.0,
                     source.origin.1,
@@ -335,15 +334,8 @@ impl Renderer {
             // The fit image now fills its stored texture, even on a resize.
             constants.gain_map[0] = [1., 1., 0., 0.];
             constants.gain_map[1] = layout;
-            context.UpdateSubresource(
-                &self.constants,
-                0,
-                None,
-                (&raw const constants).cast(),
-                0,
-                0,
-            );
-            context.PSSetShader(&frame.shader, None);
+            self.write_constants(&constants)?;
+            context.PSSetShader(self.fit_shader.get().ok_or(E_POINTER)?, None);
             context.PSSetShaderResources(0, Some(&[Some(texture.view.clone())]));
             context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -385,6 +377,7 @@ mod tests {
         Image {
             width,
             height,
+            has_alpha: true,
             pixels: Pixels::Half(pixels, 0.),
         }
     }
@@ -437,6 +430,7 @@ mod tests {
             .prepare(&Image {
                 width: 1,
                 height: 1,
+                has_alpha: true,
                 pixels: Pixels::Rgba8(vec![0; 4]),
             })
             .unwrap();
@@ -463,6 +457,7 @@ mod tests {
         let image = Image {
             width: 16,
             height: 16,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![128; 16 * 16 * 4]),
         };
         let mut p = r.uploader().prepare(&image).unwrap();
@@ -503,6 +498,7 @@ mod tests {
             let image = Image {
                 width,
                 height,
+                has_alpha: true,
                 pixels: Pixels::Half(
                     (0..width * height)
                         .flat_map(|i| [0x3c00 + (i % 2048) as u16, 0xb400, 0x4200, 0x3c00])
@@ -577,6 +573,7 @@ mod tests {
         let image = Image {
             width: 320,
             height: 240,
+            has_alpha: true,
             pixels: Pixels::Half(
                 (0..320 * 240)
                     .flat_map(|i| [0x3400 + (i % 2048) as u16, 0xb000, 0x4600, 0x3c00])
@@ -640,6 +637,7 @@ mod tests {
         let image = Image {
             width: 256,
             height: 192,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![255; 256 * 192 * 4]),
         };
         r.load(&image).unwrap();
@@ -662,6 +660,7 @@ mod tests {
         let source = Image {
             width: 80,
             height: 40,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![128; 80 * 40 * 4]),
         };
         let upload = renderer.uploader().prepare(&source).unwrap();
@@ -713,6 +712,7 @@ mod tests {
         let image = Image {
             width,
             height,
+            has_alpha: true,
             pixels: Pixels::Half(
                 (0..width * height)
                     .flat_map(|i| {

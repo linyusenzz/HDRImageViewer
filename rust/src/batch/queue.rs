@@ -9,10 +9,11 @@ use crate::{
     renderer::{Renderer, output::ExportFormat},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Condvar, Mutex},
     thread,
 };
 
@@ -78,6 +79,7 @@ impl Counts {
 pub struct Queue {
     pub items: Vec<Item>,
     pub counts: Counts,
+    seen: HashSet<String>,
 }
 
 impl Queue {
@@ -90,23 +92,13 @@ impl Queue {
     }
 
     pub fn add(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
-            return;
-        }
-        let mut seen: HashSet<_> = self
-            .items
-            .iter()
-            .map(|item| item.source.to_string_lossy().to_lowercase())
-            .collect();
-        for source in files::selection(paths) {
-            if seen.insert(source.to_string_lossy().to_lowercase()) {
-                self.items.push(Item {
-                    source,
-                    state: State::Pending,
-                    detail: tr!(WaitExport).into(),
-                });
-                self.counts.pending += 1;
-            }
+        for source in files::unique_paths(paths, &mut self.seen) {
+            self.items.push(Item {
+                source,
+                state: State::Pending,
+                detail: tr!(WaitExport).into(),
+            });
+            self.counts.pending += 1;
         }
     }
     pub fn remove(&mut self, indices: &HashSet<usize>) {
@@ -115,6 +107,8 @@ impl Queue {
             let keep = !indices.contains(&index);
             if !keep {
                 self.counts.adjust(item.state, -1);
+                self.seen
+                    .remove(&item.source.to_string_lossy().to_lowercase());
             }
             index += 1;
             keep
@@ -215,29 +209,44 @@ pub fn collect(paths: Vec<PathBuf>, canceled: impl Fn() -> bool) -> Vec<PathBuf>
                 if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
                     dirs.push_back(entry.path());
                 }
-            } else if meta.is_file() {
-                let path = entry.path();
-                if files::supported(&path) {
-                    found.push(path);
-                }
+            } else if meta.is_file() && files::supported(Path::new(&entry.file_name())) {
+                found.push(entry.path());
             }
         }
     }
     found
 }
 
-// One reservation cursor per stem/extension, shared by all workers of
-// this run. The final commit still refuses a file created by another app.
+// Hand out tickets in input order, but serialize disk probes only for
+// colliding names. The commit still refuses files created by another app.
 #[derive(Default)]
-struct Names(HashMap<String, u64>);
+struct Names(HashMap<String, (usize, Arc<Reservations>)>);
+
+#[derive(Default)]
+struct Reservations {
+    cursor: Mutex<Cursor>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct Cursor {
+    turn: usize,
+    suffix: u64,
+}
+
+struct Name<'a> {
+    stem: Cow<'a, str>,
+    ext: &'a str,
+    ticket: usize,
+    reservations: Arc<Reservations>,
+}
+
 impl Names {
-    fn choose(
+    fn reserve<'a>(
         &mut self,
-        dir: &Path,
-        source: &Path,
+        source: &'a Path,
         format: Option<ExportFormat>,
-        canceled: &dyn Fn() -> bool,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Name<'a>, String> {
         let stem = source
             .file_stem()
             .ok_or(tr!(MissingName))?
@@ -249,10 +258,34 @@ impl Names {
                 .and_then(|s| s.to_str())
                 .ok_or(tr!(StatusSaveAsNoExtension))?,
         };
-        let next = self
+        let (next, reservations) = self
             .0
             .entry(format!("{stem}.{ext}").to_lowercase())
             .or_default();
+        let ticket = *next;
+        *next += 1;
+        Ok(Name {
+            stem,
+            ext,
+            ticket,
+            reservations: reservations.clone(),
+        })
+    }
+}
+
+impl Name<'_> {
+    fn choose(self, dir: &Path, canceled: &dyn Fn() -> bool) -> Result<PathBuf, String> {
+        let shared = &self.reservations;
+        let mut cursor = shared.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        while cursor.turn != self.ticket {
+            cursor = shared.ready.wait(cursor).unwrap_or_else(|e| e.into_inner());
+        }
+        // Waiters cannot acquire the cursor until this probe exits. Advance
+        // now so even a panicking callback cannot strand the next worker.
+        cursor.turn += 1;
+        shared.ready.notify_all();
+        let next = &mut cursor.suffix;
+        let (stem, ext) = (self.stem, self.ext);
         loop {
             if canceled() {
                 return Err(tr!(BatchStateCanceled).into());
@@ -282,7 +315,7 @@ impl Encoder {
         source: PathBuf,
         path: &Path,
         format: Option<ExportFormat>,
-        canceled: &dyn Fn() -> bool,
+        canceled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), String> {
         let key = Key::read(source)?;
         let bitmap = if let Some(format) = format {
@@ -293,7 +326,7 @@ impl Encoder {
             }
             let r = self.0.as_mut().unwrap();
             let prepared = key
-                .prepare(&r.uploader(), None, canceled)?
+                .prepare_batch(&r.uploader(), canceled)?
                 .ready()
                 .ok_or(tr!(BatchStateFailed))?;
             let texture = r.finish(*prepared);
@@ -325,6 +358,29 @@ impl Encoder {
     }
 }
 
+fn worker_count(format: Option<ExportFormat>, jobs: usize, cores: usize, available: u64) -> usize {
+    use crate::renderer::output::{Codec, GainCodec};
+    use ExportFormat::*;
+    let limit = match format {
+        // Both paths use a multithreaded AV1 encoder and its reference frames.
+        Some(Pq(Codec::Avif) | Hlg(Codec::Avif, _) | Gain(GainCodec::Avif, _)) => 1,
+        None => 4,
+        Some(Png | Jpeg | Tiff | FloatTiff | Jxr | Pq(Codec::Png) | Hlg(Codec::Png, _)) => {
+            // Each worker can retain a 1 GiB decode buffer, an output bitmap
+            // and staging/encoder storage. Fall back to serial on low memory.
+            (available / (3 << 30)).clamp(1, 4) as usize
+        }
+        Some(_) => {
+            if cores >= 16 && available >= 6 << 30 {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    jobs.min(cores).min(limit)
+}
+
 pub fn run(
     jobs: Vec<(usize, PathBuf)>,
     dir: &Path,
@@ -332,26 +388,32 @@ pub fn run(
     canceled: impl Fn() -> bool + Sync,
     report: impl Fn(Change) + Sync,
 ) {
-    // libavif already parallelizes a single frame. Avoid keeping two
-    // full-resolution AV1 encoders and their reference frames resident.
-    let avif = matches!(
-        format.and_then(ExportFormat::coded),
-        Some((crate::renderer::output::Codec::Avif, _))
-    );
-    let parallel =
-        !avif && jobs.len() > 1 && thread::available_parallelism().is_ok_and(|n| n.get() >= 16);
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the writable buffer has the requested structure size.
+    let available = unsafe { GlobalMemoryStatusEx(&mut memory) }
+        .map_or(0, |_| memory.ullAvailPhys.min(memory.ullAvailPageFile));
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    let workers = worker_count(format, jobs.len(), cores, available);
     let pending = Mutex::new((jobs.into_iter(), Names::default()));
     let worker = || {
+        let _wic = crate::decode::wic_worker();
+        let _jxl_threads = crate::jxl::batch_threads(workers.max(1));
         let mut encoder = Encoder::default();
         while !canceled() {
-            let (index, source, path) = {
-                let mut lock = pending.lock().unwrap();
-                let Some((index, source)) = lock.0.next() else {
+            let (index, source);
+            let name = {
+                let mut lock = pending.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(job) = lock.0.next() else {
                     break;
                 };
-                let name = lock.1.choose(dir, &source, format, &canceled);
-                (index, source, name)
+                (index, source) = job;
+                lock.1.reserve(&source, format)
             };
+            let path = name.and_then(|name| name.choose(dir, &canceled));
             if canceled() {
                 break;
             }
@@ -380,11 +442,14 @@ pub fn run(
         }
     };
     thread::scope(|scope| {
-        if parallel {
-            // If a second worker cannot start, the first drains the entire queue.
-            let _ = thread::Builder::new()
-                .name("batch-2".into())
-                .spawn_scoped(scope, worker);
+        for index in 2..=workers {
+            if thread::Builder::new()
+                .name(format!("batch-{index}"))
+                .spawn_scoped(scope, worker)
+                .is_err()
+            {
+                break; // The calling thread always drains the queue.
+            }
         }
         worker();
     });

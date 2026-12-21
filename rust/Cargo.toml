@@ -5,6 +5,11 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [features]
 # Offscreen differential tests need the published C# assembly and fixtures.
 reference-tests = []
@@ -34,6 +39,7 @@ windows = { version = "=0.101.0", features = [
     "Win32_Security",
     "Win32_Globalization",
     "Win32_System_Threading",
+    "Win32_System_SystemInformation",
     "Win32_Devices_Display",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct3D",

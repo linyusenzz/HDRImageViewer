@@ -141,6 +141,7 @@ fn filmstrip_converts_superwhite_before_clipping_to_srgb() {
     let image = Image {
         width: 1,
         height: 1,
+        has_alpha: true,
         pixels: Pixels::Encoded8(vec![214, 240, 16, 255], Color::png([9, 16, 0, 0])),
     };
     let bmp = thumbnail::Preview::from_image(&image).unwrap().bmp;
@@ -244,6 +245,7 @@ fn explicit_bt709_pixels_use_their_transfer_and_preserve_straight_alpha() {
     r.load(&Image {
         width: 3,
         height: 1,
+        has_alpha: true,
         pixels: Pixels::Encoded8(
             [0, 128, 255]
                 .into_iter()

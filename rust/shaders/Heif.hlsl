@@ -1,5 +1,6 @@
 // Reuse the viewer's transfer functions, gamut transforms and filtering.
 #include "Storage.hlsl"
+#include "Area.hlsli"
 
 // Export.hlsl reads native codes at 1:1 and decodes the transfer itself
 // except for narrow RGB. Keep this separate from preview filtering.
@@ -34,16 +35,16 @@ float4 AreaSample(float2 uv, float2 dimensions, float2 footprint)
     [loop]
     for (int y = 0; y < taps.y; ++y)
     {
+        int iy;
+        float wy = AreaWeight(start.y, end.y, base.y, stepSize.y, y, iy);
         [loop]
         for (int x = 0; x < taps.x; ++x)
         {
-            float2 lower = base + float2(x, y) * stepSize;
-            float2 a = max(start, lower);
-            float2 b = min(end, lower + stepSize);
-            int2 texel = int2((a + b) * 0.5f);
+            int ix;
+            float wx = AreaWeight(start.x, end.x, base.x, stepSize.x, x, ix);
+            int2 texel = int2(ix, iy);
             float4 sample = LinearStorage(SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0))));
-            float2 size = max(b - a, 0.0f);
-            accum += float4(sample.rgb, 1.0f) * (sample.a * size.x * size.y);
+            accum += float4(sample.rgb, 1.0f) * (sample.a * wx * wy);
         }
     }
     float2 area = end - start;
@@ -69,29 +70,29 @@ float4 MagnifyLinear(float2 uv, float2 dimensions, float texelsPerPixel)
 
     float4 wx = ComputeCatmullRomWeights(f.x);
     float4 wy = ComputeCatmullRomWeights(f.y);
-    float wxArr[4] = { wx.x, wx.y, wx.z, wx.w };
-    float wyArr[4] = { wy.x, wy.y, wy.z, wy.w };
 
     float4 catmull = 0.0f;
     float4 c00 = 0.0f, c10 = 0.0f, c01 = 0.0f, c11 = 0.0f;
-    [unroll]
-    for (int jy = 0; jy < 4; ++jy)
+    // Keep one live set of the four central taps. Preserve row-wise
+    // summation and lerp order without duplicating the transfer decoder.
+    float4 rowSum = 0.0f;
+    [loop]
+    for (int i = 0; i < 16; ++i)
     {
-        int iy = clamp(baseTexel.y + jy - 1, 0, maxTexel.y);
-        float4 rowSum = 0.0f;
-        [unroll]
-        for (int jx = 0; jx < 4; ++jx)
+        int2 index = int2(i & 3, i >> 2);
+        int2 coord = clamp(baseTexel + index - 1, 0, maxTexel);
+        float4 tap = ReadLinearTexel(coord);
+        float4 premul = float4(tap.rgb * tap.a, tap.a);
+        rowSum += premul * wx[index.x];
+        if (i == 5)  c00 = premul;
+        if (i == 6)  c10 = premul;
+        if (i == 9)  c01 = premul;
+        if (i == 10) c11 = premul;
+        if (index.x == 3)
         {
-            int ix = clamp(baseTexel.x + jx - 1, 0, maxTexel.x);
-            float4 tap = ReadLinearTexel(int2(ix, iy));
-            float4 premul = float4(tap.rgb * tap.a, tap.a);
-            rowSum += premul * wxArr[jx];
-            if (jy == 1 && jx == 1) c00 = premul;
-            if (jy == 1 && jx == 2) c10 = premul;
-            if (jy == 2 && jx == 1) c01 = premul;
-            if (jy == 2 && jx == 2) c11 = premul;
+            catmull += rowSum * wy[index.y];
+            rowSum = 0.0f;
         }
-        catmull += rowSum * wyArr[jy];
     }
     float4 min2x2 = min(min(c00, c10), min(c01, c11));
     float4 max2x2 = max(max(c00, c10), max(c01, c11));

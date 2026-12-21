@@ -3,11 +3,14 @@
 pub mod advanced;
 mod edid;
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::{
+    rc::Rc,
+    sync::atomic::{AtomicU8, Ordering},
+};
 use windows::{
     Win32::{
         Devices::Display::*,
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::{
             Dxgi::{Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, *},
             Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
@@ -204,30 +207,42 @@ impl Display {
     }
 }
 
-fn active_target(device: &[u16; 32]) -> Option<(u32, Option<DISPLAYCONFIG_PATH_TARGET_INFO>)> {
+fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
     let flags = QDC_ONLY_ACTIVE_PATHS;
-    let (mut n, mut m) = (0, 0);
-    // All display paths are read into owned structs. Only the initialized
-    // output prefix is inspected if the topology shrinks during the query.
-    unsafe {
-        GetDisplayConfigBufferSizes(flags, &mut n, &mut m)
+    // Hot-plugging can invalidate both buffer sizes between calls. Bound
+    // retries so continuous topology changes cannot block a display worker.
+    for _ in 0..3 {
+        let (mut n, mut m) = (0, 0);
+        unsafe { GetDisplayConfigBufferSizes(flags, &mut n, &mut m) }
             .ok()
             .ok()?;
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); m as usize];
-        QueryDisplayConfig(
-            flags,
-            &mut n,
-            paths.as_mut_ptr(),
-            &mut m,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .ok()
-        .ok()?;
+        let status = unsafe {
+            QueryDisplayConfig(
+                flags,
+                &mut n,
+                paths.as_mut_ptr(),
+                &mut m,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        status.ok().ok()?;
+        paths.truncate(n as usize);
+        return Some(paths);
+    }
+    None
+}
+
+fn active_target(device: &[u16; 32]) -> Option<(u32, Option<DISPLAYCONFIG_PATH_TARGET_INFO>)> {
+    unsafe {
         let name = |v: &[u16; 32]| v.iter().position(|c| *c == 0).unwrap_or(32);
         let mut matched = None;
-        for path in paths.iter().take(n as usize) {
+        for path in active_paths()? {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -273,6 +288,7 @@ pub enum WindowEvent {
     OpenFiles(Vec<std::path::PathBuf>),
     CloseDialog,
     Output,
+    Settings,
     HostFocus,
 }
 
@@ -294,7 +310,7 @@ pub fn host_has_focus(window: isize) -> bool {
 }
 
 struct Watch {
-    modal: std::rc::Rc<std::cell::Cell<bool>>,
+    modal: Rc<std::cell::Cell<bool>>,
     monitor: std::cell::Cell<HMONITOR>,
     notify: Box<dyn Fn(WindowEvent)>,
 }
@@ -304,12 +320,12 @@ struct Watch {
 pub fn observe(
     window: isize,
     startup: crate::activation::Startup,
-    modal: std::rc::Rc<std::cell::Cell<bool>>,
+    modal: Rc<std::cell::Cell<bool>>,
     notify: impl Fn(WindowEvent) + 'static,
 ) {
     let hwnd = HWND(window as _);
     unsafe {
-        let state = Box::into_raw(Box::new(Watch {
+        let state = Rc::into_raw(Rc::new(Watch {
             modal,
             monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).into(),
             notify: Box::new(notify),
@@ -317,7 +333,7 @@ pub fn observe(
         let subscribed =
             SetWindowSubclass(hwnd, Some(watch_proc), state as usize, state as usize).as_bool();
         if !subscribed {
-            drop(Box::from_raw(state));
+            drop(Rc::from_raw(state));
         }
         startup.ready(hwnd, subscribed);
     }
@@ -352,13 +368,16 @@ unsafe extern "system" fn watch_proc(
     data: usize,
 ) -> LRESULT {
     unsafe {
-        let ptr = data as *mut Watch;
+        let ptr = data as *const Watch;
         if msg == WM_NCDESTROY {
-            crate::activation::unpublish(hwnd);
             let _ = RemoveWindowSubclass(hwnd, Some(watch_proc), id);
-            drop(Box::from_raw(ptr));
+            crate::activation::unpublish(hwnd);
+            drop(Rc::from_raw(ptr));
         } else {
-            let watch = &*ptr;
+            // The HWND owns one strong reference until WM_NCDESTROY.
+            // A synchronous notification can destroy it before we return.
+            Rc::increment_strong_count(ptr);
+            let watch = Rc::from_raw(ptr);
             if msg == WM_COPYDATA {
                 // A native file picker runs its own message loop with its
                 // owner disabled. Leave that operation and its source alone.
@@ -399,15 +418,26 @@ unsafe extern "system" fn watch_proc(
                 (watch.notify)(WindowEvent::HostFocus);
             }
             let refresh = match msg {
-                WM_MOVE => {
+                WM_MOVE | WM_EXITSIZEMOVE => {
                     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                     watch.monitor.replace(monitor) != monitor
                 }
-                WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_EXITSIZEMOVE | WM_DPICHANGED => true,
+                WM_DISPLAYCHANGE => {
+                    edid::invalidate();
+                    watch
+                        .monitor
+                        .set(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+                    true
+                }
+                WM_SETTINGCHANGE | WM_DPICHANGED => true,
                 _ => false,
             };
             if refresh {
-                (watch.notify)(WindowEvent::Output);
+                (watch.notify)(if msg == WM_SETTINGCHANGE {
+                    WindowEvent::Settings
+                } else {
+                    WindowEvent::Output
+                });
             }
         }
         DefSubclassProc(hwnd, msg, w, l)
@@ -482,7 +512,8 @@ mod tests {
         }
         let (white, target) = active_target(&info.szDevice).unwrap();
         let target = target.unwrap();
-        let bytes = edid::descriptor(target).expect("monitor interface returned no descriptor");
+        let path = edid::monitor_path(target).expect("monitor interface returned no path");
+        let bytes = edid::descriptor(&path).expect("monitor interface returned no descriptor");
         assert!(bytes.len() >= 128 && bytes.len().is_multiple_of(128));
         eprintln!(
             "EDID bytes={}, white level={}, HDR limits={:?}",

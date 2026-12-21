@@ -2,6 +2,7 @@
 // full-HDR mode. Output to sRGB, 16-bit UNORM or linear float targets.
 #define NATIVE_GAIN_PLANES 1
 #include "Heif.hlsl"
+#include "GainBase.hlsli"
 
 float3 EncodePq(float3 scRgb)
 {
@@ -53,27 +54,33 @@ float3 DecodeBt2020Hdr(float3 value)
 float4 ExportBt2020(float3 scene)
 {
     bool hlg = ViewerTools.z > 2.5;
-    float3 rgb = hlg ? EncodeHlg(scene) : EncodePq(scene);
-    if (frac(ViewerTools.z) == 0.0)
-        return float4(rgb, 1.0);
+    float3 rgb = 0.0f;
+    [branch] if (hlg)
+        rgb = EncodeHlg(scene);
+    else
+        rgb = EncodePq(scene);
+    float4 result = float4(rgb, 1.0);
+    [branch] if (frac(ViewerTools.z) != 0.0)
+    {
+        // Full-range BT.2020 non-constant luminance. Encode each YUV sample
+        // once, leaving only deinterleaving to the AVIF and HEIC writers.
+        const float3 weights = float3(0.2627, 0.6780, 0.0593);
+        float y = dot(rgb, weights);
+        float2 uv = (rgb.br - y) * (0.5 / (1.0 - weights.br));
+        uint3 codes = (uint3)round(clamp(float3(y, uv) * 1023.0 + float3(0, 512, 512), 0.0, 1023.0));
 
-    // Full-range BT.2020 non-constant luminance. Encode each YUV sample
-    // once, leaving only deinterleaving to the AVIF and HEIC writers.
-    const float3 weights = float3(0.2627, 0.6780, 0.0593);
-    float y = dot(rgb, weights);
-    float2 uv = (rgb.br - y) * (0.5 / (1.0 - weights.br));
-    uint3 codes = (uint3)round(clamp(float3(y, uv) * 1023.0 + float3(0, 512, 512), 0.0, 1023.0));
-
-    // The remaining 34 bits carry peak component nits and luminance at
-    // 1/100 nit for MaxCLL/MaxPALL. Measure before the transfer curve.
-    float3 nits = clamp(scene, 0.0, hlg ? HdrCapacity.z : 125.0) * 80.0;
-    uint peak = (uint)ceil(max(nits.r, max(nits.g, nits.b)));
-    uint luma = (uint)round(dot(nits, weights) * 100.0);
-    uint4 packed = uint4(codes.x | ((luma & 63) << 10),
-                         codes.y | (((luma >> 6) & 63) << 10),
-                         codes.z | (((luma >> 12) & 63) << 10),
-                         peak | ((luma >> 18) << 14));
-    return float4(packed) / 65535.0;
+        // The remaining 34 bits carry peak component nits and luminance at
+        // 1/100 nit for MaxCLL/MaxPALL. Measure before the transfer curve.
+        float3 nits = clamp(scene, 0.0, hlg ? HdrCapacity.z : 125.0) * 80.0;
+        uint peak = (uint)ceil(max(nits.r, max(nits.g, nits.b)));
+        uint luma = (uint)round(dot(nits, weights) * 100.0);
+        uint4 packed = uint4(codes.x | ((luma & 63) << 10),
+                             codes.y | (((luma >> 6) & 63) << 10),
+                             codes.z | (((luma >> 12) & 63) << 10),
+                             peak | ((luma >> 18) << 14));
+        result = float4(packed) / 65535.0;
+    }
+    return result;
 }
 
 // libultrahdr accepts linear BT.2100 RGBAHalf with 203-nit diffuse white.
@@ -82,32 +89,67 @@ float4 GainSource(float3 scene)
     return float4(clamp(scene, 0.0, 125.0) * (80.0 / 203.0), 1.0);
 }
 
-float3 DecodeHdrGainBase(float4 rawSample)
+// Export only requests the SDR or full HDR rendition. The base is already
+// decoded at the source pixel centre, including any native code scaling.
+float3 ReconstructGain(float3 base, float2 uv, float2 baseSize, bool hdrBase)
 {
-    bool narrow = OffsetHdr.w > 1.0f;
-    if (narrow)
-        rawSample.rgb = (rawSample.rgb * OffsetHdr.w - 16.0f) / 219.0f;
-    else if (ViewerTools.w > 1.001f)
-        rawSample = saturate(rawSample * ViewerTools.w);
-    float3 rgb = UnpremultiplyIfNeeded(rawSample.rgb, saturate(rawSample.a));
-    float3 encoded = narrow ? abs(rgb) : rgb;
-    float transfer = SourceEncoding.x;
-    float3 baseLinear;
-    if (transfer > 4.5f)
-        baseLinear = encoded * (80.0f / 203.0f);
-    else if (transfer > 3.5f)
-        baseLinear = encoded;
-    else if (transfer > 2.5f)
-        baseLinear = PqToSceneLinear(encoded) * (80.0f / 203.0f);
+    bool inverseMap = HdrCapacity.x > HdrCapacity.y;
+    float3 result = 0.0f;
+    [branch] if (inverseMap && ViewModeParams.x >= 0.5f)
+        result = ApplyGainMapOutputMapping(ConvertGainMapBaseToBt709(base));
+    else if (!hdrBase && !inverseMap && ViewModeParams.x < 0.5f)
+        result = ApplySdrDisplayAdjustment(ConvertGainMapBaseToBt709(base));
     else
     {
-        float3 hlgScene = max(HlgToSceneLinear(encoded), 0.0f);
-        float hlgLuma = dot(hlgScene, GetHlgLumaWeights(GainMapControl.z));
-        baseLinear = hlgScene * pow(max(hlgLuma, 0.000001f), 0.2f) * (1000.0f / 203.0f);
+        float2 gainScale = float2(GainMapMin.w, GainMapMax.w);
+        float2 gainUv = uv * gainScale + float2(Gamma.w, OffsetSdr.w);
+        uint gainWidth, gainHeight;
+        GainMapTexture.GetDimensions(gainWidth, gainHeight);
+        float3 recovery = 0.0f;
+        // A source-resolution export can still resample the auxiliary plane.
+        // Only differently sized SDR gain planes need the original filter.
+        [branch] if (!hdrBase && any(gainScale * float2(gainWidth, gainHeight) != baseSize))
+        {
+            float2 stepUv = gainScale / baseSize;
+            recovery = saturate(SampleTextureFiltered(GainMapTexture, gainUv,
+                float2(stepUv.x, 0.0f), float2(0.0f, stepUv.y), false).rgb);
+        }
+        else
+            recovery = GainMapTexture.SampleLevel(LinearClampSampler, gainUv, 0).rgb;
+        recovery = saturate(recovery * Orientation.w);
+        float3 reconstructed = 0.0f;
+        [branch] if (!hdrBase && GainMapControl.y > 0.5f)
+        {
+            float3 gain = saturate(Rec709ToLinear(recovery));
+            float headroom = pow(max(GainMapMax.x, 1.0f), CalculateGainMapWeight());
+            reconstructed = ConvertGainMapBaseToBt709(base * (1.0f + (headroom - 1.0f) * gain));
+        }
+        else
+        {
+            float3 logRecovery = pow(max(recovery, 0.0f), 1.0f / max(Gamma.rgb, 0.0001f));
+            float3 logBoost = lerp(GainMapMin.rgb, GainMapMax.rgb, logRecovery);
+            float weight = inverseMap ? 1.0f : CalculateGainMapWeight();
+            [branch] if (SourceEncoding.z > 0.5f)
+            {
+                float3 base709 = ConvertGamutToBt709Unclamped(base, GainMapControl.z);
+                float3 baseAlt = ConvertBt709ToGamut(base709, SourceEncoding.w);
+                float3 outAlt = ((baseAlt + OffsetSdr.rgb) * exp2(logBoost * weight)) - OffsetHdr.rgb;
+                reconstructed = ConvertGamutToBt709Unclamped(outAlt, SourceEncoding.w);
+                if (ViewModeParams.w > 0.5f)
+                    reconstructed = max(reconstructed, 0.0f);
+            }
+            else
+            {
+                float3 outBase = max(((base + OffsetSdr.rgb) * exp2(logBoost * weight)) - OffsetHdr.rgb, 0.0f);
+                reconstructed = ConvertGainMapBaseToBt709(outBase);
+            }
+        }
+        [branch] if (inverseMap)
+            result = ApplySdrDisplayAdjustment(reconstructed);
+        else
+            result = ApplyGainMapOutputMapping(reconstructed);
     }
-    if (narrow)
-        baseLinear *= sign(rgb);
-    return baseLinear;
+    return result;
 }
 
 float4 ExportPSMain(VertexOutput input) : SV_TARGET
@@ -117,82 +159,57 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
     PrimaryTexture.GetDimensions(width, height);
     float2 uv = ComputeRawImageUv(input.TexCoord);
     float4 rawTexel = SanitizeFinite4(PrimaryTexture.Load(int3(uv * float2(width, height), 0)));
-    float4 rgba = DecodeStorage(rawTexel);
-    float alpha = rgba.a;
-    [branch] if (((ViewerTools.z > 1.5 && ViewerTools.z < 3.5) || ViewerTools.z > 6.5) && GainMapControl.x < 0.5
-        && SourceEncoding.y > 1.5 && SourceEncoding.y < 2.5 && SourceEncoding.x > 1.5)
+    float3 color = 0.0f;
+    float alpha = 1.0f;
+    [branch] if (GainMapControl.x > 0.5f)
     {
-        float3 scene = DecodeBt2020Hdr(rgba.rgb) * alpha;
-        return ViewerTools.z > 6.5 ? GainSource(scene) : ExportBt2020(scene);
-    }
-    float3 color;
-    [branch] if (GainMapControl.x > 0.5 && SourceEncoding.x > 1.5)
-    {
-        // PQ/HLG/Half-base inverse gain map at 1:1.
-        float3 baseIso = DecodeHdrGainBase(rawTexel);
-        bool inverseMap = HdrCapacity.x > HdrCapacity.y;
-        if (inverseMap && ViewModeParams.x >= 0.5f)
+        bool hdrBase = SourceEncoding.x > 1.5f;
+        float4 base = DecodeGainBaseSample4(rawTexel);
+        alpha = base.a;
+        color = ReconstructGain(base.rgb, uv, float2(width, height), hdrBase);
+        // Match the clean SDR-base presentation pass: apply the display
+        // ceiling after compositing, then recover straight RGB for PNG/TIFF.
+        if (!hdrBase)
         {
-            color = ApplyGainMapOutputMapping(ConvertGainMapBaseToBt709(baseIso));
+            color = SanitizeFinite3(color);
+            if (alpha < 0.999f)
+                color *= alpha;
         }
-        else
-        {
-            float2 gainScale = float2(GainMapMin.w, GainMapMax.w);
-            float2 gainUv = uv * gainScale + float2(Gamma.w, OffsetSdr.w);
-            float3 recovery = saturate(GainMapTexture.SampleLevel(LinearClampSampler, gainUv, 0).rgb * Orientation.w);
-            float3 logRecovery = pow(max(recovery, 0.0f), 1.0f / max(Gamma.rgb, 0.0001f));
-            float3 logBoost = lerp(GainMapMin.rgb, GainMapMax.rgb, logRecovery);
-            float weight = inverseMap ? 1.0f : CalculateGainMapWeight();
-            float3 reconstructed;
-            if (SourceEncoding.z > 0.5f)
-            {
-                float3 base709 = ConvertGamutToBt709Unclamped(baseIso, GainMapControl.z);
-                float3 baseAlt = ConvertBt709ToGamut(base709, SourceEncoding.w);
-                float3 outAlt = ((baseAlt + OffsetSdr.rgb) * exp2(logBoost * weight)) - OffsetHdr.rgb;
-                reconstructed = ConvertGamutToBt709Unclamped(outAlt, SourceEncoding.w);
-                if (ViewModeParams.w > 0.5f)
-                    reconstructed = max(reconstructed, 0.0f);
-            }
-            else
-            {
-                float3 outBase = max(((baseIso + OffsetSdr.rgb) * exp2(logBoost * weight)) - OffsetHdr.rgb, 0.0f);
-                reconstructed = ConvertGainMapBaseToBt709(outBase);
-            }
-            color = inverseMap ? ApplySdrDisplayAdjustment(reconstructed) : ApplyGainMapOutputMapping(reconstructed);
-        }
-        if (GainMapControl.w > 0.0)
+        if (GainMapControl.w > 0.0f)
             color = min(color, GainMapControl.w);
-    }
-    else if (GainMapControl.x > 0.5)
-    {
-        // The clean gain-map shader composites over black. Recover straight
-        // color for the alpha-preserving targets with the original coverage.
-        color = PSMain(input).rgb;
-        // Automatic JPEG export matches the current display's per-channel
-        // scRGB limit. Manual weight and full-source exports use zero.
-        if (GainMapControl.w > 0.0)
-            color = min(color, GainMapControl.w);
-        if (alpha < 0.999 && alpha > 0.0)
+        if (!hdrBase && alpha < 0.999f && alpha > 0.0f)
             color /= alpha;
     }
     else
+    {
+        float4 rgba = DecodeStorage(rawTexel);
+        alpha = rgba.a;
+        [branch] if (((ViewerTools.z > 1.5 && ViewerTools.z < 3.5) || ViewerTools.z > 6.5)
+            && SourceEncoding.y > 1.5 && SourceEncoding.y < 2.5 && SourceEncoding.x > 1.5)
+        {
+            float3 scene = DecodeBt2020Hdr(rgba.rgb) * alpha;
+            [branch] if (ViewerTools.z > 6.5)
+                return GainSource(scene);
+            return ExportBt2020(scene);
+        }
         color = SanitizeFinite3(DecodeBaseImageSample(rgba.rgb));
+    }
 
-    if (ViewerTools.z > 6.5)
+    [branch] if (ViewerTools.z > 6.5)
         return GainSource(Bt709ToBt2020(color * alpha));
 
     // Linear scRGB keeps negative wide-gamut components and highlights.
     // SanitizeFinite3 already bounds components to the viewer's FP16 range.
-    if (ViewerTools.z > 5.5)
+    [branch] if (ViewerTools.z > 5.5)
         return float4(SanitizeFinite3(color * alpha), 1.0);
 
     // The 8-bit targets perform the sRGB transfer in hardware. The 16-bit
     // UNORM target requires the transfer in this shader.
-    if (ViewerTools.z < 1.5)
+    [branch] if (ViewerTools.z < 1.5)
         return float4(color, alpha);                       // PNG
-    if (ViewerTools.z > 4.5)
+    [branch] if (ViewerTools.z > 4.5)
         return float4(color * alpha, 1.0);                 // JPEG
-    if (ViewerTools.z > 3.5)
+    [branch] if (ViewerTools.z > 3.5)
         return float4(EncodeSrgb(color), alpha);           // TIFF
     float3 wide = Bt709ToBt2020(color * alpha);
     return ExportBt2020(wide);

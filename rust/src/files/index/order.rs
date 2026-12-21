@@ -2,7 +2,7 @@
 //! Windows NLS alone places ordinary Chinese names after Latin ones in zh-CN.
 use std::{
     cmp::Ordering,
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsStr},
     ptr::{self, NonNull},
     sync::LazyLock,
 };
@@ -10,10 +10,10 @@ use windows::{
     Win32::Globalization::{
         CompareStringEx, GetUserDefaultLocaleName, NORM_IGNORECASE, SORT_DIGITSASNUMBERS,
         U_ZERO_ERROR, UCOL_DEFAULT, UCOL_NUMERIC_COLLATION, UCOL_ON, UCOL_SECONDARY, UCOL_STRENGTH,
-        UCollator, ucol_close, ucol_getRules, ucol_open, ucol_openRules, ucol_setAttribute,
-        ucol_strcoll,
+        UCollator, ucol_close, ucol_getRules, ucol_getSortKey, ucol_open, ucol_openRules,
+        ucol_setAttribute, ucol_strcoll,
     },
-    core::{HSTRING, PCSTR, PCWSTR},
+    core::{PCSTR, PCWSTR},
 };
 
 // Matches .NET 10 System.Globalization.Native pal_collation.c:
@@ -181,7 +181,40 @@ impl Order {
         (status.0 <= 0).then_some(order)
     }
 
-    pub(super) fn compare(&self, a: &HSTRING, b: &HSTRING) -> Ordering {
+    pub(super) fn sort_key(&self, name: &OsStr) -> Option<Vec<u8>> {
+        let collator = self.0?;
+        let mut wide = [0; 260];
+        let name = super::wide_name(name, &mut wide);
+        let write = |output: &mut [u8]| {
+            // SAFETY: ICU receives the live UTF-16 slice and the full size of
+            // the output allocation. The returned size includes the NUL.
+            unsafe {
+                ucol_getSortKey(
+                    collator.as_ptr(),
+                    name.as_ptr(),
+                    name.len() as i32,
+                    output.as_mut_ptr(),
+                    output.len() as i32,
+                )
+            }
+        };
+        let mut buf = [0; 260];
+        let size = write(&mut buf);
+        if size <= 0 {
+            return None;
+        }
+        if let Some(key) = buf.get(..size as usize) {
+            return Some(key.to_vec());
+        }
+        let mut key = vec![0; size as usize];
+        (write(&mut key) == size).then_some(key)
+    }
+
+    pub(super) fn compare(&self, a: &OsStr, b: &OsStr) -> Ordering {
+        let mut left = [0; 260];
+        let mut right = [0; 260];
+        let a = super::wide_name(a, &mut left);
+        let b = super::wide_name(b, &mut right);
         // SAFETY: both filenames are live UTF-16 buffers. Their lengths are
         // bounded by the Windows path limit. NLS handles ICU setup failures.
         let result = unsafe {
@@ -200,8 +233,8 @@ impl Order {
                     CompareStringEx(
                         PCWSTR::null(),
                         NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
-                        a,
-                        b,
+                        &a,
+                        &b,
                         None,
                         None,
                         None,
@@ -222,11 +255,15 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::ffi::OsStrExt;
 
     fn sorted(order: &Order, names: &[&str]) -> Vec<String> {
-        let mut values: Vec<_> = names.iter().map(|&s| HSTRING::from(s)).collect();
+        let mut values: Vec<_> = names.iter().map(OsStr::new).collect();
         values.sort_unstable_by(|a, b| order.compare(a, b));
-        values.iter().map(|s| s.to_string_lossy()).collect()
+        values
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]
@@ -267,7 +304,7 @@ mod tests {
     fn fullwidth_and_japanese_kana_match_dotnet_ignore_case_numeric_ordering() {
         for locale in [c"zh-CN", c"en-US"] {
             let order = Order::open(locale).unwrap();
-            let cmp = |a: &str, b: &str| order.compare(&HSTRING::from(a), &HSTRING::from(b));
+            let cmp = |a: &str, b: &str| order.compare(OsStr::new(a), OsStr::new(b));
             // Exact .NET 10 CompareOptions.IgnoreCase | NumericOrdering pairs.
             assert_eq!(cmp("アa.png", "あb.png"), Ordering::Greater, "{locale:?}");
             assert_eq!(cmp("あ_2.png", "ア_1.png"), Ordering::Less, "{locale:?}");
@@ -308,9 +345,44 @@ mod tests {
 
     #[test]
     fn fallback_retains_numeric_ordering() {
+        assert_eq!(Order(None).sort_key(OsStr::new("a.png")), None);
         assert_eq!(
             sorted(&Order(None), &["A10.jpg", "a1.jpg", "A2.jpg"]),
             ["a1.jpg", "A2.jpg", "A10.jpg"]
         );
+    }
+
+    #[test]
+    fn keys_and_direct_comparisons_agree_including_utf16_ties() {
+        let large = format!("{}.png", "界".repeat(320));
+        let names = [
+            "A1.png",
+            "a1.png",
+            "a01.png",
+            "A10.png",
+            "Ａ2.png",
+            "ア.png",
+            "あ.png",
+            "图.png",
+            "é.png",
+            "e\u{301}.png",
+            "🙂.png",
+            "\u{e000}.png",
+            &large,
+        ]
+        .map(OsStr::new);
+        for locale in [c"zh-CN", c"en-US"] {
+            let order = Order::open(locale).unwrap();
+            let keys = names.map(|name| order.sort_key(name).unwrap());
+            assert!(keys.last().unwrap().len() > 260);
+            for (a, ka) in names.iter().zip(&keys) {
+                for (b, kb) in names.iter().zip(&keys) {
+                    let result = ka
+                        .cmp(kb)
+                        .then_with(|| a.encode_wide().cmp(b.encode_wide()));
+                    assert_eq!(result, order.compare(a, b), "{locale:?} {a:?} {b:?}");
+                }
+            }
+        }
     }
 }

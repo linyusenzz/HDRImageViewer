@@ -88,7 +88,12 @@ impl Subscription {
         // event accepts TypedEventHandler<DisplayInformation, Object>.
         unsafe {
             let mut raw = std::ptr::null_mut();
-            (statics.vtable().create_for_window)(statics.as_raw(), window as u64, &mut raw).ok()?;
+            (statics.vtable().create_for_window)(
+                statics.as_raw(),
+                window as usize as u64,
+                &mut raw,
+            )
+            .ok()?;
             let source: Information = imp::from_abi(raw)?;
             let mut token = 0;
             (source.vtable().add)(source.as_raw(), handler.as_raw(), &mut token).ok()?;

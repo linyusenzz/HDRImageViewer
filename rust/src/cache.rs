@@ -13,13 +13,13 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
 };
 use windows::Win32::{
     Foundation::HANDLE,
     Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_OPEN_NO_RECALL, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+        FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO, FileBasicInfo, FileIdInfo, FileStandardInfo,
+        GetFileInformationByHandleEx,
     },
 };
 
@@ -29,7 +29,8 @@ pub const BUDGET: u64 = 256 * 1024 * 1024;
 pub struct Key {
     pub path: PathBuf,
     pub length: u64,
-    modified: SystemTime,
+    modified: u64, // Windows FILETIME ticks, also used by MetadataExt.
+    local: bool,
     revision: Option<(FILE_ID_INFO, i64)>,
 }
 
@@ -45,28 +46,19 @@ impl PartialEq for Key {
 // A replacement or an in-place edit can preserve both length and last write
 // time. Check identity and change time without reading the image a second time.
 // Keep the old metadata-only fallback for placeholders and unsupported volumes.
-fn revision(path: &Path, attributes: u32) -> Option<(FILE_ID_INFO, i64)> {
-    if !files::local(attributes) || attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return None;
-    }
+type Stamp = (u64, u64, bool, Option<(FILE_ID_INFO, i64)>);
+fn read_stamp(path: &Path) -> Option<Stamp> {
     let file = std::fs::File::options()
         .access_mode(FILE_READ_ATTRIBUTES.0)
         .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
         .open(path)
         .ok()?;
     let handle = HANDLE(file.as_raw_handle());
-    let mut id = FILE_ID_INFO::default();
     let mut basic = FILE_BASIC_INFO::default();
-    // SAFETY: file owns this handle for both calls. Each output and size
-    // correspond to the requested information class.
+    let mut standard = FILE_STANDARD_INFO::default();
+    // SAFETY: the file owns this handle throughout. Each output type and
+    // size correspond to its requested information class.
     unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileIdInfo,
-            (&raw mut id).cast(),
-            size_of_val(&id) as u32,
-        )
-        .ok()?;
         GetFileInformationByHandleEx(
             handle,
             FileBasicInfo,
@@ -74,8 +66,112 @@ fn revision(path: &Path, attributes: u32) -> Option<(FILE_ID_INFO, i64)> {
             size_of_val(&basic) as u32,
         )
         .ok()?;
+        GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            (&raw mut standard).cast(),
+            size_of_val(&standard) as u32,
+        )
+        .ok()?;
     }
-    Some((id, basic.ChangeTime))
+    let local = files::local(basic.FileAttributes);
+    let revision = if local && basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        let mut id = FILE_ID_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileIdInfo,
+                (&raw mut id).cast(),
+                size_of_val(&id) as u32,
+            )
+        }
+        .ok()
+        .map(|()| (id, basic.ChangeTime))
+    } else {
+        None
+    };
+    Some((
+        standard.EndOfFile.try_into().ok()?,
+        basic.LastWriteTime as u64,
+        local,
+        revision,
+    ))
+}
+
+struct Decoded {
+    image: Load<decode::Image>,
+    origin: decode::Origin,
+    kind: decode::Container,
+}
+
+// The input is cloned by Reactor. Exactly one viewer can claim the decoder,
+// and only a background task may wait for it.
+type LaunchCancellation = std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>;
+
+pub struct Predecode {
+    cancel: Arc<LaunchCancellation>,
+    pub path: PathBuf,
+    job: std::thread::JoinHandle<Result<(Key, Decoded), String>>,
+}
+
+#[derive(Clone, Default)]
+pub struct LaunchImage(std::rc::Rc<std::cell::Cell<Option<Predecode>>>);
+
+impl PartialEq for LaunchImage {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl LaunchImage {
+    pub fn begin(path: Option<&PathBuf>) -> Self {
+        let result = Self::default();
+        if let Some(path) = path.filter(|p| files::supported(p)) {
+            let source = path.clone();
+            // The first decode starts before Reactor creates its task. Attach
+            // the token once claimed, or stop when the launch is discarded.
+            let cancel = Arc::new(LaunchCancellation::new());
+            let pending = Arc::downgrade(&cancel);
+            if let Ok(job) = std::thread::Builder::new()
+                .name("first-image".into())
+                .spawn(move || {
+                    let key = Key::read(source)?;
+                    let decoded = key.decode(&decode::Scratch::default(), None, &|| {
+                        pending
+                            .upgrade()
+                            .is_none_or(|slot| slot.get().is_some_and(|cancelled| cancelled()))
+                    })?;
+                    Ok((key, decoded))
+                })
+            {
+                result.0.set(Some(Predecode {
+                    cancel,
+                    path: path.clone(),
+                    job,
+                }));
+            }
+        }
+        result
+    }
+
+    pub fn take(&self) -> Option<Predecode> {
+        self.0.take()
+    }
+}
+
+impl Predecode {
+    pub fn submit(
+        self,
+        device: &Uploader,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(Key, Box<Prepared>), String> {
+        let cancelled = self.cancel.get_or_init(|| Box::new(cancelled));
+        let (key, decoded) = self.job.join().map_err(|_| tr!(BadImage).to_owned())??;
+        let Load::Ready(prepared) = key.submit(device, decoded, None, true, cancelled)? else {
+            return Err(tr!(BadImage).into());
+        };
+        Ok((key, prepared))
+    }
 }
 
 impl Key {
@@ -107,12 +203,22 @@ impl Key {
     }
 
     pub fn read(path: PathBuf) -> Result<Self, String> {
+        if let Some((length, modified, local, revision)) = read_stamp(&path) {
+            return Ok(Self {
+                path,
+                length,
+                modified,
+                local,
+                revision,
+            });
+        }
         let metadata = path.metadata().map_err(|e| e.to_string())?;
         Ok(Self {
-            revision: revision(&path, metadata.file_attributes()),
+            revision: None,
+            local: files::local(metadata.file_attributes()),
             path,
             length: metadata.len(),
-            modified: metadata.modified().map_err(|e| e.to_string())?,
+            modified: metadata.last_write_time(),
         })
     }
 
@@ -120,7 +226,7 @@ impl Key {
         &self,
         device: &Uploader,
         limit: Option<(u64, bool)>,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Load<Box<Prepared>>, String> {
         if cancelled() {
             return Err(tr!(LoadingCancelled).into());
@@ -128,11 +234,54 @@ impl Key {
         if matches!(limit, Some((_, true))) && !files::can_read_background(&self.path) {
             return Ok(Load::Offline);
         }
-        let mut origin = decode::Origin::default();
         let budget = limit.map(|(available, _)| available);
-        let (loaded, kind) =
-            decode::load_for_view(&self.path, &device.scratch, &mut origin, budget)?;
-        if cancelled() || Self::read(self.path.clone())? != *self {
+        let decoded = self.decode(&device.scratch, budget, &cancelled)?;
+        self.submit(device, decoded, budget, true, cancelled)
+    }
+
+    pub fn prepare_batch(
+        &self,
+        device: &Uploader,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Result<Load<Box<Prepared>>, String> {
+        let decoded = self.decode(&device.scratch, None, &cancelled)?;
+        self.submit(device, decoded, None, false, cancelled)
+    }
+
+    fn decode(
+        &self,
+        scratch: &decode::Scratch,
+        budget: Option<u64>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Decoded, String> {
+        let mut origin = decode::Origin::default();
+        let (image, kind) =
+            decode::load_for_view(&self.path, scratch, &mut origin, budget, cancelled)?;
+        Ok(Decoded {
+            image,
+            origin,
+            kind,
+        })
+    }
+
+    fn submit(
+        &self,
+        device: &Uploader,
+        decoded: Decoded,
+        budget: Option<u64>,
+        fit_cache: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Load<Box<Prepared>>, String> {
+        let Decoded {
+            image: loaded,
+            origin,
+            kind,
+        } = decoded;
+        if cancelled() {
+            return Err(tr!(ChangedOrCancelled).into());
+        }
+        let current = Self::read(self.path.clone())?;
+        if current != *self {
             return Err(tr!(ChangedOrCancelled).into());
         }
         let image = match loaded {
@@ -148,7 +297,9 @@ impl Key {
         }
         let mut prepared = device.submit(image)?;
         prepared.set_origin(origin, kind);
-        prepared.enable_fit_cache(|| self.on_fixed_disk());
+        if fit_cache {
+            prepared.enable_fit_cache(|| current.on_fixed_disk());
+        }
         Ok(Load::Ready(Box::new(prepared)))
     }
 
@@ -167,18 +318,24 @@ impl Key {
             return false;
         };
         let root = HSTRING::from(format!("{}:\\", char::from(letter)));
-        unsafe { GetDriveTypeW(&root) == DRIVE_FIXED && files::can_read_background(&self.path) }
+        unsafe { self.local && GetDriveTypeW(&root) == DRIVE_FIXED }
     }
 
     pub fn restore(
         &self,
         device: &Uploader,
-        cancelled: impl Fn() -> bool,
+        cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Box<Prepared>, String> {
-        if cancelled() || !self.on_fixed_disk() || Self::read(self.path.clone())? != *self {
+        if cancelled() {
             return Err(tr!(FileChanged).into());
         }
-        self.prepare(device, None, cancelled)?
+        // A placeholder can be evicted without changing length or modified time.
+        let current = Self::read(self.path.clone())?;
+        if !current.on_fixed_disk() || current != *self {
+            return Err(tr!(FileChanged).into());
+        }
+        current
+            .prepare(device, None, cancelled)?
             .ready()
             .ok_or_else(|| tr!(FileChanged).into())
     }
@@ -195,8 +352,8 @@ pub fn neighbours(album: &files::Album, direction: i32, loading: Loading) -> Vec
         .flat_map(|distance| sides.map(|d| d * distance as isize))
         .filter_map(|offset| album.index.checked_add_signed(offset))
         .filter_map(|i| album.paths.get(i))
-        .filter(|path| !loading.skip_cloud || files::can_read_background(path))
         .filter_map(|p| Key::read(p.to_owned()).ok())
+        .filter(|key| !loading.skip_cloud || key.local)
         .collect()
 }
 
@@ -221,12 +378,12 @@ impl Cache {
     }
 
     pub fn remaining(&self) -> u64 {
-        BUDGET
-            - self
-                .textures
+        BUDGET.saturating_sub(
+            self.textures
                 .iter()
                 .map(|(_, texture)| texture.cache_bytes())
-                .sum::<u64>()
+                .sum::<u64>(),
+        )
     }
 
     // When jumping via the filmstrip, keep the previous view within the
@@ -333,14 +490,18 @@ impl Cache {
         }
         self.textures
             .retain(|(k, _)| !files::index::same_path(&k.path, &key.path));
-        while self.textures.len() >= 2 * MAX_RADIUS || bytes > self.remaining() {
-            let victim = self
+        while !self.textures.is_empty()
+            && (self.textures.len() >= 2 * MAX_RADIUS || bytes > self.remaining())
+        {
+            let Some(victim) = self
                 .textures
                 .iter()
                 .enumerate()
                 .min_by_key(|(index, (k, _))| (self.priority(k), *index))
                 .map(|(index, _)| index)
-                .unwrap();
+            else {
+                break;
+            };
             self.textures.remove(victim);
         }
         self.textures.push((key, texture));
@@ -483,6 +644,7 @@ mod tests {
                     .prepare(&Image {
                         width: 2,
                         height: 2,
+                        has_alpha: true,
                         pixels: Pixels::Rgba8(vec![255; 16]),
                     })
                     .unwrap(),
@@ -491,7 +653,8 @@ mod tests {
         let key = |i| Key {
             path: format!("{i}.jpg").into(),
             length: 10,
-            modified: SystemTime::UNIX_EPOCH,
+            modified: 0,
+            local: true,
             revision: None,
         };
         let mut cache = Cache::default();
@@ -507,7 +670,7 @@ mod tests {
         changed.length += 1;
         assert!(cache.take(&changed).is_none());
         changed.length -= 1;
-        changed.modified += std::time::Duration::from_secs(1);
+        changed.modified += 10_000_000;
         assert!(cache.take(&changed).is_none());
         cache.retain(&[key(2)], false);
         assert!(cache.take(&key(3)).is_none());
@@ -571,6 +734,7 @@ mod tests {
                     .prepare(&Image {
                         width: 2,
                         height: 2,
+                        has_alpha: true,
                         pixels: Pixels::Rgba8(vec![255; 16]),
                     })
                     .unwrap(),
@@ -579,7 +743,8 @@ mod tests {
         let make_key = |name: &str| Key {
             path: PathBuf::from(name),
             length: 42,
-            modified: SystemTime::UNIX_EPOCH,
+            modified: 0,
+            local: true,
             revision: None,
         };
         let lower_ascii = make_key(r"C:\Album\x0001.png");
@@ -607,6 +772,14 @@ mod tests {
         let mut plan = vec![make_key(r"C:\Album\other.png")];
         cache.plan(&mut plan, Some(Path::new(r"c:\album\École.png")));
         assert!(cache.contains(&upper_accent));
+
+        // An unexpectedly large retained texture cannot wrap the remaining
+        // budget and admit another upload without eviction.
+        cache.textures[0].1.bytes = BUDGET + 1;
+        assert_eq!(cache.remaining(), 0);
+        cache.insert(lower_ascii.clone(), create());
+        assert!(!cache.contains(&upper_accent));
+        assert!(cache.contains(&lower_ascii));
     }
 
     #[test]
@@ -619,6 +792,7 @@ mod tests {
                     .prepare(&Image {
                         width: 2,
                         height: 2,
+                        has_alpha: true,
                         pixels: Pixels::Rgba8(vec![255; 16]),
                     })
                     .unwrap(),
@@ -629,7 +803,8 @@ mod tests {
         let key = |i: usize| Key {
             path: PathBuf::from(format!("{i}.png")),
             length: 10,
-            modified: SystemTime::UNIX_EPOCH,
+            modified: 0,
+            local: true,
             revision: None,
         };
         let mut cache = Cache::default();
@@ -683,6 +858,32 @@ mod tests {
             assert_eq!(admitted.bytes, required, "{name}");
             assert!(admitted.has_gain());
         }
+    }
+
+    #[test]
+    fn launch_decode_is_single_use_and_rechecks_the_file_before_upload() {
+        let path = std::env::temp_dir().join(format!("hdr-launch-test-{}.hdr", std::process::id()));
+        std::fs::write(
+            &path,
+            b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n\x80\x80\x80\x81",
+        )
+        .unwrap();
+        let renderer = Renderer::new(1, 1).unwrap();
+        let uploader = renderer.uploader();
+        let launch = LaunchImage::begin(Some(&path));
+        let first = launch.clone().take().unwrap();
+        assert!(launch.take().is_none());
+        assert!(first.submit(&uploader, || false).is_ok());
+        let cancelled = LaunchImage::begin(Some(&path)).take().unwrap();
+        assert!(cancelled.submit(&uploader, || true).is_err());
+        let pending = LaunchImage::begin(Some(&path)).take().unwrap();
+        let (key, decoded) = pending.job.join().unwrap().unwrap();
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(
+            key.submit(&uploader, decoded, None, true, || false)
+                .is_err()
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

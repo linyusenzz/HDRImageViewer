@@ -66,7 +66,7 @@ fn read_local(path: &Path, attributes: u32) -> Option<Snapshot> {
     }
     // The file can become a placeholder after the directory query. Set
     // NO_RECALL and check the actual handle before loading any image bytes.
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
         .open(path)
@@ -75,7 +75,7 @@ fn read_local(path: &Path, attributes: u32) -> Option<Snapshot> {
     if !super::local(info.file_attributes()) || !info.is_file() {
         return None;
     }
-    containers::read(&mut file, info.len())
+    containers::read(&mut super::MetadataReader::new(file, &|| false), info.len())
 }
 
 fn modified(time: FILETIME) -> Option<String> {

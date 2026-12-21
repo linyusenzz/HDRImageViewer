@@ -1,5 +1,5 @@
 //! File operations shared by the title bar, shortcuts and canvas menu.
-//! Only the pickers, Explorer and Clipboard publication run on the UI thread.
+//! Only the pickers and Clipboard publication run on the UI thread.
 #[cfg(test)]
 mod clipboard_tests;
 mod jxr;
@@ -46,7 +46,11 @@ impl Drop for Apartment {
 }
 
 pub fn reveal(path: &Path) -> WinResult<()> {
+    // Explorer's shell extensions may require an STA. This function runs
+    // on its own thread, independent of both WinUI and the MTA worker pool.
     unsafe {
+        RoInitialize(RO_INIT_SINGLETHREADED)?;
+        let _apartment = Apartment;
         let mut item = std::ptr::null_mut();
         SHParseDisplayName(&HSTRING::from(path), None, &mut item, 0, None)?;
         let result = SHOpenFolderAndSelectItems(item, None, 0);
@@ -707,6 +711,22 @@ pub fn save_new(
     save_inner(key, dest, image.into(), Commit::New(cancelled))
 }
 
+fn copy_original(input: &mut impl io::Read, output: &mut impl Write) -> io::Result<u64> {
+    let mut buffer = vec![0; 512 * 1024];
+    let mut total = 0;
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                output.write_all(&buffer[..n])?;
+                total += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn save_inner(
     key: &Key,
     dest: Destination,
@@ -714,7 +734,11 @@ fn save_inner(
     mode: Commit<'_>,
 ) -> Result<(), String> {
     mode.check().map_err(|e| e.to_string())?;
-    unchanged(key)?;
+    // Batch rendering already verified the decoded source before upload.
+    // All modes recheck it immediately before the atomic rename below.
+    if !matches!((&mode, &image), (Commit::New(_), SaveData::Rendered(_))) {
+        unchanged(key)?;
+    }
     let actual = match &image {
         SaveData::Original => None,
         SaveData::OriginalGainJpeg if is_jpeg(&key.path) => Some(ExportFormat::Preserve),
@@ -782,18 +806,20 @@ fn save_inner(
             }
             SaveData::Original | SaveData::OriginalGainJpeg => {
                 let mut input = fs::File::open(&key.path).map_err(|e| e.to_string())?;
-                let n = io::copy(&mut input, &mut output).map_err(|e| e.to_string())?;
+                let n = copy_original(&mut input, &mut output).map_err(|e| e.to_string())?;
                 if n != key.length {
                     return Err(tr!(SizeChanged).into());
                 }
             }
         }
         output.mode.check().map_err(|e| e.to_string())?;
-        output.file.sync_all().map_err(|e| e.to_string())?;
-        drop(output.file);
-        if fs::metadata(&temp).map_err(|e| e.to_string())?.len() == 0 {
+        if output.file.metadata().map_err(|e| e.to_string())?.len() == 0 {
             return Err(tr!(ExportFileEmptyNotReplaced).into());
         }
+        if matches!(output.mode, Commit::Replace(_)) {
+            output.file.sync_all().map_err(|e| e.to_string())?;
+        }
+        drop(output.file);
         unchanged(key)?;
         // The rename is the commit point. A successful rename wins over a
         // late cancellation, even if the viewer has yet to receive the result.
@@ -1082,7 +1108,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hdr-cancel-save-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let source = dir.join("原图.jpg");
-        let original = vec![0xab; 512 * 1024];
+        let original = vec![0xab; 512 * 1024 + 37];
         fs::write(&source, &original).unwrap();
         let key = Key::read(source.clone())?;
         let target = dir.join("副本.jpg");
@@ -1128,9 +1154,10 @@ mod tests {
                 let ready = fs::read_dir(&dir).unwrap().any(|entry| {
                     let path = entry.unwrap().path();
                     path.extension().is_some_and(|ext| ext == "tmp")
-                        && options
-                            .open(path)
-                            .is_ok_and(|file| file.metadata().unwrap().len() > 0)
+                        && options.open(path).is_ok_and(|file| {
+                            let len = file.metadata().unwrap().len();
+                            len > 0 && (after_close || len < key.length)
+                        })
                 });
                 stopped.set(ready);
                 ready

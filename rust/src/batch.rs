@@ -276,7 +276,7 @@ impl Batch {
                         || stop.load(Ordering::Acquire),
                         |change| {
                             let first = {
-                                let mut events = pending.lock().unwrap();
+                                let mut events = pending.lock().unwrap_or_else(|e| e.into_inner());
                                 events.push(change);
                                 events.len() == 1
                             };
@@ -299,7 +299,7 @@ impl Batch {
     }
     fn drain(&mut self) {
         if let Some(run) = &self.run {
-            let batch = std::mem::take(&mut *run.events.lock().unwrap());
+            let batch = std::mem::take(&mut *run.events.lock().unwrap_or_else(|e| e.into_inner()));
             for change in batch {
                 self.queue.change(change);
             }

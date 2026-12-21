@@ -1,6 +1,6 @@
 //! CIE 1931 xy, matching Rendering/ChromaticityDiagram.cs. The observer
 //! data and derived diagram are CC BY-SA 4.0. See Rendering/Data/NOTICE.md.
-use super::plot;
+use super::{bgra, bitmap_pixels, plot};
 use std::sync::{Arc, OnceLock};
 
 const W: usize = 320;
@@ -22,9 +22,14 @@ pub fn chromaticity(rgb: [f32; 3]) -> Option<Point> {
     // Retain extended scRGB values, including negative channels.
     let x = 0.4123907992659595 * r + 0.357584339383878 * g + 0.1804807884018343 * b;
     let y = 0.2126390058715104 * r + 0.7151686787677559 * g + 0.0721923153607337 * b;
-    let z = 0.0193308187155919 * r + 0.1191947797946259 * g + 0.9505321522496606 * b;
-    let sum = x + y + z;
-    (sum > 1e-10 && sum.is_finite() && y > 1e-10).then(|| [(x / sum) as f32, (y / sum) as f32])
+    // Dot with the column sums of the RGB -> XYZ matrix directly.
+    let sum = (0.4123907992659595 + 0.2126390058715104 + 0.0193308187155919) * r
+        + (0.357584339383878 + 0.7151686787677559 + 0.1191947797946259) * g
+        + (0.1804807884018343 + 0.0721923153607337 + 0.9505321522496606) * b;
+    (sum > 1e-10 && sum.is_finite() && y > 1e-10).then(|| {
+        let inv = sum.recip();
+        [(x * inv) as f32, (y * inv) as f32]
+    })
 }
 
 fn bin([x, y]: Point) -> Option<usize> {
@@ -278,6 +283,26 @@ impl Distribution {
             diagram: diagram(),
         }
     }
+    pub(super) fn merge(&mut self, other: Self) {
+        for (dst, src) in self
+            .bins
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(other.bins.as_flattened())
+        {
+            *dst += src;
+        }
+        for (dst, src) in self.crosses.iter_mut().zip(other.crosses) {
+            *dst |= src;
+        }
+        for (dst, src) in self.counts.iter_mut().zip(other.counts) {
+            dst.invalid += src.invalid;
+            dst.physical += src.physical;
+            dst.non_physical += src.non_physical;
+            dst.outside += src.outside;
+        }
+        self.non_finite += other.non_finite;
+    }
     // Store disjoint luminance bands. Filtering only needs a new plot,
     // never another GPU readback, frame scan, or histogram calculation.
     pub(super) fn add(&mut self, rgb: [f32; 3], nits: f32) {
@@ -336,21 +361,48 @@ impl Layers {
         self.render(None, None)
     }
 
+    fn background(self, comparison: bool) -> Arc<[u8]> {
+        static BACKGROUNDS: [[OnceLock<Arc<[u8]>>; 2]; 2] =
+            [const { [const { OnceLock::new() }; 2] }; 2];
+        BACKGROUNDS[usize::from(self.light)][usize::from(comparison)]
+            .get_or_init(|| {
+                let bg = self.surface();
+                let ink = if self.light { [0; 3] } else { [255; 3] };
+                let wash = 48. / 255. * if comparison { 0.18 } else { 0.40 };
+                let hues = &diagram().background;
+                plot(
+                    W,
+                    H,
+                    (0..W * H).map(|index| {
+                        let i = bitmap_index(index);
+                        let hue = hues[i];
+                        let color = if hue == [0; 3] {
+                            bg
+                        } else {
+                            mix(bg, hue, wash)
+                        };
+                        let (x, y) = (i % W, i / W);
+                        if x.is_multiple_of(80) || x == W - 1 || y.is_multiple_of(80) {
+                            mix(color, ink, 0.045)
+                        } else {
+                            color
+                        }
+                    }),
+                )
+            })
+            .clone()
+    }
+
     // An empty diagram has the same axes and boundaries without allocating
     // a histogram or treating a missing preview as a frame of black pixels.
     fn render(self, data: Option<&Distribution>, alternate: Option<&Distribution>) -> Arc<[u8]> {
         let layers = self;
         let bins = data.map_or(&[][..], |d| d.bins.as_slice());
         let [sdr, hdr, overlap] = layers.colors();
-        let bg = layers.surface();
         let ink = if layers.light { [0; 3] } else { [255; 3] };
-        let mix = |a: [u8; 3], b: [u8; 3], opacity: f32| {
-            std::array::from_fn(|i| {
-                (a[i] as f32 * (1. - opacity) + b[i] as f32 * opacity).round() as u8
-            })
-        };
-        let wash = 48. / 255. * if alternate.is_some() { 0.18 } else { 0.40 };
-        let mut pixels = diagram().background.clone();
+        let mut bitmap = layers.background(alternate.is_some());
+        let pixels = bitmap_pixels(&mut bitmap);
+        let hues = &diagram().background;
         let density = |b: &[u32; 4]| b[layers.filter..].iter().sum::<u32>();
         let peak = (1.0
             + bins
@@ -361,18 +413,7 @@ impl Layers {
                 .unwrap_or_default() as f32)
             .ln()
             .max(f32::EPSILON);
-        for (i, pixel) in pixels.iter_mut().enumerate() {
-            let hue = *pixel;
-            *pixel = if hue == [0; 3] {
-                bg
-            } else {
-                mix(bg, hue, wash)
-            };
-            let (x, y) = (i % W, i / W);
-            if x.is_multiple_of(80) || x == W - 1 || y.is_multiple_of(80) {
-                *pixel = mix(*pixel, ink, 0.045);
-            }
-            let Some(b) = bins.get(i) else { continue };
+        for (i, b) in bins.iter().enumerate() {
             let n = density(b);
             if let Some(other) = alternate {
                 let a = if layers.sources[0] { n } else { 0 };
@@ -388,16 +429,22 @@ impl Layers {
                     _ => overlap,
                 };
                 let alpha = (48. + 192. * ((1. + a.max(b) as f32).ln() / peak).powf(0.65)) / 255.;
-                *pixel = mix(*pixel, color, alpha);
+                blend(&mut pixels[bitmap_index(i)], color, alpha);
             } else if n > 0 {
                 let t = (1. + n as f32).ln() / peak;
                 let alpha = (48. + 192. * t.powf(0.65)) / 255.;
+                let hue = hues[i];
                 let chroma = if hue == [0; 3] {
+                    let (x, y) = (i % W, i / W);
                     illustration((x as f32 + 0.5) * STEP, (y as f32 + 0.5) * STEP)
                 } else {
                     hue
                 };
-                *pixel = mix(*pixel, mix(chroma, [255; 3], 0.35), alpha);
+                blend(
+                    &mut pixels[bitmap_index(i)],
+                    mix(chroma, [255; 3], 0.35),
+                    alpha,
+                );
             }
         }
         if layers.non_physical
@@ -425,11 +472,11 @@ impl Layers {
                         ) && x < W
                             && y < H
                         {
-                            pixels[y * W + x] = if layers.light {
+                            pixels[bitmap_index(y * W + x)] = bgra(if layers.light {
                                 [196, 43, 28]
                             } else {
                                 [255, 125, 133]
-                            };
+                            });
                         }
                     }
                 }
@@ -441,16 +488,29 @@ impl Layers {
             }
             let opacity = if index == 0 { 0.8 } else { 0.55 };
             for &(pos, coverage) in &stroke.0 {
-                let pixel = &mut pixels[pos as usize];
-                *pixel = mix(*pixel, ink, coverage * opacity);
+                blend(
+                    &mut pixels[bitmap_index(pos as usize)],
+                    ink,
+                    coverage * opacity,
+                );
             }
         }
-        plot(
-            W,
-            H,
-            pixels.as_chunks::<W>().0.iter().rev().flatten().copied(),
-        )
+        bitmap
     }
+}
+
+// Diagram y increases upwards. The bitmap is stored top-down.
+fn bitmap_index(i: usize) -> usize {
+    (H - 1 - i / W) * W + i % W
+}
+
+fn mix(a: [u8; 3], b: [u8; 3], opacity: f32) -> [u8; 3] {
+    std::array::from_fn(|i| (a[i] as f32 * (1. - opacity) + b[i] as f32 * opacity).round() as u8)
+}
+
+fn blend(pixel: &mut [u8; 4], color: [u8; 3], opacity: f32) {
+    let [b, g, r, _] = *pixel;
+    *pixel = bgra(mix([r, g, b], color, opacity));
 }
 
 pub fn in_plot(point: Point) -> bool {

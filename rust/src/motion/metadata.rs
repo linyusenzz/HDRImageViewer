@@ -108,13 +108,24 @@ impl Video {
     }
 }
 
-fn prefix<const N: usize>(input: &mut (impl Read + Seek), body: Span) -> Option<[u8; N]> {
-    if body.len < N as u64 {
+fn bounded_prefix<'a>(
+    input: &mut (impl Read + Seek),
+    body: Span,
+    min: usize,
+    buf: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    if body.len < min as u64 {
         return None;
     }
-    let mut bytes = [0; N];
+    let len = body.len.min(buf.len() as u64) as usize;
     input.seek(SeekFrom::Start(body.start)).ok()?;
-    input.read_exact(&mut bytes).ok()?;
+    input.read_exact(&mut buf[..len]).ok()?;
+    Some(&buf[..len])
+}
+
+fn prefix<const N: usize>(input: &mut (impl Read + Seek), body: Span) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    bounded_prefix(input, body, N, &mut bytes)?;
     Some(bytes)
 }
 
@@ -307,25 +318,18 @@ fn scan(
                 }
             }
             (7, b"vpcC") => {
-                if let Some(c) = prefix::<8>(input, body)
+                if let Some(c) = bounded_prefix(input, body, 8, &mut [0; 10])
                     && c[0] <= 1
                 {
                     let depth = c[6] >> 4;
                     if matches!(depth, 8 | 10 | 12) {
                         v.depth = Some((depth, depth));
                     }
-                    if c[0] == 1
-                        && v.color.is_none()
-                        && let Some(full_box) = prefix::<10>(input, body)
-                    {
-                        let cicp = [
-                            u16::from(full_box[7]),
-                            u16::from(full_box[8]),
-                            u16::from(full_box[9]),
-                        ];
+                    if c[0] == 1 && v.color.is_none() && c.len() == 10 {
+                        let cicp = [u16::from(c[7]), u16::from(c[8]), u16::from(c[9])];
                         if cicp.iter().any(|&code| !matches!(code, 0 | 2)) {
                             v.color = Some(cicp);
-                            v.full = Some(full_box[6] & 1 != 0);
+                            v.full = Some(c[6] & 1 != 0);
                         }
                     }
                 }
@@ -338,12 +342,12 @@ fn scan(
                 }
             }
             (7, b"colr") => {
-                if let Some(c) = prefix::<10>(input, body)
+                if let Some(c) = bounded_prefix(input, body, 10, &mut [0; 11])
                     && matches!(&c[..4], b"nclx" | b"nclc")
                 {
-                    v.color = Some([word(&c, 4), word(&c, 6), word(&c, 8)]);
+                    v.color = Some([word(c, 4), word(c, 6), word(c, 8)]);
                     if &c[..4] == b"nclx" {
-                        v.full = prefix::<11>(input, body).map(|c| c[10] & 128 != 0);
+                        v.full = c.get(10).map(|flags| flags & 128 != 0);
                     }
                 }
             }

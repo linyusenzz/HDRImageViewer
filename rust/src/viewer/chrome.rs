@@ -134,6 +134,7 @@ pub(super) fn icon(glyph: &'static str, label: &'static str, id: &'static str) -
 
 // The WinUI TitleBar reserves both caption insets. Within its content,
 // MainWindow keeps up to 35% for the filename plus two 12 DIP gaps.
+#[derive(Clone, Copy, PartialEq)]
 struct TitleLayout {
     content: f64,
     inset: f64,
@@ -194,7 +195,7 @@ impl TitleLayout {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct TitleCommand {
     id: &'static str,
     label: &'static str,
@@ -214,6 +215,14 @@ pub(super) struct CommandState {
     crop: bool,
     hdr: bool,
     exporting: bool,
+}
+
+pub(super) struct Status {
+    file: PathBuf,
+    kind: &'static str,
+    key: Option<crate::renderer::StatusKey>,
+    text: String,
+    tooltip: String,
 }
 
 impl Viewer {
@@ -366,152 +375,17 @@ impl Viewer {
     pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> TitleBar {
         let loaded = self.current.is_some();
         let (commands, layout) = self.title_commands();
-        let mut primary: Vec<View> = Vec::new();
-        let mut overflow = Vec::new();
-        let item = |id: &'static str,
-                    label: &'static str,
-                    name: &'static str,
-                    glyph: &'static str,
-                    action: Action,
-                    enabled| {
-            let button = AppBarButton::new()
-                .automation_id(id)
-                .automation_name(name)
-                .label(label)
-                .icon(Icon::font(glyph))
-                .is_enabled(enabled)
-                .on_click(ctx.callback(move |()| Message::Action(action)));
-            if let Some(cmd) = commands.iter().find(|cmd| cmd.id == id) {
-                keyed(id, button.automation_help_text(cmd.tip).tooltip(cmd.tip))
-            } else {
-                keyed(id, button)
-            }
-        };
-        for (i, cmd) in commands.iter().copied().enumerate() {
-            if i >= layout.visible {
-                if self.native_commands && self.command_state.is_some() {
-                    continue;
-                }
-                overflow.push(item(
-                    cmd.id,
-                    cmd.label,
-                    cmd.name,
-                    cmd.glyph,
-                    cmd.action,
-                    cmd.enabled,
-                ));
-                continue;
-            }
-            if i == 3 {
-                // Preserve the original command spacing without drawing a
-                // separator line through the title-bar material.
-                primary.push(
-                    Border::new()
-                        .width(TitleLayout::SEPARATOR)
-                        .height(30.)
-                        .into(),
-                );
-            }
-            let mut content = vec![View::from(FontIcon::new().glyph(cmd.glyph).font_size(16.))];
-            if layout.labels {
-                content.push(TextBlock::new().text(cmd.label).font_size(12.).into());
-            }
-            let content = StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(8.)
-                .children(content);
-            if matches!(cmd.action, Action::Inspector) {
-                primary.push(
-                    Button::new()
-                        .style(if cmd.active {
-                            ButtonStyle::Accent
-                        } else {
-                            ButtonStyle::Subtle
-                        })
-                        .element_ref(&self.inspector_toggle)
-                        .width(layout.widths[i])
-                        .min_width(32.)
-                        .height(TitleLayout::BUTTON)
-                        .content(content.margin(Thickness::xy(-8., 0.)))
-                        .automation_id(cmd.id)
-                        .automation_name(cmd.name)
-                        .is_enabled(cmd.enabled)
-                        .on_click(ctx.callback(|()| Message::Action(Action::Inspector)))
-                        .tooltip(cmd.tip),
-                );
-                continue;
-            }
-            primary.push(
-                Button::new()
-                    .style(if cmd.active {
-                        ButtonStyle::Accent
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .width(layout.widths[i])
-                    .height(TitleLayout::BUTTON)
-                    .padding(0.)
-                    .content(content)
-                    .automation_id(cmd.id)
-                    .automation_name(cmd.name)
-                    .is_enabled(cmd.enabled)
-                    .on_click(ctx.callback(move |()| Message::Action(cmd.action)))
-                    .tooltip(cmd.tip),
-            );
-        }
-        // As in the release, crop mode disables Info and Analysis only.
-        // Keep Batch, Reload, Settings and About in the secondary group.
-        if !overflow.is_empty() {
-            overflow.push(keyed("before-batch", AppBarSeparator::new()));
-        }
-        overflow.extend([
-            item(
-                "BatchExportButton",
-                tr!(ViewerCommandBatch),
-                tr!(TopToolbarBatchExport),
-                "\u{e8b7}",
-                Action::Batch,
-                true,
-            ),
-            item(
-                "ReloadImageButton",
-                tr!(ToolbarReloadImage),
-                tr!(ToolbarReloadImage),
-                "\u{e72c}",
-                Action::Reload,
+        let commands = component::<TitleCommands>(
+            "title-commands",
+            CommandInput {
                 loaded,
-            ),
-            keyed("before-settings", AppBarSeparator::new()),
-            item(
-                "SettingsNavigationItem",
-                tr!(NavSettings),
-                tr!(NavSettings),
-                "\u{e713}",
-                Action::Page(Page::Settings),
-                true,
-            ),
-            item(
-                "AboutNavigationItem",
-                tr!(NavAbout),
-                tr!(NavAbout),
-                "\u{e946}",
-                Action::Page(Page::About),
-                true,
-            ),
-        ]);
-        // Use the same native overflow as TopActionBar. The primary buttons
-        // retain their responsive labels and checked inspector state.
-        let more: View = CommandBar::new()
-            .automation_id("ViewerCommandBar")
-            .width(TitleLayout::BUTTON)
-            .height(TitleLayout::BUTTON)
-            .keyed_secondary_commands(overflow)
-            .into();
-        primary.push(more);
-        let commands = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .margin(Thickness::new(layout.inset, 0., 0., 0.))
-            .children(primary);
+                commands,
+                layout,
+                native: self.native_commands && self.command_state.is_some(),
+                inspector_toggle: self.inspector_toggle.clone(),
+                action: ctx.callback(Message::Action),
+            },
+        );
         let filename = self
             .current
             .as_ref()
@@ -572,12 +446,12 @@ impl Viewer {
                     .width(layout.content)
                     .column_spacing(12.)
                     .columns([GridLength::Auto, GridLength::STAR])
-                    .children((commands.vertical_alignment(VerticalAlignment::Center), name)),
+                    .children((commands, name)),
             )
     }
 
-    fn status_tooltip(&self) -> Option<String> {
-        let name = self.current.as_ref()?.path.file_name()?.to_string_lossy();
+    fn cached_status(&self) -> Option<std::cell::Ref<'_, Status>> {
+        let file = &self.current.as_ref()?.path;
         // Match ImageWorkspaceViewModel.HdrKind (the descriptor enum name).
         let kind = if self.has_gain {
             "GainMap"
@@ -586,71 +460,55 @@ impl Viewer {
         } else {
             "StandardDynamicRange"
         };
-        let status = self
-            .renderer
-            .as_ref()
-            .map(|r| r.render_status(self.zoom()))
-            .unwrap_or_else(|| tr!(WorkspaceWaiting).into());
-        Some(format!("{name}\n{kind}\n{status}"))
+        let key = self.renderer.as_ref().map(|r| r.status_key(self.zoom()));
+        let mut cache = self.status_cache.borrow_mut();
+        if cache.as_ref().is_none_or(|s| {
+            s.file != *file || s.kind != kind || (self.zoom_motion.is_none() && s.key != key)
+        }) {
+            let name = file.file_name()?.to_string_lossy();
+            let text = self
+                .renderer
+                .as_ref()
+                .map(|r| r.render_status(self.zoom()))
+                .unwrap_or_else(|| tr!(WorkspaceWaiting).into());
+            let tooltip = format!("{name}\n{kind}\n{text}");
+            *cache = Some(Status {
+                file: file.clone(),
+                kind,
+                key,
+                text,
+                tooltip,
+            });
+        }
+        drop(cache);
+        Some(std::cell::Ref::map(self.status_cache.borrow(), |s| {
+            s.as_ref().unwrap()
+        }))
+    }
+
+    fn status_tooltip(&self) -> Option<String> {
+        self.cached_status().map(|s| s.tooltip.clone())
+    }
+
+    pub(super) fn diagnostic_status(&self) -> String {
+        self.cached_status()
+            .map_or_else(|| tr!(WorkspaceWaiting).into(), |s| s.text.clone())
     }
 
     pub(super) fn toolbar(&self, ctx: &ViewContext<Self>) -> View {
-        let action = |a| ctx.callback(move |()| Message::Action(a));
-        let n = self.strip.album.paths.len();
-        let position = if n == 0 {
-            "0 / 0".into()
-        } else {
-            format!("{} / {n}", self.strip.album.index + 1)
-        };
-        let arrows = self.chrome.width >= 480.;
-        let mut tools = vec![
-            ToggleButton::new()
-                .automation_id("FilmstripToggleButton")
-                .automation_name(tr!(ViewerFilmstripToggle))
-                .width(32.)
-                .min_width(32.)
-                .height(32.)
-                .content(
-                    FontIcon::new()
-                        .margin(Thickness::xy(-8., 0.))
-                        .glyph("\u{e7aa}")
-                        .font_size(16.),
-                )
-                .is_enabled(self.can_toggle_strip())
-                .is_checked(self.controls.prefs.filmstrip)
-                .on_is_checked_changed(ctx.callback(|v| Message::Action(Action::Filmstrip(v))))
-                .tooltip(tr!(ViewerFilmstripToggle)),
-        ];
-        if arrows {
-            tools.push(
-                icon("\u{e76b}", tr!(PrevShortcut), "PreviousImageButton")
-                    .is_enabled(self.navigation.available[0])
-                    .on_click(action(Action::Step(-1)))
-                    .tooltip(tr!(PrevShortcut)),
-            );
-        }
-        tools.push(
-            TextBlock::new()
-                .text(position)
-                .automation_id("FolderPositionText")
-                .min_width(40.)
-                .font_size(12.)
-                .text_alignment(TextAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center)
-                .into(),
+        let left = component::<NavigationButtons>(
+            "navigation",
+            NavigationInput {
+                count: self.strip.album.paths.len(),
+                index: self.strip.album.index,
+                arrows: self.chrome.width >= 480.,
+                enabled: self.can_toggle_strip(),
+                checked: self.controls.prefs.filmstrip,
+                available: self.navigation.available,
+                action: ctx.callback(Message::Action),
+                toggle: ctx.callback(|v| Message::Action(Action::Filmstrip(v))),
+            },
         );
-        if arrows {
-            tools.push(
-                icon("\u{e76c}", tr!(NextShortcut), "NextImageButton")
-                    .is_enabled(self.navigation.available[1])
-                    .on_click(action(Action::Step(1)))
-                    .tooltip(tr!(NextShortcut)),
-            );
-        }
-        let left = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(4.)
-            .children(tools);
         let middle = TextBlock::new()
             .grid_column(1)
             .automation_id("ImageStatusText")
@@ -698,6 +556,262 @@ impl Viewer {
     }
 }
 
+fn click(action: &Callback<Action>, value: Action) -> Callback<()> {
+    let send = action.clone();
+    Callback::new(move |()| send.call(value))
+}
+
+struct TitleCommands;
+#[derive(Clone, PartialEq)]
+struct CommandInput {
+    loaded: bool,
+    commands: [TitleCommand; 5],
+    layout: TitleLayout,
+    native: bool,
+    inspector_toggle: ElementRef<Button>,
+    action: Callback<Action>,
+}
+impl Component for TitleCommands {
+    type Input = CommandInput;
+    type Message = ();
+    fn create(_: &Self::Input, _: &ComponentContext<Self>) -> Self {
+        Self
+    }
+    fn view(&self, input: &Self::Input, _: &mut ViewContext<Self>) -> View {
+        let CommandInput {
+            loaded,
+            commands,
+            layout,
+            ..
+        } = *input;
+        let mut primary: Vec<View> = Vec::new();
+        let mut overflow = Vec::new();
+        let item = |id: &'static str,
+                    label: &'static str,
+                    name: &'static str,
+                    glyph: &'static str,
+                    action: Action,
+                    enabled| {
+            let button = AppBarButton::new()
+                .automation_id(id)
+                .automation_name(name)
+                .label(label)
+                .icon(Icon::font(glyph))
+                .is_enabled(enabled)
+                .on_click(click(&input.action, action));
+            if let Some(cmd) = commands.iter().find(|cmd| cmd.id == id) {
+                keyed(id, button.automation_help_text(cmd.tip).tooltip(cmd.tip))
+            } else {
+                keyed(id, button)
+            }
+        };
+        for (i, cmd) in commands.iter().copied().enumerate() {
+            if i >= layout.visible {
+                if input.native {
+                    continue;
+                }
+                overflow.push(item(
+                    cmd.id,
+                    cmd.label,
+                    cmd.name,
+                    cmd.glyph,
+                    cmd.action,
+                    cmd.enabled,
+                ));
+                continue;
+            }
+            if i == 3 {
+                // Preserve the original command spacing without drawing a
+                // separator line through the title-bar material.
+                primary.push(
+                    Border::new()
+                        .width(TitleLayout::SEPARATOR)
+                        .height(30.)
+                        .into(),
+                );
+            }
+            let mut content = vec![View::from(FontIcon::new().glyph(cmd.glyph).font_size(16.))];
+            if layout.labels {
+                content.push(TextBlock::new().text(cmd.label).font_size(12.).into());
+            }
+            let content = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.)
+                .children(content);
+            if matches!(cmd.action, Action::Inspector) {
+                primary.push(
+                    Button::new()
+                        .style(if cmd.active {
+                            ButtonStyle::Accent
+                        } else {
+                            ButtonStyle::Subtle
+                        })
+                        .element_ref(&input.inspector_toggle)
+                        .width(layout.widths[i])
+                        .min_width(32.)
+                        .height(TitleLayout::BUTTON)
+                        .content(content.margin(Thickness::xy(-8., 0.)))
+                        .automation_id(cmd.id)
+                        .automation_name(cmd.name)
+                        .is_enabled(cmd.enabled)
+                        .on_click(click(&input.action, Action::Inspector))
+                        .tooltip(cmd.tip),
+                );
+                continue;
+            }
+            primary.push(
+                Button::new()
+                    .style(if cmd.active {
+                        ButtonStyle::Accent
+                    } else {
+                        ButtonStyle::Subtle
+                    })
+                    .width(layout.widths[i])
+                    .height(TitleLayout::BUTTON)
+                    .padding(0.)
+                    .content(content)
+                    .automation_id(cmd.id)
+                    .automation_name(cmd.name)
+                    .is_enabled(cmd.enabled)
+                    .on_click(click(&input.action, cmd.action))
+                    .tooltip(cmd.tip),
+            );
+        }
+        // As in the release, crop mode disables Info and Analysis only.
+        // Keep Batch, Reload, Settings and About in the secondary group.
+        if !overflow.is_empty() {
+            overflow.push(keyed("before-batch", AppBarSeparator::new()));
+        }
+        overflow.extend([
+            item(
+                "BatchExportButton",
+                tr!(ViewerCommandBatch),
+                tr!(TopToolbarBatchExport),
+                "\u{e8b7}",
+                Action::Batch,
+                true,
+            ),
+            item(
+                "ReloadImageButton",
+                tr!(ToolbarReloadImage),
+                tr!(ToolbarReloadImage),
+                "\u{e72c}",
+                Action::Reload,
+                loaded,
+            ),
+            keyed("before-settings", AppBarSeparator::new()),
+            item(
+                "SettingsNavigationItem",
+                tr!(NavSettings),
+                tr!(NavSettings),
+                "\u{e713}",
+                Action::Page(Page::Settings),
+                true,
+            ),
+            item(
+                "AboutNavigationItem",
+                tr!(NavAbout),
+                tr!(NavAbout),
+                "\u{e946}",
+                Action::Page(Page::About),
+                true,
+            ),
+        ]);
+        // Use the same native overflow as TopActionBar. The primary buttons
+        // retain their responsive labels and checked inspector state.
+        let more: View = CommandBar::new()
+            .automation_id("ViewerCommandBar")
+            .width(TitleLayout::BUTTON)
+            .height(TitleLayout::BUTTON)
+            .keyed_secondary_commands(overflow)
+            .into();
+        primary.push(more);
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .margin(Thickness::new(layout.inset, 0., 0., 0.))
+            .children(primary)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
+    }
+}
+
+struct NavigationButtons;
+#[derive(Clone, PartialEq)]
+struct NavigationInput {
+    count: usize,
+    index: usize,
+    arrows: bool,
+    enabled: bool,
+    checked: bool,
+    available: [bool; 2],
+    action: Callback<Action>,
+    toggle: Callback<Option<bool>>,
+}
+impl Component for NavigationButtons {
+    type Input = NavigationInput;
+    type Message = ();
+    fn create(_: &Self::Input, _: &ComponentContext<Self>) -> Self {
+        Self
+    }
+    fn view(&self, input: &Self::Input, _: &mut ViewContext<Self>) -> View {
+        let n = input.count;
+        let position = if n == 0 {
+            "0 / 0".into()
+        } else {
+            format!("{} / {n}", input.index + 1)
+        };
+        let arrows = input.arrows;
+        let mut tools = vec![
+            ToggleButton::new()
+                .automation_id("FilmstripToggleButton")
+                .automation_name(tr!(ViewerFilmstripToggle))
+                .width(32.)
+                .min_width(32.)
+                .height(32.)
+                .content(
+                    FontIcon::new()
+                        .margin(Thickness::xy(-8., 0.))
+                        .glyph("\u{e7aa}")
+                        .font_size(16.),
+                )
+                .is_enabled(input.enabled)
+                .is_checked(input.checked)
+                .on_is_checked_changed(input.toggle.clone())
+                .tooltip(tr!(ViewerFilmstripToggle)),
+        ];
+        if arrows {
+            tools.push(
+                icon("\u{e76b}", tr!(PrevShortcut), "PreviousImageButton")
+                    .is_enabled(input.available[0])
+                    .on_click(click(&input.action, Action::Step(-1)))
+                    .tooltip(tr!(PrevShortcut)),
+            );
+        }
+        tools.push(
+            TextBlock::new()
+                .text(position)
+                .automation_id("FolderPositionText")
+                .min_width(40.)
+                .font_size(12.)
+                .text_alignment(TextAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into(),
+        );
+        if arrows {
+            tools.push(
+                icon("\u{e76c}", tr!(NextShortcut), "NextImageButton")
+                    .is_enabled(input.available[1])
+                    .on_click(click(&input.action, Action::Step(1)))
+                    .tooltip(tr!(NextShortcut)),
+            );
+        }
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(4.)
+            .children(tools)
+            .into()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

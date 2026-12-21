@@ -8,7 +8,7 @@ mod tests;
 use crate::{cache::Key, decode::Container, files};
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 use windows::Media::Core::MediaSource;
@@ -202,28 +202,45 @@ impl Clip {
             source
         }
     }
-    fn inspect(&mut self) {
-        self.video = File::open(&self.file.path).ok().and_then(|mut file| {
-            metadata::probe(
-                &mut file,
-                self.embedded.unwrap_or(Span {
+    fn inspect_sidecar(&mut self, cancelled: &dyn Fn() -> bool) {
+        if !cancelled()
+            && let Ok(file) = File::open(&self.file.path)
+        {
+            self.video = metadata::probe(
+                &mut files::MetadataReader::new(file, cancelled),
+                Span {
                     start: 0,
                     len: self.file.length,
-                }),
-            )
-        });
+                },
+            );
+        }
     }
 
-    pub fn open(mut self) -> Result<(Self, MediaSource), String> {
+    #[cfg(test)]
+    pub fn open(self) -> Result<(Self, MediaSource), String> {
+        self.open_cancellable(|| false)
+    }
+
+    pub fn open_cancellable(
+        mut self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(Self, MediaSource), String> {
+        if cancelled() {
+            return Err(tr!(LoadingCancelled).into());
+        }
         let _apt = crate::files::actions::Apartment::enter().map_err(|e| e.to_string())?;
         let path = &self.file.path;
         if Key::read(path.clone())? != self.file {
             return Err(tr!(FileChanged).into());
         }
-        let source = stream::source(path, self.embedded).map_err(|e| e.to_string())?;
+        let source = stream::source(path, self.embedded, &cancelled).map_err(|e| e.to_string())?;
         if self.offline {
             self.offline = false;
-            self.inspect();
+            self.inspect_sidecar(&cancelled);
+        }
+        if cancelled() {
+            _ = source.Close();
+            return Err(tr!(LoadingCancelled).into());
         }
         Ok((self, source))
     }
@@ -265,17 +282,18 @@ fn locate(
     // Always scan embedded motion data on the already-opened image;
     // skip_cloud only gates reading sidecar video files.
     if (is_jpeg || is_heif)
-        && let Ok(mut file) = File::open(path)
+        && let Ok(file) = File::open(path)
     {
+        let mut file = files::MetadataReader::new(file, &cancelled);
         let range = if is_jpeg {
-            jpeg(&mut BufReader::new(file), image.length)
+            jpeg(&mut file, image.length)
         } else {
             heif(&mut file, image.length)
         };
         if let Some(span) = range
             && !cancelled()
         {
-            let mut clip = Clip {
+            let clip = Clip {
                 file: image.clone(),
                 embedded: Some(span),
                 kind: if is_jpeg {
@@ -283,11 +301,10 @@ fn locate(
                 } else {
                     "Motion Photo · mpvd"
                 },
-                video: None,
+                video: metadata::probe(&mut file, span),
                 offline: false,
             };
-            clip.inspect();
-            return Some(clip);
+            return (!cancelled()).then_some(clip);
         }
     }
     for suffix in ["mov", "mp4", "m4v"] {
@@ -311,10 +328,10 @@ fn locate(
             video: None,
             offline,
         };
-        if !offline && !cancelled() {
-            clip.inspect();
+        if !offline {
+            clip.inspect_sidecar(&cancelled);
         }
-        return Some(clip);
+        return (!cancelled()).then_some(clip);
     }
     None
 }

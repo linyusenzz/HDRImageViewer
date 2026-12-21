@@ -2,7 +2,7 @@
 //! already decoded, sample it before the native buffers go away. No second
 //! full-sized bitmap, GPU upload or swap-chain readback is needed.
 use super::{Encoding, Image, Pixels, Uploader, samples};
-use crate::{decode, files};
+use crate::decode;
 use std::{
     path::Path,
     ptr,
@@ -12,7 +12,6 @@ use windows::{
     Win32::{
         Foundation::{E_FAIL, E_INVALIDARG},
         Graphics::{Gdi::HPALETTE, Imaging::*},
-        System::Com::*,
         UI::Shell::*,
     },
     core::{HSTRING, Result as WinResult},
@@ -29,12 +28,24 @@ const WIDTH: u32 = 224;
 const HEIGHT: u32 = 100;
 
 impl Preview {
-    pub fn load(path: &Path, skip_cloud: bool) -> Option<Self> {
-        if skip_cloud && !files::can_read_background(path) {
+    pub fn load(
+        path: &Path,
+        skip_cloud: bool,
+        is_cloud: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Self> {
+        if cancelled() {
+            return None;
+        }
+        if skip_cloud && is_cloud {
             // Never open a cloud-only stream, even on a Shell cache miss.
             return cached(path).ok();
         }
-        decode::preview(path)
+        let result = decode::preview_checked(path, cancelled);
+        if cancelled() {
+            return None;
+        }
+        result
             .and_then(|image| Self::from_image(&image))
             .ok()
             .or_else(|| cached(path).ok())
@@ -143,6 +154,13 @@ impl Preview {
                     Self::raster::<true>(width, height, read, |rgb| {
                         let linear = rgb.map(|v| SrgbRow::decode(rows, v));
                         output_rgb(linear, 1., to_byte)
+                    })
+                }
+                (1., _) | (_, 3. | 4.) => {
+                    let curve = SdrCurve::select(transfer, gamut);
+                    let lut = curve.table();
+                    Self::raster::<true>(width, height, read, |rgb| {
+                        output_rgb(rgb.map(|v| curve.lookup(lut, v)), gamut, to_byte)
                     })
                 }
                 _ => Self::raster::<true>(width, height, read, color),
@@ -283,7 +301,27 @@ impl Preview {
             }
             rgba
         };
-        if hdr {
+        if hdr
+            && use_codes
+            && matches!(
+                encoding,
+                Encoding::ScRgb
+                    | Encoding::Half { .. }
+                    | Encoding::Unorm {
+                        bits: 16,
+                        transfer: 2.,
+                        ..
+                    }
+            )
+        {
+            Self::raster_hdr::<true>(
+                width,
+                height,
+                decode_tap,
+                |rgb| hdr_scene_linear(rgb, transfer, gamut, white),
+                white_scale,
+            )
+        } else if hdr {
             Self::raster_hdr::<false>(
                 width,
                 height,
@@ -460,6 +498,52 @@ impl Preview {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SdrCurve {
+    Rec709,
+    Adobe,
+    ProPhoto,
+}
+
+impl SdrCurve {
+    fn select(transfer: f32, gamut: f32) -> Self {
+        if transfer == 1. {
+            Self::Rec709
+        } else if gamut == 4. {
+            Self::Adobe
+        } else {
+            Self::ProPhoto
+        }
+    }
+
+    fn decode(self, v: f32) -> f32 {
+        match self {
+            Self::Rec709 => samples::rec709(v.abs()).copysign(v),
+            Self::Adobe => v.max(0.).powf(563. / 256.),
+            Self::ProPhoto => {
+                let v = v.max(0.);
+                if v < 0.03125 { v / 16. } else { v.powf(1.8) }
+            }
+        }
+    }
+
+    fn table(self) -> &'static [f32; 256] {
+        static TABLES: [OnceLock<[f32; 256]>; 3] = [const { OnceLock::new() }; 3];
+        TABLES[self as usize].get_or_init(|| std::array::from_fn(|i| self.decode(i as f32 / 255.)))
+    }
+
+    fn lookup(self, table: &[f32; 256], v: f32) -> f32 {
+        let code = byte(v);
+        // Four-tap means and alpha-weighted samples can be off-grid.
+        // Never quantize these values merely to index the LUT.
+        if v == code as f32 / 255. {
+            table[code as usize]
+        } else {
+            self.decode(v)
+        }
+    }
+}
+
 fn byte(v: f32) -> u8 {
     (v.clamp(0., 1.) * 255. + 0.5) as u8
 }
@@ -552,14 +636,11 @@ fn map_color(rgb: [f32; 3], transfer: f32, gamut: f32, table: &[u8]) -> [u8; 3] 
     if transfer == 0. && gamut == 0. {
         return rgb.map(byte);
     }
-    let linear = match transfer as u8 {
-        1 => rgb.map(|v| samples::rec709(v.abs()).copysign(v)),
-        _ if gamut == 4. => rgb.map(|v| v.max(0.).powf(563. / 256.)),
-        _ if gamut == 3. => rgb.map(|v| {
-            let v = v.max(0.);
-            if v < 0.03125 { v / 16. } else { v.powf(1.8) }
-        }),
-        _ => rgb.map(|v| samples::srgb(v.abs()).copysign(v)),
+    let linear = if transfer == 1. || matches!(gamut, 3. | 4.) {
+        let curve = SdrCurve::select(transfer, gamut);
+        rgb.map(|v| curve.decode(v))
+    } else {
+        rgb.map(|v| samples::srgb(v.abs()).copysign(v))
     };
     output_rgb(linear, gamut, table)
 }
@@ -599,19 +680,12 @@ pub(super) fn header(w: u32, h: u32) -> Vec<u8> {
 }
 
 fn cached(path: &Path) -> WinResult<Preview> {
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() }
-        }
-    }
     // Only consult the Windows thumbnail cache. Keep ISharedBitmap alive
     // until WIC finishes copying its borrowed HBITMAP.
+    let worker = decode::imaging()?;
+    let cache = worker.thumbnails()?;
+    let factory = &worker.factory;
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let _apartment = Apartment;
-        let cache: IThumbnailCache =
-            CoCreateInstance(&LocalThumbnailCache, None, CLSCTX_INPROC_SERVER)?;
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
         let mut shared = None;
         cache.GetThumbnail(
@@ -623,8 +697,6 @@ fn cached(path: &Path) -> WinResult<Preview> {
             None,
         )?;
         let shared = shared.ok_or(E_FAIL)?;
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER)?;
         let alpha = if shared.GetFormat()? == WTSAT_ARGB {
             WICBitmapUsePremultipliedAlpha
         } else {
@@ -753,7 +825,19 @@ mod tests {
             let mut p3 = crate::apple::metadata(4.);
             p3.base_gamut = 1.;
             let bt709 = crate::gain::Metadata { rec709: true, ..p3 };
-            for meta in [None, Some(p3), Some(bt709)] {
+            for meta in [
+                None,
+                Some(p3),
+                Some(bt709),
+                Some(crate::gain::Metadata {
+                    base_gamut: 3.,
+                    ..p3
+                }),
+                Some(crate::gain::Metadata {
+                    base_gamut: 4.,
+                    ..p3
+                }),
+            ] {
                 let preview = Preview::from_plane(plane, meta);
                 let reference = Preview::render(plane, meta, false);
                 assert!(preview.bmp == reference.bmp, "{width}x{height} {meta:?}");
@@ -763,7 +847,7 @@ mod tests {
 
     #[test]
     fn hdr_preview_matches_float_path_with_padding_alpha_and_four_taps() {
-        for (bits, transfer) in [(10, 3.), (12, 3.), (16, 3.), (10, 2.), (12, 2.)] {
+        for (bits, transfer) in [(10, 3.), (12, 3.), (16, 3.), (10, 2.), (12, 2.), (16, 2.)] {
             let max = ((1u32 << bits) - 1) as u16;
             for (width, height) in [(93u32, 37u32), (641, 321)] {
                 // An odd pitch also exercises unaligned rows. Leave the last
@@ -813,10 +897,61 @@ mod tests {
         }
     }
     #[test]
+    fn half_and_scrgb_four_taps_match_reference_at_opaque_and_transparent_edges() {
+        for half in [false, true] {
+            let (width, height) = (509, 217);
+            let mut bytes = Vec::new();
+            for i in 0..width * height {
+                let a = if i % width < 300 {
+                    1.
+                } else {
+                    (i % 4) as f32 / 3.
+                };
+                let pixel = [
+                    if i % 29 == 0 { f32::NAN } else { 0.05 },
+                    i as f32 / 60000.,
+                    -0.1,
+                    a,
+                ];
+                for v in pixel {
+                    if half {
+                        bytes.extend(
+                            crate::exr::f32_to_half(v)
+                                .to_ne_bytes()
+                                .map(std::mem::MaybeUninit::new),
+                        );
+                    } else {
+                        bytes.extend(v.to_ne_bytes().map(std::mem::MaybeUninit::new));
+                    }
+                }
+            }
+            let plane = super::super::PixelPlane {
+                width,
+                height,
+                pitch: width * if half { 8 } else { 16 },
+                bytes: &bytes,
+                encoding: if half {
+                    Encoding::Half {
+                        gamut: 1.,
+                        white: 1.,
+                    }
+                } else {
+                    Encoding::ScRgb
+                },
+                associated_alpha: half,
+            };
+            assert!(
+                Preview::render(plane, None, true).bmp == Preview::render(plane, None, false).bmp
+            );
+        }
+    }
+
+    #[test]
     fn preview_keeps_aspect_alpha_and_channel_order() {
         let image = Image {
             width: 2,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![64, 32, 128, 128, 255, 0, 0, 255]),
         };
         let preview = Preview::from_image(&image).unwrap();
@@ -873,6 +1008,7 @@ mod tests {
         let straight_opaque = Preview::from_image(&Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Half(vec![0x3c00, 0x3c00, 0x3c00, 0x3c00], 0.),
         })
         .unwrap();
@@ -919,6 +1055,7 @@ mod tests {
         let image = Image {
             width: 4,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::ScRgb(vec![
                 [0.5, 0.5, 0.5, 1.0],
                 [2.0, 2.0, 2.0, 1.0],
@@ -957,6 +1094,7 @@ mod tests {
         let half_mid = Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Half(vec![0x3d13, 0x3d13, 0x3d13, 0x3c00], 0.),
         };
         let half_preview = Preview::from_image(&half_mid).unwrap();

@@ -5,6 +5,7 @@ pub mod analysis;
 #[cfg(test)]
 mod container_tests;
 mod diagnostics;
+pub(crate) use diagnostics::StatusKey;
 mod fit;
 #[cfg(all(test, feature = "reference-tests"))]
 mod gain_bench;
@@ -33,7 +34,7 @@ use windows::{
 };
 
 const VERTEX_SHADER: &[u8] = include_bytes!("../../Rendering/Shaders/GainMap.VS.cso");
-const PIXEL_SHADER: &[u8] = include_bytes!("../../Rendering/Shaders/BaseImage.PS.cso");
+const PIXEL_SHADER: &[u8] = include_bytes!("../shaders/LinearDisplay.PS.cso");
 const HEIF_SHADER: &[u8] = include_bytes!("../shaders/Heif.PS.cso");
 const GAIN_SHADER: &[u8] = include_bytes!("../shaders/Gain.PS.cso");
 const SURFACE: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -43,9 +44,51 @@ const SAMPLE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC {
     Quality: 0,
 };
 
+// A successful read map owns exactly one Unmap, even on allocation failure.
+struct MappedSubresource<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+    raw: D3D11_MAPPED_SUBRESOURCE,
+}
+
+impl<'a> MappedSubresource<'a> {
+    fn read(
+        context: &'a ID3D11DeviceContext,
+        texture: &'a ID3D11Texture2D,
+        flags: u32,
+    ) -> WinResult<Self> {
+        let mut raw = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: staging texture and immediate context remain borrowed through Drop.
+        unsafe { context.Map(texture, 0, D3D11_MAP_READ, flags, Some(&mut raw))? };
+        Ok(Self {
+            context,
+            texture,
+            raw,
+        })
+    }
+
+    // SAFETY: y and count must be within the staging image, and its texels
+    // must be initialized, aligned and valid for T. Never include row padding.
+    unsafe fn row<T>(&self, y: usize, count: usize) -> &[T] {
+        let pitch = self.raw.RowPitch as usize;
+        debug_assert!(count * size_of::<T>() <= pitch);
+        unsafe {
+            let ptr = self.raw.pData.cast::<u8>().add(y * pitch).cast::<T>();
+            std::slice::from_raw_parts(ptr, count)
+        }
+    }
+}
+
+impl Drop for MappedSubresource<'_> {
+    fn drop(&mut self) {
+        // SAFETY: constructed only after successfully mapping subresource 0.
+        unsafe { self.context.Unmap(self.texture, 0) };
+    }
+}
+
 // Mirrors GainMapConstants in Rendering/Shaders/GainMap.hlsl.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Constants {
     gain_map: [[f32; 4]; 6],
     source_encoding: [f32; 4],
@@ -361,15 +404,22 @@ impl PixelPlane<'_> {
         );
         let base = self.bytes.as_ptr().cast::<u8>();
         // SAFETY: plane_data validated width, height, pitch, and byte length.
+        // Slice only initialized pixels, excluding native row padding.
+        // AND whole packed pixels, then isolate alpha once per block. This
+        // permits contiguous SIMD loads without gathers or per-pixel branches.
         unsafe {
             match self.encoding {
                 Encoding::Srgb | Encoding::Codes | Encoding::Unorm { bits: 8, .. } => {
                     for y in 0..h {
-                        let row = base.add(y * pitch);
-                        for x in 0..w {
-                            if *row.add(x * 4 + 3) != 255 {
-                                return true;
-                            }
+                        let row =
+                            std::slice::from_raw_parts(base.add(y * pitch).cast::<[u8; 4]>(), w);
+                        if row.chunks(128).any(|block| {
+                            let mask = block
+                                .iter()
+                                .fold(u32::MAX, |mask, pixel| mask & u32::from_le_bytes(*pixel));
+                            mask >> 24 != 255
+                        }) {
+                            return true;
                         }
                     }
                     false
@@ -377,11 +427,23 @@ impl PixelPlane<'_> {
                 Encoding::Unorm { bits, .. } if bits > 8 => {
                     let full = ((1u32 << bits) - 1) as u16;
                     for y in 0..h {
-                        let row = base.add(y * pitch).cast::<u16>();
-                        for x in 0..w {
-                            if row.add(x * 4 + 3).read_unaligned() < full {
-                                return true;
+                        let row =
+                            std::slice::from_raw_parts(base.add(y * pitch).cast::<[u8; 8]>(), w);
+                        if row.chunks(128).any(|block| {
+                            let mask = block
+                                .iter()
+                                .fold(u64::MAX, |mask, pixel| mask & u64::from_le_bytes(*pixel));
+                            if mask >> 48 >= u64::from(full) {
+                                return false;
                             }
+                            // Mixed opaque values above a 10/12-bit maximum
+                            // may AND below it. Confirm only suspect blocks.
+                            full == u16::MAX
+                                || block
+                                    .iter()
+                                    .any(|pixel| u16::from_le_bytes([pixel[6], pixel[7]]) < full)
+                        }) {
+                            return true;
                         }
                     }
                     false
@@ -390,7 +452,11 @@ impl PixelPlane<'_> {
                     for y in 0..h {
                         let row = base.add(y * pitch).cast::<u16>();
                         for x in 0..w {
-                            let a = samples::half(row.add(x * 4 + 3).read_unaligned());
+                            let word = row.add(x * 4 + 3).read_unaligned();
+                            if word == 0x3c00 {
+                                continue;
+                            }
+                            let a = samples::half(word);
                             if a.is_finite() && a < 0.9999 {
                                 return true;
                             }
@@ -505,7 +571,14 @@ pub struct Renderer {
     device_lost: Cell<bool>,
     heatmap_failed: Cell<bool>,
     constants: ID3D11Buffer,
+    #[cfg(test)]
     sampler: ID3D11SamplerState,
+    export_shader: std::cell::OnceCell<ID3D11PixelShader>,
+    fit_shader: std::cell::OnceCell<ID3D11PixelShader>,
+    scissor_rasterizer: ID3D11RasterizerState,
+    back: std::cell::OnceCell<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    pending_present: bool,
+    analysis_target: std::cell::RefCell<Option<analysis::CaptureTarget>>,
     linear: linear::Linear,
     wide: wide::Wide,
     base_shader: ID3D11PixelShader,
@@ -625,6 +698,8 @@ impl Renderer {
         };
         let buffer = D3D11_BUFFER_DESC {
             ByteWidth: size_of::<Constants>() as u32,
+            Usage: D3D11_USAGE_DYNAMIC,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
         };
@@ -664,6 +739,18 @@ impl Renderer {
                 .or_else(|_| {
                     created(|out| device.CreateSamplerState(&linear_sampler, Some(out)))
                 })?;
+            let scissor_rasterizer = created(|out| {
+                device.CreateRasterizerState(
+                    &D3D11_RASTERIZER_DESC {
+                        FillMode: D3D11_FILL_SOLID,
+                        CullMode: D3D11_CULL_BACK,
+                        DepthClipEnable: true.into(),
+                        ScissorEnable: true.into(),
+                        ..Default::default()
+                    },
+                    Some(out),
+                )
+            })?;
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&vs, None);
             context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
@@ -679,7 +766,14 @@ impl Renderer {
                 device_lost: Cell::new(false),
                 heatmap_failed: Cell::new(false),
                 constants,
+                #[cfg(test)]
                 sampler,
+                export_shader: Default::default(),
+                fit_shader: Default::default(),
+                scissor_rasterizer,
+                back: Default::default(),
+                pending_present: false,
+                analysis_target: Default::default(),
                 linear: Default::default(),
                 wide: Default::default(),
                 base_shader,
@@ -737,15 +831,20 @@ impl Renderer {
         if width == 0 || height == 0 || self.size == (width, height) {
             return Ok(());
         }
-        self.clear_previews();
-        // No back-buffer references survive render_frame.
+        // Linear entries validate their source region on the next draw.
+        self.wide.clear();
+        self.back.take();
+        self.pending_present = false;
+        self.release_analysis();
         unsafe {
             self.chain
                 .ResizeBuffers(2, width, height, SURFACE, self.swap_flags)
                 .map_err(|e| self.note_error(e))?;
             self.size = (width, height);
             self.panel_pixels = (width as f64, height as f64);
-            self.heat.get_mut().take();
+            if let Some(heat) = self.heat.get_mut() {
+                heat.release_surface();
+            }
             self.heatmap_failed.set(false);
             self.scrgb_supported =
                 configure_scrgb_color_space(&self.chain).map_err(|e| self.note_error(e))?;
@@ -764,6 +863,7 @@ impl Renderer {
     // Release driver-internal allocations after large sources are retired,
     // or on idle. DXGI retains the active texture and views across Trim.
     pub fn trim_allocations(&self) {
+        self.release_analysis();
         if let Ok(device) = self.device.cast::<IDXGIDevice3>() {
             self.flush();
             unsafe { device.Trim() };
@@ -795,6 +895,7 @@ impl Renderer {
     }
 
     fn clear_previews(&self) {
+        self.release_analysis();
         self.wide.clear();
         self.linear.clear();
     }
@@ -997,41 +1098,44 @@ impl Uploader {
         let plane = Self::plane_data(image, raw)?;
         let (width, height, encoding) = (plane.width, plane.height, plane.encoding);
         let filmstrip = self.controls.prefs.filmstrip && gain_grid.is_none();
-        // libheif synthesizes opaque RGBA for sources without alpha. Keep
-        // checking actual coverage when the stream does have an alpha plane.
-        let check_alpha = !raw && !matches!(&image.pixels, Pixels::Heif(p) if !p.has_alpha);
+        let check_alpha = !raw && image.has_alpha;
+        // These formats only sample mip zero when transparent. Decide
+        // before allocating the chain. Keep other coverage scans parallel.
+        let check_mips = check_alpha && matches!(encoding, Encoding::Srgb | Encoding::ScRgb);
+        let no_mips = check_mips && plane.has_transparency();
         let sample = move || {
             (
                 plane.samples(gain_grid),
                 filmstrip.then(|| thumbnail::Preview::from_plane(plane, None)),
-                check_alpha && plane.has_transparency(),
+                no_mips || (check_alpha && !check_mips && plane.has_transparency()),
             )
         };
         // SAFETY: the image and its validated rows live through the last
         // upload. The worker never uses the D3D context.
         let mut upload = || unsafe {
             if width.max(height) > crate::decode::TEXTURE_SIDE {
-                self.upload_strips(width, height, encoding, &plane.data(), deferred)
+                self.upload_strips(width, height, encoding, &plane.data(), deferred, no_mips)
             } else {
-                self.upload(width, height, encoding, &plane.data(), deferred)
+                self.upload(width, height, encoding, &plane.data(), deferred, no_mips)
             }
         };
-        // On large primaries the coverage scan alone can take several ms.
-        // Overlap it with the driver's copy, including for gain-map JPEGs.
-        // Never start another job for an auxiliary plane.
-        let (result, sampled) =
-            if !raw && (encoding.hdr() || check_alpha) && plane.bytes.len() >= 8 * 1024 * 1024 {
-                std::thread::scope(|scope| {
-                    let worker = std::thread::Builder::new().spawn_scoped(scope, sample);
-                    let result = upload();
-                    let sampled = worker
-                        .ok()
-                        .map(|job| job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-                    (result, sampled)
-                })
-            } else {
-                (upload(), None)
-            };
+        // Overlap HDR metering or a large coverage scan with the driver's
+        // copy. Opaque SDR and auxiliary planes don't need another worker.
+        let (result, sampled) = if !raw
+            && (encoding.hdr() || (check_alpha && !check_mips))
+            && plane.bytes.len() >= 8 * 1024 * 1024
+        {
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new().spawn_scoped(scope, sample);
+                let result = upload();
+                let sampled = worker
+                    .ok()
+                    .map(|job| job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+                (result, sampled)
+            })
+        } else {
+            (upload(), None)
+        };
         let mut texture = result.map_err(describe)?;
         // Also covers OS thread creation failure.
         let (samples, thumbnail, transparent) = sampled.unwrap_or_else(sample);
@@ -1059,6 +1163,7 @@ impl Uploader {
         encoding: Encoding,
         data: &D3D11_SUBRESOURCE_DATA,
         deferred: &mut Option<ID3D11DeviceContext>,
+        no_mips: bool,
     ) -> WinResult<Texture> {
         let format = match encoding {
             Encoding::Srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
@@ -1079,7 +1184,7 @@ impl Uploader {
         };
         // Direct uploads retain the decoder's row pitch and use the area
         // sampler to avoid downsampling nonlinear samples in code space.
-        let direct = matches!(encoding, Encoding::Unorm { .. } | Encoding::Half { .. });
+        let direct = no_mips || matches!(encoding, Encoding::Unorm { .. } | Encoding::Half { .. });
         if direct {
             desc.MipLevels = 1;
             desc.Usage = D3D11_USAGE_IMMUTABLE;
@@ -1101,7 +1206,22 @@ impl Uploader {
                     })?);
                 }
                 let context = deferred.as_ref().unwrap();
-                context.UpdateSubresource(&texture, 0, None, data.pSysMem, data.SysMemPitch, 0);
+                // Avoid retaining decoder bytes in the deferred command list.
+                // It keeps the immutable source alive until the copy executes.
+                let source = created(|out| {
+                    self.device.CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            MipLevels: 1,
+                            Usage: D3D11_USAGE_IMMUTABLE,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            MiscFlags: 0,
+                            ..desc
+                        },
+                        Some(data),
+                        Some(out),
+                    )
+                })?;
+                context.CopySubresourceRegion(&texture, 0, 0, 0, 0, &source, 0, None);
                 context.GenerateMips(&view);
             }
             view
@@ -1182,7 +1302,26 @@ impl Renderer {
             self.pan.1 = clamp_pan(h, self.pan.1);
         }
         self.render_frame(zoom).map_err(|e| self.note_error(e))?;
-        unsafe { self.chain.Present(1, DXGI_PRESENT(0)).ok() }.map_err(|e| self.note_error(e))
+        self.pending_present = true;
+        self.present()
+    }
+
+    pub fn pending_present(&self) -> bool {
+        self.pending_present
+    }
+
+    // The viewer retries on CompositionTarget::Rendering. A newer draw
+    // replaces this back buffer, so even the last drag frame is delivered.
+    pub fn present(&mut self) -> Result<(), String> {
+        if !self.pending_present {
+            return Ok(());
+        }
+        let result = unsafe { self.chain.Present(1, DXGI_PRESENT_DO_NOT_WAIT) };
+        self.pending_present = result == DXGI_ERROR_WAS_STILL_DRAWING;
+        if self.pending_present {
+            return Ok(());
+        }
+        result.ok().map_err(|e| self.note_error(e))
     }
 
     fn extents(&self, texture: &Texture, zoom: f32) -> (f32, f32) {
@@ -1195,14 +1334,28 @@ impl Renderer {
     }
 
     fn render_frame(&self, zoom: f32) -> WinResult<()> {
-        // Get a short-lived view so resizing never holds the previous buffer.
-        let target = unsafe {
-            let buffer: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-            let target =
-                created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
-            self.context.ClearRenderTargetView(&target, &[0.; 4]);
-            target
-        };
+        if self.back.get().is_none() {
+            unsafe {
+                let buffer: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+                let target =
+                    created(|out| self.device.CreateRenderTargetView(&buffer, None, Some(out)))?;
+                let _ = self.back.set((buffer, target));
+            }
+        }
+        let (buffer, target) = self.back.get().unwrap();
+        let covers = self.video.is_none()
+            && self.texture.as_ref().is_some_and(|t| {
+                let [w, h, x, y] = self.layout(t, zoom);
+                !t.has_transparency()
+                    && !t.cached_frame()
+                    && x <= 0.
+                    && y <= 0.
+                    && w + x >= 1.
+                    && h + y >= 1.
+            });
+        if !covers {
+            unsafe { self.context.ClearRenderTargetView(target, &[0.; 4]) };
+        }
         if let Some(frame) = &self.video {
             let texture = &frame.texture;
             // MediaPlayer has already applied PQ/HLG decoding and gamut
@@ -1213,8 +1366,8 @@ impl Renderer {
                 controls.prefs.mode = crate::settings::Mode::Alternate;
                 controls.white_nits = None;
             }
-            self.render_to(
-                &target,
+            return self.render_to(
+                target,
                 texture,
                 Scene {
                     size: self.size,
@@ -1225,12 +1378,11 @@ impl Renderer {
                     export: None,
                 },
             );
-            return Ok(());
         }
         if let Some(texture) = &self.texture
             && let fit::State::Cached(frame) = &texture.fit
         {
-            return self.draw_fit(texture, frame, zoom, &target);
+            return self.draw_fit(texture, frame, zoom, buffer, target);
         }
         // Keep the preference while the viewer compares the two colour renditions.
         if self.heatmap && self.split.is_none() && self.texture.is_some() {
@@ -1248,8 +1400,7 @@ impl Renderer {
                 }
             }
         }
-        self.draw_scene(zoom, &target, false);
-        Ok(())
+        self.draw_scene(zoom, target, false)
     }
 
     fn layout(&self, texture: &Texture, zoom: f32) -> [f32; 4] {
@@ -1302,9 +1453,9 @@ impl Renderer {
         Some(ComparisonRect::from_layout(self.image_layout(zoom)?))
     }
 
-    fn draw_scene(&self, zoom: f32, target: &ID3D11RenderTargetView, clean: bool) {
+    fn draw_scene(&self, zoom: f32, target: &ID3D11RenderTargetView, clean: bool) -> WinResult<()> {
         let Some(texture) = &self.texture else {
-            return;
+            return Ok(());
         };
         self.render_to(
             target,
@@ -1317,17 +1468,39 @@ impl Renderer {
                 clean,
                 export: None,
             },
-        );
+        )
     }
 
-    fn render_to(&self, target: &ID3D11RenderTargetView, texture: &Texture, scene: Scene) {
+    fn render_to(
+        &self,
+        target: &ID3D11RenderTargetView,
+        texture: &Texture,
+        scene: Scene,
+    ) -> WinResult<()> {
         let bounds = RECT {
             left: 0,
             top: 0,
             right: scene.size.0 as i32,
             bottom: scene.size.1 as i32,
         };
-        self.render_window(target, texture, scene, bounds);
+        self.render_window(target, texture, scene, bounds)
+    }
+
+    fn write_constants(&self, constants: &Constants) -> WinResult<()> {
+        // DISCARD gives each draw fresh storage while earlier draws are in flight.
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(
+                &self.constants,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&mut mapped),
+            )?;
+            mapped.pData.cast::<Constants>().write(*constants);
+            self.context.Unmap(&self.constants, 0);
+        }
+        Ok(())
     }
 
     // Keep the original projection and filter footprint when only a small
@@ -1338,15 +1511,33 @@ impl Renderer {
         texture: &Texture,
         scene: Scene,
         bounds: RECT,
-    ) {
+    ) -> WinResult<()> {
+        self.render_clipped(target, texture, scene, bounds, None)
+    }
+
+    // The requested canvas rectangle may lie inside a larger pooled target.
+    // An explicit origin preserves the projection while clipping every strip.
+    fn render_clipped(
+        &self,
+        target: &ID3D11RenderTargetView,
+        texture: &Texture,
+        scene: Scene,
+        bounds: RECT,
+        target_origin: Option<(i32, i32)>,
+    ) -> WinResult<()> {
+        let (left, top) = target_origin.unwrap_or((bounds.left, bounds.top));
         debug_assert!(!texture.cached_frame());
         let (width, height) = (scene.size.0 as f32, scene.size.1 as f32);
         // Each tile uses the same panel-space boundary, including gain-map tiles.
         let split = scene
             .split
             .map(|position| ComparisonRect::from_layout(scene.layout).divider(position));
-        // Keep at most one kind of temporary preview resident, including
-        // when rendering a neighbour to compact it before insertion in cache.
+        // Neighbour compaction is transient. Keep the active preview unless
+        // the allocation in prepare would exceed the shared preview budget.
+        let active = self
+            .texture
+            .as_ref()
+            .is_some_and(|t| std::ptr::eq(t, texture));
         let video_frame = self
             .video
             .as_ref()
@@ -1355,11 +1546,15 @@ impl Renderer {
             (None, None)
         } else if texture.strips.is_some() || linear::needs_area(texture, scene.size, scene.layout)
         {
-            self.linear.clear();
-            (self.wide.prepare(self, texture, &scene), None)
+            if active {
+                self.linear.clear();
+            }
+            (self.wide.prepare(self, texture, &scene, active), None)
         } else {
-            self.wide.clear();
-            (None, self.linear.prepare(self, texture, &scene))
+            if active {
+                self.wide.clear();
+            }
+            (None, self.linear.prepare(self, texture, &scene, active))
         };
         let shader = if let Some(p) = &wide {
             p.shader
@@ -1369,106 +1564,113 @@ impl Renderer {
             &pass.shader
         } else if texture.has_gain() {
             &self.gain_shader
-        } else if matches!(
-            texture.encoding,
-            Encoding::Half { .. } | Encoding::Unorm { .. }
-        ) || (texture.has_transparency() && !video_frame)
+        } else if !video_frame
+            && (matches!(
+                texture.encoding,
+                Encoding::Half { .. } | Encoding::Unorm { .. }
+            ) || texture.has_transparency())
         {
             &self.heif_shader
         } else {
             &self.base_shader
         };
-        let draw =
-            |mode, start: f32, end: f32, base: strips::Patch, gain: Option<strips::Patch>| {
-                if end <= start {
-                    return;
-                }
-                let mut controls = scene.controls;
-                controls.prefs.mode = mode;
-                // Exposure and ABL always see the entire image, even when
-                // sampling a single strip of a panoramic texture.
-                let mut constants = texture.constants(controls, scene.layout);
-                constants.image_layout = base.layout;
-                if let Some(p) = &linear {
-                    p.configure(&mut constants);
-                }
-                if let Some(p) = &wide {
-                    p.configure(&mut constants);
-                    // WideDisplay addresses its reduced image with SV_Position.
-                    constants.gain_map[0][0] -= bounds.left as f32;
-                    constants.gain_map[0][1] -= bounds.top as f32;
-                }
-                if let Some(gain) = gain {
-                    for (parameter, v) in constants.gain_map.iter_mut().zip(base.map_to(gain)) {
-                        parameter[3] = v;
-                    }
-                }
-                if let Some(pass) = &scene.export {
-                    pass.configure(&mut constants, texture);
-                } else if !texture.has_gain() {
-                    // Even the direct HeifPSMain path now decodes the transfer
-                    // before display mapping. Gain planes and exports have
-                    // independent rules for interpreting the source codes.
-                    if matches!(texture.encoding, Encoding::Srgb | Encoding::ScRgb)
-                        && texture.has_transparency()
-                        && !video_frame
-                        && linear.is_none()
-                        && wide.is_none()
-                    {
-                        // SRV is R8G8B8A8_UNORM_SRGB or RGBA32F so PrimaryTexture.Load
-                        // already returns linear RGB; SourceEncoding.w > 0.5 skips EOTF
-                        // in LinearStorage while preserving SourceEncoding.x (0 or 4).
-                        constants.source_encoding[3] = 1.;
-                    }
-                    constants.orientation[1] = 1.;
-                }
-                constants.viewer_tools[..3].copy_from_slice(&[
-                    start,
-                    end,
-                    scene
-                        .export
-                        .as_ref()
-                        .map_or(u8::from(scene.clean) as f32, |pass| pass.format.flag()),
-                ]);
-                // The constant buffer is exactly size_of::<Constants>() bytes.
-                unsafe {
-                    self.context.UpdateSubresource(
-                        &self.constants,
-                        0,
-                        None,
-                        (&raw const constants).cast(),
-                        0,
-                        0,
-                    );
-                    self.context.Draw(3, 0);
-                }
-            };
-        unsafe {
-            if let Some(p) = &linear {
-                self.context
-                    .PSSetSamplers(0, Some(&[Some(p.sampler.clone())]));
+        // Meter once per rendition, independent of strip intersections.
+        let parameters = |mode| {
+            let mut controls = scene.controls;
+            controls.prefs.mode = mode;
+            texture.constants(controls, scene.layout)
+        };
+        let primary = parameters(if split.is_some() {
+            crate::settings::Mode::Adaptive
+        } else {
+            scene.controls.prefs.mode
+        });
+        let sdr = split.map(|_| parameters(crate::settings::Mode::Sdr));
+        let error = Cell::new(None);
+        let draw = |mut constants: Constants,
+                    start: f32,
+                    end: f32,
+                    base: strips::Patch,
+                    gain: Option<strips::Patch>| {
+            if end <= start {
+                return;
             }
+            constants.image_layout = base.layout;
+            if let Some(p) = &linear {
+                p.configure(&mut constants);
+            }
+            if let Some(p) = &wide {
+                p.configure(&mut constants);
+                // WideDisplay addresses its reduced image with SV_Position.
+                constants.gain_map[0][0] -= left as f32;
+                constants.gain_map[0][1] -= top as f32;
+            }
+            if let Some(gain) = gain {
+                for (parameter, v) in constants.gain_map.iter_mut().zip(base.map_to(gain)) {
+                    parameter[3] = v;
+                }
+            }
+            if let Some(pass) = &scene.export {
+                pass.configure(&mut constants, texture);
+            } else if !texture.has_gain() && !video_frame {
+                // Stills decode before display mapping. Video keeps the
+                // original flag: BGRA8 needs sRGB decoding, FP16 is linear.
+                if matches!(texture.encoding, Encoding::Srgb | Encoding::ScRgb)
+                    && texture.has_transparency()
+                    && linear.is_none()
+                    && wide.is_none()
+                {
+                    // SRV is R8G8B8A8_UNORM_SRGB or RGBA32F so PrimaryTexture.Load
+                    // already returns linear RGB; SourceEncoding.w > 0.5 skips EOTF
+                    // in LinearStorage while preserving SourceEncoding.x (0 or 4).
+                    constants.source_encoding[3] = 1.;
+                }
+                constants.orientation[1] = 1.;
+            }
+            constants.viewer_tools[..3].copy_from_slice(&[
+                start,
+                end,
+                scene
+                    .export
+                    .as_ref()
+                    .map_or(u8::from(scene.clean) as f32, |pass| pass.format.flag()),
+            ]);
+            match self.write_constants(&constants) {
+                Ok(()) => unsafe { self.context.Draw(3, 0) },
+                Err(e) => error.set(Some(e)),
+            }
+        };
+        unsafe {
             self.context.PSSetShader(shader, None);
             self.context
                 .OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             self.context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                TopLeftX: -(bounds.left as f32),
-                TopLeftY: -(bounds.top as f32),
+                TopLeftX: -(left as f32),
+                TopLeftY: -(top as f32),
                 Width: width,
                 Height: height,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
+            if target_origin.is_some() {
+                self.context.RSSetState(&self.scissor_rasterizer);
+                self.context.RSSetScissorRects(Some(&[RECT {
+                    left: bounds.left - left,
+                    top: bounds.top - top,
+                    right: bounds.right - left,
+                    bottom: bounds.bottom - top,
+                }]));
+            }
             let present = |base: strips::Patch, gain: Option<strips::Patch>| {
                 self.context.PSSetShaderResources(
                     0,
                     Some(&[Some(base.view.clone()), gain.map(|g| g.view.clone())]),
                 );
-                if let Some(split) = split {
-                    draw(crate::settings::Mode::Adaptive, split, 1., base, gain);
-                    draw(crate::settings::Mode::Sdr, 0., split, base, gain);
+                if let (Some(split), Some(sdr)) = (split, sdr) {
+                    draw(primary, split, 1., base, gain);
+                    draw(sdr, 0., split, base, gain);
                 } else {
-                    draw(scene.controls.prefs.mode, 0., 1., base, gain);
+                    draw(primary, 0., 1., base, gain);
                 }
             };
             if let Some(view) = wide
@@ -1478,15 +1680,15 @@ impl Renderer {
             {
                 present(strips::Patch::full(view, &scene), None);
             } else {
-                strips::draw(&self.context, texture, &scene, bounds, present);
+                strips::draw(self, texture, &scene, bounds, (left, top), present);
+            }
+            if target_origin.is_some() {
+                self.context.RSSetState(None);
             }
             self.context.PSSetShaderResources(0, Some(&[None, None]));
-            if linear.is_some() {
-                self.context
-                    .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            }
             self.context.OMSetRenderTargets(None, None);
         }
+        error.into_inner().map_or(Ok(()), Err)
     }
 }
 
@@ -1519,6 +1721,80 @@ fn clamp_pan(extent: f32, pan: f32) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn alpha_blocks_skip_padding_and_cover_partial_rows_at_each_code_depth() {
+        for bits in [8, 10, 12, 16] {
+            let width = 257;
+            let encoding = Encoding::Unorm {
+                bits,
+                transfer: 0.,
+                gamut: 0.,
+                narrow: false,
+            };
+            let stride = encoding.bytes_per_pixel();
+            let pitch = width * stride + 3;
+            let full = ((1u32 << bits) - 1) as u16;
+            let mut bytes = vec![MaybeUninit::uninit(); pitch + width * stride];
+            let check = |bytes: &[MaybeUninit<u8>]| {
+                PixelPlane {
+                    width: width as u32,
+                    height: 2,
+                    pitch: pitch as u32,
+                    bytes,
+                    encoding,
+                    associated_alpha: false,
+                }
+                .has_transparency()
+            };
+            for offset in [0, pitch] {
+                for (index, pixel) in bytes[offset..offset + width * stride]
+                    .chunks_mut(stride)
+                    .enumerate()
+                {
+                    pixel.fill(MaybeUninit::new(0));
+                    if stride == 4 {
+                        pixel[3].write(255);
+                    } else {
+                        let value = if index % 2 == 0 {
+                            full
+                        } else {
+                            full.saturating_add(1)
+                        };
+                        pixel[6..].copy_from_slice(&value.to_ne_bytes().map(MaybeUninit::new));
+                    }
+                }
+            }
+            assert!(!check(&bytes));
+            let alpha = bytes.len() - stride / 4;
+            bytes[alpha].write((full - 1) as u8);
+            assert!(check(&bytes));
+        }
+    }
+
+    #[test]
+    fn half_alpha_fast_path_matches_finite_threshold_for_every_word() {
+        let mut bytes = [MaybeUninit::new(0); 8];
+        for word in 0..=u16::MAX {
+            bytes[6..].copy_from_slice(&word.to_ne_bytes().map(MaybeUninit::new));
+            let plane = PixelPlane {
+                width: 1,
+                height: 1,
+                pitch: 8,
+                bytes: &bytes,
+                encoding: Encoding::Half {
+                    gamut: 0.,
+                    white: 1.,
+                },
+                associated_alpha: false,
+            };
+            let alpha = samples::half(word);
+            assert_eq!(
+                plane.has_transparency(),
+                alpha.is_finite() && alpha < 0.9999
+            );
+        }
+    }
+
     fn first_pixel(renderer: &Renderer) -> WinResult<[u16; 4]> {
         Ok(readback(renderer)?[0])
     }
@@ -1546,18 +1822,10 @@ mod tests {
             let buffer: ID3D11Texture2D = renderer.chain.GetBuffer(0)?;
             let staging = created(|out| renderer.device.CreateTexture2D(&desc, None, Some(out)))?;
             renderer.context.CopyResource(&staging, &buffer);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            renderer
-                .context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mapped = MappedSubresource::read(&renderer.context, &staging, 0)?;
             for y in 0..desc.Height as usize {
-                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
-                pixels.extend_from_slice(std::slice::from_raw_parts(
-                    row.cast::<[u16; 4]>(),
-                    desc.Width as usize,
-                ));
+                pixels.extend_from_slice(mapped.row(y, desc.Width as usize));
             }
-            renderer.context.Unmap(&staging, 0);
             Ok(pixels)
         }
     }
@@ -1591,6 +1859,7 @@ mod tests {
         let upload = |value: f32| Image {
             width: 2,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::ScRgb(vec![[value, value, value, 1.]; 2]),
         };
         r.load(&upload(1.)).unwrap();
@@ -1616,6 +1885,7 @@ mod tests {
         let image = Image {
             width: 2048,
             height: 512,
+            has_alpha: true,
             pixels: Pixels::Half(pixels, 0.),
         };
         let expected = thumbnail::Preview::from_image(&image).unwrap();
@@ -1648,6 +1918,7 @@ mod tests {
         r.load(&Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Half(vec![0x4c00, 0x4c00, 0x4c00, 0x3c00], 0.),
         })
         .unwrap();
@@ -1685,6 +1956,7 @@ mod tests {
         r.load(&Image {
             width: 1,
             height: 2,
+            has_alpha: true,
             pixels: Pixels::Half([0x4c00, 0x4c00, 0x4c00, 0x3c00].repeat(2), 0.),
         })
         .unwrap();
@@ -1703,6 +1975,7 @@ mod tests {
         r.load(&Image {
             width: 2,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Half([0x4c00, 0x4c00, 0x4c00, 0x3c00].repeat(2), 0.),
         })
         .unwrap();
@@ -1770,6 +2043,7 @@ mod tests {
         r.load(&Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![255; 4]),
         })
         .unwrap();
@@ -1781,6 +2055,7 @@ mod tests {
         r.load(&Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Half(vec![0, 0x3c00, 0, 0x3c00], 1.),
         })
         .unwrap();
@@ -1796,6 +2071,7 @@ mod tests {
         r.load(&Image {
             width: 2,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::ScRgb(vec![[0., 0., 0., 1.], [16., 16., 16., 1.]]),
         })
         .unwrap();
@@ -1823,6 +2099,7 @@ mod tests {
         let pixel = |v| Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![v, v, v, 255]),
         };
         let image = crate::gain::Pair::combine(
@@ -1957,6 +2234,7 @@ mod tests {
         r.load(&Image {
             width: 3,
             height: 2,
+            has_alpha: true,
             pixels: Pixels::ScRgb(values.iter().map(|&[r, g, b]| [r, g, b, 1.]).collect()),
         })
         .unwrap();
@@ -1979,6 +2257,7 @@ mod tests {
         let pixel = |data| Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(data),
         };
         let image = Pair::combine(
@@ -2026,11 +2305,13 @@ mod tests {
         let white = || Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![255; 4]),
         };
         let map = Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![255, 0, 128, 255]),
         };
         let image = crate::gain::Pair::combine(white(), map, crate::apple::metadata(4.0));
@@ -2048,6 +2329,7 @@ mod tests {
         let pixel = |v| Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![v, v, v, 255]),
         };
         // Zero gain isolates the reference white from display headroom.
@@ -2108,7 +2390,7 @@ mod tests {
             unsafe {
                 renderer
                     .uploader()
-                    .upload(1, 1, encoding, &data, &mut None)
+                    .upload(1, 1, encoding, &data, &mut None, false)
                     .unwrap()
             }
         };
@@ -2427,7 +2709,12 @@ mod tests {
             };
             // A single RGBA16 texel remains borrowed for the upload.
             renderer.texture = Some(
-                unsafe { renderer.uploader().upload(1, 1, encoding, &data, &mut None) }.unwrap(),
+                unsafe {
+                    renderer
+                        .uploader()
+                        .upload(1, 1, encoding, &data, &mut None, false)
+                }
+                .unwrap(),
             );
             let actual = first_pixel(&renderer).unwrap();
             for channel in &actual[..3] {
@@ -2454,8 +2741,14 @@ mod tests {
             narrow: false,
         };
         // The array contains two complete rows and lives through upload.
-        renderer.texture =
-            Some(unsafe { renderer.uploader().upload(2, 2, encoding, &data, &mut None) }.unwrap());
+        renderer.texture = Some(
+            unsafe {
+                renderer
+                    .uploader()
+                    .upload(2, 2, encoding, &data, &mut None, false)
+            }
+            .unwrap(),
+        );
         let actual = first_pixel(&renderer).unwrap();
         for channel in &actual[..3] {
             assert!(channel.abs_diff(0x423e) <= 4, "{actual:x?}");
@@ -2470,6 +2763,7 @@ mod tests {
             .load(&Image {
                 width: 1,
                 height: 1,
+                has_alpha: true,
                 pixels: Pixels::ScRgb(vec![[2.0, 4.0, 8.0, 1.0]]),
             })
             .unwrap();
@@ -2483,6 +2777,7 @@ mod tests {
             .load(&Image {
                 width: 1,
                 height: 1,
+                has_alpha: true,
                 pixels: Pixels::Rgba8(vec![128, 255, 0, 255]),
             })
             .unwrap();
@@ -2509,7 +2804,10 @@ mod tests {
         let (dev, ctx) = device(D3D_DRIVER_TYPE_WARP).unwrap();
         let mut r = Renderer::initialize(dev, ctx, 16, 16).unwrap();
         assert!(!r.device_lost());
+        r.draw(1.).unwrap();
+        assert!(r.back.get().is_some());
         r.resize(32, 24).unwrap();
+        assert!(r.back.get().is_none());
         assert!(!r.device_lost());
         let mut desc = D3D11_SAMPLER_DESC::default();
         unsafe { r.sampler.GetDesc(&mut desc) };
@@ -2518,11 +2816,44 @@ mod tests {
     }
 
     #[test]
+    fn transparent_srgb_and_scrgb_upload_only_mip_zero() {
+        let renderer = reference_renderer(8, 4);
+        let uploader = renderer.uploader();
+        for translucent in [false, true] {
+            let mut bytes = vec![255; 8 * 4 * 4];
+            let mut floats = vec![[1.; 4]; 8 * 4];
+            if translucent {
+                *bytes.last_mut().unwrap() = 254;
+                floats.last_mut().unwrap()[3] = 0.5;
+            }
+            for pixels in [Pixels::Rgba8(bytes), Pixels::ScRgb(floats)] {
+                let prepared = uploader
+                    .prepare(&Image {
+                        width: 8,
+                        height: 4,
+                        has_alpha: true,
+                        pixels,
+                    })
+                    .unwrap();
+                assert_eq!(prepared.commands.is_none(), translucent);
+                let uploaded = renderer.finish(prepared);
+                let texture: ID3D11Texture2D = unsafe { uploaded.view.GetResource().unwrap() }
+                    .cast()
+                    .unwrap();
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut desc) };
+                assert_eq!(desc.MipLevels, if translucent { 1 } else { 4 });
+            }
+        }
+    }
+
+    #[test]
     fn heatmap_failure_falls_back_to_ordinary_scene_and_marks_unavailable() {
         let mut r = reference_renderer(4, 4);
         r.load(&Image {
             width: 4,
             height: 4,
+            has_alpha: true,
             pixels: Pixels::ScRgb(vec![[2.0, 0.5, 0.25, 1.0]; 16]),
         })
         .unwrap();
@@ -2563,11 +2894,13 @@ mod tests {
         let base = Image {
             width: 64,
             height: 64,
+            has_alpha: true,
             pixels: Pixels::Encoded8(pixels, crate::color::Color::cicp(12, 13)),
         };
         let map = Image {
             width: 64,
             height: 64,
+            has_alpha: true,
             pixels: Pixels::Encoded8(vec![255; 64 * 64 * 4], crate::color::Color::default()),
         };
         let meta = crate::gain::Metadata {
@@ -2604,11 +2937,13 @@ mod tests {
         let base = Image {
             width: 2048,
             height: 1024,
+            has_alpha: true,
             pixels: Pixels::Rgba8(pixels),
         };
         let map = Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![0, 0, 0, 255]),
         };
         let pair = crate::gain::Pair::combine(base, map, crate::apple::metadata(2.));
@@ -2637,11 +2972,13 @@ mod tests {
         let base = Image {
             width: 64,
             height: 64,
+            has_alpha: true,
             pixels: Pixels::Rgba8(pixels),
         };
         let map = Image {
             width: 64,
             height: 64,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![0; 64 * 64 * 4]),
         };
         let meta = crate::gain::Metadata {
@@ -2687,7 +3024,7 @@ mod tests {
                 unsafe {
                     renderer
                         .uploader()
-                        .upload(2, 2, encoding, &data, &mut None)
+                        .upload(2, 2, encoding, &data, &mut None, false)
                         .unwrap()
                 }
             } else {
@@ -2701,7 +3038,7 @@ mod tests {
                 unsafe {
                     renderer
                         .uploader()
-                        .upload(2, 2, encoding, &data, &mut None)
+                        .upload(2, 2, encoding, &data, &mut None, false)
                         .unwrap()
                 }
             };
@@ -2735,7 +3072,7 @@ mod tests {
                 unsafe {
                     renderer
                         .uploader()
-                        .upload(2, 2, encoding, &data, &mut None)
+                        .upload(2, 2, encoding, &data, &mut None, false)
                         .unwrap()
                 }
             };

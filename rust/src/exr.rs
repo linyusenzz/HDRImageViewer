@@ -164,7 +164,12 @@ fn adobe_scale_lut() -> &'static [u16; 65536] {
 }
 
 fn transform_pixels(words: &mut [u16], adobe_white: bool) {
-    let (pixels, _) = words.as_chunks_mut::<4>();
+    crate::decode::parallel_pixels(words.as_chunks_mut::<4>().0, |pixels| {
+        transform_chunk(pixels, adobe_white)
+    });
+}
+
+fn transform_chunk(pixels: &mut [[u16; 4]], adobe_white: bool) {
     if adobe_white {
         let lut = adobe_scale_lut();
         for pixel in pixels {
@@ -220,6 +225,7 @@ pub fn read(
     input: BufReader<File>,
     max_side: Option<u32>,
     limit: Option<u64>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Load<Image>, String> {
     let header = parse_header(input).unwrap_or_default();
     if max_side.is_none()
@@ -241,6 +247,7 @@ pub fn read(
         rgba: std::ptr::null_mut(),
     };
     let mut error = [0u16; 512];
+    crate::decode::check_cancelled(cancelled)?;
     // All three arguments live until return. Failure leaves a cleared output.
     let status = unsafe {
         if let Some(side) = max_side {
@@ -275,10 +282,12 @@ pub fn read(
     // SAFETY: the native bridge returned a uniquely owned RGBA16F buffer of
     // `count * 4` aligned u16 samples. No shared view exists yet.
     let words = unsafe { std::slice::from_raw_parts_mut(plane.pixels.as_ptr(), count * 4) };
+    crate::decode::check_cancelled(cancelled)?;
     transform_pixels(words, header.adobe_white);
     Ok(Load::Ready(Image {
         width,
         height,
+        has_alpha: header.has_alpha.unwrap_or(true),
         pixels: Pixels::Exr(plane),
     }))
 }
@@ -288,6 +297,7 @@ struct Header {
     gamut: f32,
     adobe_white: bool,
     dimensions: Option<(u32, u32)>,
+    has_alpha: Option<bool>,
 }
 
 fn name(reader: &mut impl BufRead) -> Option<Vec<u8>> {
@@ -321,7 +331,27 @@ fn parse_header(mut reader: impl BufRead + Seek) -> Option<Header> {
         if len > 16 * 1024 * 1024 {
             return None;
         }
-        if key == b"chromaticities" && kind == key && len >= 32 {
+        if key == b"channels" && kind == b"chlist" {
+            // RgbaInputFile reads the default layer. A channel is a NUL-terminated
+            // name followed by 16 bytes of type, linearity and sampling fields.
+            // Only skip scanning when the complete list proves A is absent.
+            let mut list = (&mut reader).take(u64::from(len));
+            while let Some(channel) = name(&mut list) {
+                if channel.is_empty() {
+                    header.has_alpha = (list.limit() == 0).then_some(false);
+                    break;
+                }
+                if channel == b"A" {
+                    header.has_alpha = Some(true);
+                    break;
+                }
+                if list.read_exact(&mut [0; 16]).is_err() {
+                    break;
+                }
+            }
+            let remaining = list.limit();
+            reader.seek_relative(remaining as i64).ok()?;
+        } else if key == b"chromaticities" && kind == key && len >= 32 {
             let mut data = [0; 32];
             reader.read_exact(&mut data).ok()?;
             if len > 32 {
@@ -419,6 +449,33 @@ mod tests {
             out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
         out
+    }
+
+    #[test]
+    fn channel_list_detects_default_alpha_and_bounds_malformed_entries() {
+        let channels = |names: &[&str]| {
+            let mut list = Vec::new();
+            for name in names {
+                list.extend_from_slice(name.as_bytes());
+                list.extend_from_slice(&[0; 17]);
+            }
+            list.push(0);
+            list
+        };
+        let parse = |list: &[u8]| {
+            let window = box2i(0, 0, 9, 9);
+            let raw = make_exr_header(&[
+                ("channels", "chlist", list),
+                ("dataWindow", "box2i", &window),
+            ]);
+            let header = parse_header(Cursor::new(raw)).unwrap();
+            assert_eq!(header.dimensions, Some((10, 10)));
+            header.has_alpha
+        };
+        assert_eq!(parse(&channels(&["A", "B", "G", "R"])), Some(true));
+        assert_eq!(parse(&channels(&["B", "G", "R", "layer.A"])), Some(false));
+        assert_eq!(parse(b"truncated"), None);
+        assert_eq!(parse(b"R\0short"), None);
     }
 
     #[test]
@@ -527,6 +584,27 @@ mod tests {
     }
 
     #[test]
+    fn parallel_transform_preserves_exact_half_words() {
+        let input = [
+            [0x3c00, 0x7c00, 0x7fff, 0xfc00],
+            [0xc00, 0xf102, 0x0001, 0x3a01],
+        ];
+        for adobe in [false, true] {
+            let mut expected = input;
+            transform_chunk(&mut expected, adobe);
+            let mut words = input.as_flattened().repeat(500_003);
+            transform_pixels(&mut words, adobe);
+            assert!(
+                words
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .all(|p| p == expected.as_flattened())
+            );
+        }
+    }
+
+    #[test]
     fn prefetch_limit_rejects_oversized_exr_from_data_window_before_decode() {
         let path = std::env::temp_dir().join(format!("hdr-exr-limit-{}.exr", std::process::id()));
         for (w, h) in [(4000u32, 2000u32), (20_001u32, 4u32)] {
@@ -535,7 +613,7 @@ mod tests {
             std::fs::write(&path, &header).unwrap();
             let required = plane_size(w, h, 8, false);
             let input = BufReader::new(File::open(&path).unwrap());
-            let loaded = read(&path, input, None, Some(required - 1)).unwrap();
+            let loaded = read(&path, input, None, Some(required - 1), &|| false).unwrap();
             assert!(
                 matches!(loaded, Load::OverBudget(bytes) if bytes == required),
                 "{w}x{h}"
@@ -545,7 +623,7 @@ mod tests {
         let huge = box2i(0, 0, 19_999, 19_999);
         std::fs::write(&path, make_exr_header(&[("dataWindow", "box2i", &huge)])).unwrap();
         let input = BufReader::new(File::open(&path).unwrap());
-        let res = read(&path, input, None, None);
+        let res = read(&path, input, None, None, &|| false);
         let _ = std::fs::remove_file(&path);
         assert!(res.is_err());
     }

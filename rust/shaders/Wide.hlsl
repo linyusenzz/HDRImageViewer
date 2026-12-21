@@ -42,6 +42,20 @@ float4 WideReducePS(VertexOutput input) : SV_TARGET
 }
 #else
 RWTexture2D<float4> FitOutput : register(u0);
+
+// One invocation per output pixel for footprints up to 8:1. Restrict
+// rounded-up groups to this dispatch's strip, not just the full surface.
+[numthreads(8, 8, 1)]
+void WideDirectCS(uint3 thread : SV_DispatchThreadID)
+{
+    if (any(thread.xy >= uint2(OffsetSdr.zw)))
+        return;
+    uint2 dest = thread.xy + uint2(GainMapMin.xy);
+    uint2 src = uint2(GainMapMax.xy);
+    FitOutput[dest + uint2(OffsetSdr.xy)] =
+        Accumulate(dest, uint2(0, 0), 1) / (float(src.x) * float(src.y));
+}
+
 groupshared float4 partial[64];
 
 [numthreads(8, 8, 1)]

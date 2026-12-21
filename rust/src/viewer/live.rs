@@ -34,9 +34,9 @@ struct Playback {
     player: MediaPlayer,
     source: MediaSource,
     pending: Arc<AtomicBool>,
-    frame: i64,
-    ended: i64,
-    failed: i64,
+    frame: Option<i64>,
+    ended: Option<i64>,
+    failed: Option<i64>,
 }
 
 fn format_media_error(
@@ -85,36 +85,48 @@ impl Playback {
         generation: u64,
         ctx: &ComponentContext<Viewer>,
     ) -> WinResult<Self> {
-        let player = MediaPlayer::new()?;
+        // Establish the cleanup guard before setting properties or hooking
+        // events. A partially registered player also owns the media source.
+        let mut session = Self {
+            player: MediaPlayer::new().inspect_err(|_| {
+                _ = source.Close();
+            })?,
+            source,
+            pending: Arc::default(),
+            frame: None,
+            ended: None,
+            failed: None,
+        };
+        let player = &session.player;
         player.SetAutoPlay(false)?;
         player.SetIsMuted(muted)?;
         player.SetIsVideoFrameServerEnabled(true)?;
-        let pending = Arc::new(AtomicBool::new(false));
-        let flag = pending.clone();
+        let flag = session.pending.clone();
         let sink = ctx.completion();
-        let frame = player.VideoFrameAvailable(
+        session.frame = Some(player.VideoFrameAvailable(&TypedEventHandler::<
+            MediaPlayer,
+            IInspectable,
+        >::new(move |_, _| {
+            if !flag.swap(true, Ordering::Relaxed)
+                && !sink
+                    .clone()
+                    .complete(Message::Live(generation, Update::Frame))
+            {
+                flag.store(false, Ordering::Relaxed);
+            }
+            Ok(())
+        }))?);
+        let sink = ctx.completion();
+        session.ended = Some(player.MediaEnded(
             &TypedEventHandler::<MediaPlayer, IInspectable>::new(move |_, _| {
-                if !flag.swap(true, Ordering::Relaxed)
-                    && !sink
-                        .clone()
-                        .complete(Message::Live(generation, Update::Frame))
-                {
-                    flag.store(false, Ordering::Relaxed);
-                }
-                Ok(())
-            }),
-        )?;
-        let sink = ctx.completion();
-        let ended = player.MediaEnded(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
-            move |_, _| {
                 _ = sink
                     .clone()
                     .complete(Message::Live(generation, Update::Finished));
                 Ok(())
-            },
-        ))?;
+            }),
+        )?);
         let sink = ctx.completion();
-        let failed = player.MediaFailed(&TypedEventHandler::<
+        session.failed = Some(player.MediaFailed(&TypedEventHandler::<
             MediaPlayer,
             MediaPlayerFailedEventArgs,
         >::new(move |_, args| {
@@ -131,15 +143,7 @@ impl Playback {
                 .clone()
                 .complete(Message::Live(generation, Update::Failed(detail)));
             Ok(())
-        }))?;
-        let session = Self {
-            player,
-            source,
-            pending,
-            frame,
-            ended,
-            failed,
-        };
+        }))?);
         session.player.SetSource(&session.source)?;
         session.player.Play()?;
         Ok(session)
@@ -148,9 +152,15 @@ impl Playback {
 
 impl Drop for Playback {
     fn drop(&mut self) {
-        _ = self.player.RemoveVideoFrameAvailable(self.frame);
-        _ = self.player.RemoveMediaEnded(self.ended);
-        _ = self.player.RemoveMediaFailed(self.failed);
+        if let Some(token) = self.frame {
+            _ = self.player.RemoveVideoFrameAvailable(token);
+        }
+        if let Some(token) = self.ended {
+            _ = self.player.RemoveMediaEnded(token);
+        }
+        if let Some(token) = self.failed {
+            _ = self.player.RemoveMediaFailed(token);
+        }
         _ = self.player.Pause();
         _ = self.player.Close();
         _ = self.source.Close();
@@ -221,6 +231,34 @@ impl Live {
     }
 }
 
+// Keep one vector image per ink color. WinUI can reuse the same SVG source
+// across frames without laying out a separate XAML element for every dot.
+fn live_icon(light: bool) -> Image {
+    use std::{fmt::Write, sync::LazyLock};
+    static ICONS: LazyLock<[EncodedImage; 2]> = LazyLock::new(|| {
+        ["white", "black"].map(|ink| {
+            let mut svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18" fill="{ink}">
+                <circle cx="9" cy="9" r="1.5"/>
+                <circle cx="9" cy="9" r="3.4" stroke="{ink}" stroke-width="1.2" stroke-opacity=".706" fill="none"/>
+                <g fill-opacity=".902">"#
+            );
+            for n in 0..16 {
+                let (dy, dx) = (std::f64::consts::TAU * n as f64 / 16.).sin_cos();
+                write!(svg, r#"<circle cx="{:.4}" cy="{:.4}" r=".75"/>"#,
+                    9. + 7.5 * dx, 9. + 7.5 * dy).unwrap();
+            }
+            svg.push_str("</g></svg>");
+            EncodedImage::new(svg.into_bytes())
+        })
+    });
+    Image::new()
+        .source_svg(ICONS[usize::from(light)].clone())
+        .width(18.)
+        .height(18.)
+        .vertical_alignment(VerticalAlignment::Center)
+}
+
 impl Viewer {
     pub(super) fn stop_live(&mut self) -> Result<(), String> {
         if self.live.active() {
@@ -245,8 +283,14 @@ impl Viewer {
         self.error = None;
         self.live.cancel();
         let generation = self.live.generation;
-        self.live.job = Some(ctx.spawn_background(move |_| {
-            Message::Live(generation, Update::Prepared(clip.open().map(Box::new)))
+        self.live.job = Some(ctx.spawn_background(move |cancel| {
+            Message::Live(
+                generation,
+                Update::Prepared(
+                    clip.open_cancellable(|| cancel.is_cancelled())
+                        .map(Box::new),
+                ),
+            )
         }));
         _ = self.canvas.request_focus();
         Ok(())
@@ -327,30 +371,6 @@ impl Viewer {
         } else {
             tr!(LivePhotoPlay)
         };
-        let circle = |d| {
-            Ellipse::new()
-                .width(d)
-                .height(d)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center)
-        };
-        let mut dots: Vec<View> = (0..16)
-            .map(|n| {
-                let angle = std::f64::consts::TAU * n as f64 / 16.;
-                let (dy, dx) = angle.sin_cos();
-                circle(1.5)
-                    .fill(self.ink(230))
-                    .margin(Thickness::new(7.5 * dx, 7.5 * dy, -7.5 * dx, -7.5 * dy))
-                    .into()
-            })
-            .collect();
-        dots.push(
-            circle(8.)
-                .stroke(self.ink(180))
-                .stroke_thickness(1.2)
-                .into(),
-        );
-        dots.push(circle(3.).fill(self.ink(255)).into());
         let play = Button::new()
             .style(ButtonStyle::Subtle)
             .height(32.)
@@ -362,11 +382,7 @@ impl Viewer {
                     .orientation(Orientation::Horizontal)
                     .spacing(7.)
                     .children((
-                        Grid::new()
-                            .width(18.)
-                            .height(18.)
-                            .children(dots)
-                            .vertical_alignment(VerticalAlignment::Center),
+                        live_icon(self.light()),
                         TextBlock::new()
                             .text(tr!(InspectorLabelLive_Text))
                             .font_size(13.)

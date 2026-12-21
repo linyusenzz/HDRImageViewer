@@ -2,7 +2,7 @@
 //! color matrix and 10-bit quantization. No temporary PNG or codec process.
 use super::*;
 use crate::renderer::output::Bitmap;
-use std::io::Write;
+use std::{io::Write, mem::MaybeUninit};
 
 mod av1;
 pub use av1::avif;
@@ -34,10 +34,56 @@ unsafe fn unpack(image: Bitmap, planes: [PlaneMut; 3]) -> Result<[u16; 2], Strin
     }) {
         return Err(tr!(YuvPlane).into());
     }
+    // SAFETY: each plane is disjoint, writable and remains alive until the
+    // scope joins. Do not assume initialized bytes or padding on the last row.
+    let [y, u, v] = planes.map(|p| unsafe {
+        std::slice::from_raw_parts_mut(
+            p.data.cast::<MaybeUninit<u8>>(),
+            p.pitch * (height - 1) + 2 * width,
+        )
+    });
+    let pitch = planes.map(|p| p.pitch);
+    let workers = crate::decode::pixel_workers(width * height);
+    let (peak, luminance) = if workers == 1 {
+        unpack_rows(&image.pixels, width, [y, u, v], pitch)
+    } else {
+        let rows = height.div_ceil(workers);
+        let mut chunks = image
+            .pixels
+            .chunks(rows * width * 8)
+            .zip(y.chunks_mut(rows * pitch[0]))
+            .zip(u.chunks_mut(rows * pitch[1]))
+            .zip(v.chunks_mut(rows * pitch[2]))
+            .map(|(((src, y), u), v)| move || unpack_rows(src, width, [y, u, v], pitch));
+        let mut first = chunks.next().unwrap();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = chunks.map(|work| scope.spawn(work)).collect();
+            jobs.into_iter().fold(first(), |(peak, sum), job| {
+                let (other, n) = job.join().unwrap();
+                (peak.max(other), sum + n)
+            })
+        })
+    };
+    let samples = u64::from(image.width) * u64::from(image.height);
+    Ok([
+        peak.clamp(1, 10000),
+        luminance.div_ceil(100 * samples).clamp(1, 10000) as u16,
+    ])
+}
+
+fn unpack_rows(
+    source: &[u8],
+    width: usize,
+    [y, u, v]: [&mut [MaybeUninit<u8>]; 3],
+    [yp, up, vp]: [usize; 3],
+) -> (u16, u64) {
     let mut peak = 0;
     let mut luminance = 0u64;
-    for (y, row) in image.pixels.chunks_exact(width * 8).enumerate() {
-        let [luma, cb, cr] = planes.map(|p| unsafe { p.data.add(y * p.pitch).cast::<u16>() });
+    for (row, ((y, u), v)) in source
+        .chunks_exact(width * 8)
+        .zip(y.chunks_mut(yp).zip(u.chunks_mut(up)).zip(v.chunks_mut(vp)))
+    {
+        let [luma, cb, cr] = [y, u, v].map(|row| row.as_chunks_mut::<2>().0);
         for (x, px) in row.as_chunks::<8>().0.iter().enumerate() {
             let word = u64::from_le_bytes(*px);
             let [a, b, c, d] = [
@@ -48,11 +94,9 @@ unsafe fn unpack(image: Bitmap, planes: [PlaneMut; 3]) -> Result<[u16; 2], Strin
             ];
             // Low ten bits are full-range Y, Cb and Cr. Remaining bits store
             // light levels from before PQ / HLG encoding (see Export.hlsl).
-            unsafe {
-                luma.add(x).write_unaligned(a & 1023);
-                cb.add(x).write_unaligned(b & 1023);
-                cr.add(x).write_unaligned(c & 1023);
-            }
+            luma[x] = (a & 1023).to_le_bytes().map(MaybeUninit::new);
+            cb[x] = (b & 1023).to_le_bytes().map(MaybeUninit::new);
+            cr[x] = (c & 1023).to_le_bytes().map(MaybeUninit::new);
             peak = peak.max(d & 16383);
             luminance += u64::from(a >> 10)
                 | (u64::from(b >> 10) << 6)
@@ -60,11 +104,7 @@ unsafe fn unpack(image: Bitmap, planes: [PlaneMut; 3]) -> Result<[u16; 2], Strin
                 | (u64::from(d >> 14) << 18);
         }
     }
-    let samples = u64::from(image.width) * u64::from(image.height);
-    Ok([
-        peak.clamp(1, 10000),
-        luminance.div_ceil(100 * samples).clamp(1, 10000) as u16,
-    ])
+    (peak, luminance)
 }
 
 #[repr(C)]
@@ -198,6 +238,47 @@ mod tests {
             width,
             height,
             pixels,
+        }
+    }
+
+    #[test]
+    fn unpack_respects_padded_strides_and_reduces_exact_light_levels() {
+        let (width, height) = (1001usize, 1000usize);
+        let pitch = [width * 2 + 1, width * 2 + 4, width * 2 + 7];
+        let mut output = pitch.map(|stride| vec![0xff; height * stride]);
+        let planes = std::array::from_fn(|i| PlaneMut {
+            data: output[i].as_mut_ptr(),
+            pitch: pitch[i],
+        });
+        let mut image =
+            packed_yuv_bitmap(width as u32, height as u32, ExportFormat::Pq(Codec::Heic));
+        let mut sum = 0u64;
+        for (i, pixel) in image.pixels.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let n = (i % 900_000) as u64;
+            sum += n;
+            let samples = [i & 1023, (i + 1) & 1023, (i + 2) & 1023, i % 8001];
+            for (c, sample) in samples.into_iter().enumerate() {
+                let high = (n >> (6 * c)) as u16;
+                let word = sample as u16 | (high << if c == 3 { 14 } else { 10 });
+                pixel[2 * c..2 * c + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        // SAFETY: three distinct allocations, each with height * pitch bytes.
+        let levels = unsafe { unpack(image, planes) }.unwrap();
+        assert_eq!(
+            levels,
+            [8000, sum.div_ceil((width * height * 100) as u64) as u16]
+        );
+        for (c, plane) in output.iter().enumerate() {
+            for (y, row) in plane.chunks_exact(pitch[c]).enumerate() {
+                for (x, sample) in row[..2 * width].as_chunks::<2>().0.iter().enumerate() {
+                    assert_eq!(
+                        u16::from_le_bytes(*sample),
+                        ((y * width + x + c) & 1023) as u16
+                    );
+                }
+                assert!(row[2 * width..].iter().all(|b| *b == 0xff));
+            }
         }
     }
 

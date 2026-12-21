@@ -1,6 +1,21 @@
 //! Auxiliary pages keep the current swap chain and image alive.
 use super::*;
-use crate::settings::{MAX_RADIUS, THEMES};
+use crate::settings::{MAX_RADIUS, THEMES, Writer};
+
+fn settings_error(error: &std::io::Error) -> String {
+    format!("{} · {error}", tr!(SettingsFailed))
+}
+
+fn queue_save(
+    writer: &mut Writer,
+    ctx: &ComponentContext<Viewer>,
+    prefs: Preferences,
+) -> std::io::Result<()> {
+    let completion = ctx.completion();
+    writer.save(prefs, move |error| {
+        _ = completion.complete(Message::SettingsError(settings_error(error)));
+    })
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Page {
@@ -78,12 +93,46 @@ fn about_version() -> &'static str {
 }
 
 #[derive(Default)]
+struct SettingSwitch {
+    element: ElementRef<ToggleSwitch>,
+    // Reactor can replace the pointer handlers between Pressed and Released.
+    pressed: Rc<Cell<Option<u32>>>,
+}
+
+impl SettingSwitch {
+    fn label_press(&self) -> RoutedCallback<PointerEventInfo> {
+        let pressed = self.pressed.clone();
+        RoutedCallback::new(move |p: PointerEventInfo| {
+            if !p.is_left_button_pressed {
+                return false;
+            }
+            pressed.set(Some(p.pointer_id));
+            true
+        })
+    }
+
+    fn label_release(
+        &self,
+        toggle: impl Fn() -> bool + 'static,
+    ) -> RoutedCallback<PointerEventInfo> {
+        let pressed = self.pressed.clone();
+        RoutedCallback::new(move |p: PointerEventInfo| {
+            if pressed.get() != Some(p.pointer_id) {
+                return false;
+            }
+            pressed.set(None);
+            toggle()
+        })
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Switches {
-    pinch: ElementRef<ToggleSwitch>,
-    inspector: ElementRef<ToggleSwitch>,
-    filmstrip: ElementRef<ToggleSwitch>,
-    preload: ElementRef<ToggleSwitch>,
-    cloud: ElementRef<ToggleSwitch>,
+    pinch: SettingSwitch,
+    inspector: SettingSwitch,
+    filmstrip: SettingSwitch,
+    preload: SettingSwitch,
+    cloud: SettingSwitch,
 }
 
 impl Viewer {
@@ -128,9 +177,15 @@ impl Viewer {
         if self.chrome.fullscreen() || self.file_actions.modal() || self.page == page {
             return Ok(());
         }
-        self.finish_zoom();
+        // Complete a pending zoom before hiding the canvas. Returning
+        // only needs a draw for pixel-affecting changes in Settings.
+        if self.zoom_motion.is_some() {
+            self.finish_zoom();
+            self.draw()?;
+        }
         self.page = page;
         if page != Page::Settings {
+            self.settings_switches = Switches::default();
             self.reset_restart_action();
         }
         self.contacts = Default::default();
@@ -141,7 +196,13 @@ impl Viewer {
             {
                 self.schedule_neighbours(ctx, key.path.clone());
             }
-            self.draw()?;
+            if self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.controls.prefs.clip != self.controls.prefs.clip)
+            {
+                self.draw()?;
+            }
             _ = self.canvas.request_focus();
         } else {
             self.restore.cancel();
@@ -154,14 +215,26 @@ impl Viewer {
         Ok(())
     }
 
-    pub(super) fn change_preference(&mut self, change: Change) -> Result<(), String> {
-        self.change_preference_with(change, Preferences::save)
+    pub(super) fn save_preferences(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        prefs: Preferences,
+    ) -> Result<(), String> {
+        queue_save(&mut self.settings_writer, ctx, prefs).map_err(|e| settings_error(&e))
+    }
+
+    pub(super) fn change_preference(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        change: Change,
+    ) -> Result<(), String> {
+        self.change_preference_with(change, |writer, prefs| queue_save(writer, ctx, prefs))
     }
 
     fn change_preference_with(
         &mut self,
         change: Change,
-        save: impl FnOnce(Preferences) -> std::io::Result<()>,
+        save: impl FnOnce(&mut Writer, Preferences) -> std::io::Result<()>,
     ) -> Result<(), String> {
         let mut p = self.controls.prefs;
         match change {
@@ -204,9 +277,9 @@ impl Viewer {
         if p == self.controls.prefs {
             return Ok(());
         }
-        // Keep the current viewer, thumbnails and batch window consistent if
-        // the settings file is locked or the directory cannot be written.
-        save(p).map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
+        // Only apply accepted changes. The writer reports filesystem errors
+        // asynchronously and restart waits for a successful flush.
+        save(&mut self.settings_writer, p).map_err(|e| settings_error(&e))?;
         if p.language != self.controls.prefs.language {
             self.chrome.restart_dismissed = false;
             self.reset_restart_action();
@@ -381,25 +454,23 @@ impl Viewer {
                         ),
                 )
             };
-            let toggle = |switch_ref: &ElementRef<ToggleSwitch>,
+            let toggle = |state: &SettingSwitch,
                           id: &'static str,
                           label: &'static str,
                           on: bool,
                           change: fn(bool) -> Change| {
                 // SettingsCard shows the state before the switch. Keep the
                 // native control as the only tab stop and toggle provider.
-                let pressed = Rc::new(Cell::new(None));
-                let exited = pressed.clone();
-                let released = pressed.clone();
-                let canceled = pressed.clone();
-                let lost = pressed.clone();
-                let focus = switch_ref.clone();
+                let exited = state.pressed.clone();
+                let canceled = state.pressed.clone();
+                let lost = state.pressed.clone();
+                let focus = state.element.clone();
                 let switch = ToggleSwitch::new()
                     .min_width(0.)
                     .width(40.)
                     .automation_id(id)
                     .automation_name(label)
-                    .element_ref(switch_ref)
+                    .element_ref(&state.element)
                     .is_on(on)
                     .off_content("")
                     .on_content("")
@@ -410,20 +481,11 @@ impl Viewer {
                     .allow_focus_on_interaction(false)
                     .background(Color::argb(0, 0, 0, 0))
                     .padding(Thickness::new(0., 0., 12., 0.))
-                    .on_pointer_pressed(RoutedCallback::new(move |p: PointerEventInfo| {
-                        if !p.is_left_button_pressed {
-                            return false;
-                        }
-                        pressed.set(Some(p.pointer_id));
-                        true
-                    }))
+                    .on_pointer_pressed(state.label_press())
                     .on_pointer_exited(move |_: PointerEventInfo| exited.set(None))
                     .on_pointer_canceled(move || canceled.set(None))
                     .on_pointer_capture_lost(move || lost.set(None))
-                    .on_pointer_released(RoutedCallback::new(move |p: PointerEventInfo| {
-                        if released.take() != Some(p.pointer_id) {
-                            return false;
-                        }
+                    .on_pointer_released(state.label_release(move || {
                         _ = focus.request_focus();
                         sender.send(Message::Preference(change(!on)))
                     }))
@@ -689,6 +751,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn label_press_survives_handler_replacement_only_for_the_matching_switch_and_pointer() {
+        let switches = Switches::default();
+        let up = PointerEventInfo {
+            pointer_id: 17,
+            ..Default::default()
+        };
+        let down = PointerEventInfo {
+            is_left_button_pressed: true,
+            ..up
+        };
+        assert!(!switches.pinch.label_press().call(up));
+        assert!(switches.pinch.label_press().call(down));
+        // The old handler has been dropped. Recreate both handlers as page_view does.
+        assert!(!switches.cloud.label_release(|| unreachable!()).call(up));
+        let release = switches.pinch.label_release(|| true);
+        assert!(!release.call(PointerEventInfo {
+            pointer_id: 18,
+            ..up
+        }));
+        assert!(release.call(up));
+        assert!(!release.call(up));
+        assert!(switches.pinch.label_press().call(down));
+        switches.pinch.pressed.set(None); // exit, cancel or lost capture
+        assert!(!release.call(up));
+    }
+
+    #[test]
     fn radius_matches_number_box_rounding_and_page_steps() {
         let mut viewer = Viewer::default();
         for (change, expected) in [
@@ -701,7 +790,9 @@ mod tests {
             (Change::Radius(Some(1.5)), 2),
             (Change::RadiusPage(-2), 1),
         ] {
-            viewer.change_preference_with(change, |_| Ok(())).unwrap();
+            viewer
+                .change_preference_with(change, |_, _| Ok(()))
+                .unwrap();
             assert_eq!(viewer.controls.prefs.loading.radius, expected);
         }
     }
@@ -711,14 +802,14 @@ mod tests {
         let mut viewer = Viewer::default();
         let key = Key::read(std::env::current_exe().unwrap()).unwrap();
         viewer.cache.remember_size(&key, cache::BUDGET + 1);
-        let result = viewer.change_preference_with(Change::Preload(false), |_| {
+        let result = viewer.change_preference_with(Change::Preload(false), |_, _| {
             Err(std::io::ErrorKind::PermissionDenied.into())
         });
         assert!(result.is_err());
         assert!(viewer.controls.prefs.loading.preload);
         assert!(!viewer.cache.fits(&key, &[]));
         viewer
-            .change_preference_with(Change::Preload(false), |_| Ok(()))
+            .change_preference_with(Change::Preload(false), |_, _| Ok(()))
             .unwrap();
         assert!(!viewer.controls.prefs.loading.preload);
         assert!(viewer.cache.fits(&key, &[]));
@@ -728,18 +819,18 @@ mod tests {
     fn dismiss_restart_applies_only_to_the_last_saved_language() {
         let mut viewer = Viewer::default();
         viewer
-            .change_preference_with(Change::Language(Some(1)), |_| Ok(()))
+            .change_preference_with(Change::Language(Some(1)), |_, _| Ok(()))
             .unwrap();
         let first = viewer.controls.prefs.language;
         viewer
-            .change_preference_with(Change::DismissRestart(first), |_| unreachable!())
+            .change_preference_with(Change::DismissRestart(first), |_, _| unreachable!())
             .unwrap();
         assert!(viewer.chrome.restart_dismissed);
         viewer
-            .change_preference_with(Change::Language(Some(2)), |_| Ok(()))
+            .change_preference_with(Change::Language(Some(2)), |_, _| Ok(()))
             .unwrap();
         viewer
-            .change_preference_with(Change::DismissRestart(first), |_| unreachable!())
+            .change_preference_with(Change::DismissRestart(first), |_, _| unreachable!())
             .unwrap();
         assert!(!viewer.chrome.restart_dismissed);
     }

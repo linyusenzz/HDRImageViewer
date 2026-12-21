@@ -3,8 +3,10 @@
 use super::supported;
 mod order;
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     ffi::OsStr,
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -19,13 +21,34 @@ use windows::{
     core::HSTRING,
 };
 
+fn wide_name<'a>(name: &OsStr, buf: &'a mut [u16; 260]) -> Cow<'a, [u16]> {
+    let mut units = name.encode_wide();
+    for (len, dst) in buf.iter_mut().enumerate() {
+        let Some(unit) = units.next() else {
+            return Cow::Borrowed(&buf[..len]);
+        };
+        *dst = unit;
+    }
+    if units.next().is_some() {
+        // A full path need not fit MAX_PATH. Do not truncate it or
+        // replace unpaired surrogates when comparing file identity.
+        return Cow::Owned(name.encode_wide().collect());
+    }
+    Cow::Borrowed(buf)
+}
+
 fn same_name(left: &OsStr, right: &OsStr) -> bool {
     if left.as_encoded_bytes().is_ascii() && right.as_encoded_bytes().is_ascii() {
         return left.eq_ignore_ascii_case(right);
     }
     // File identity uses ordinal case folding even when the directory
     // comparator equates different spellings, punctuation or numeric runs.
-    unsafe { CompareStringOrdinal(&HSTRING::from(left), &HSTRING::from(right), true) == CSTR_EQUAL }
+    let mut a = [0; 260];
+    let mut b = [0; 260];
+    unsafe {
+        CompareStringOrdinal(&wide_name(left, &mut a), &wide_name(right, &mut b), true)
+            == CSTR_EQUAL
+    }
 }
 
 pub fn same_path(left: &std::path::Path, right: &std::path::Path) -> bool {
@@ -68,13 +91,9 @@ impl Album {
                 .ok_or(0)
         } else {
             let name = path.file_name().unwrap_or_default();
-            let key = HSTRING::from(name);
             let order = order::current();
             paths
-                .binary_search_by(|p| {
-                    let candidate = HSTRING::from(p.file_name().unwrap_or_default());
-                    order.compare(&candidate, &key)
-                })
+                .binary_search_by(|p| order.compare(p.file_name().unwrap_or_default(), name))
                 .or_else(|index| {
                     // A differently cased command-line name can sort anywhere
                     // within a whole run of equivalent numbers (01, 001, 1).
@@ -103,6 +122,8 @@ impl Album {
 fn scan(dir: &Path, cancelled: impl Fn() -> bool) -> Result<Arc<[PathBuf]>, String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{} · {e}", tr!(FolderReadError)))?;
     let mut names = Vec::new();
+    let order = order::current();
+    let mut keyed = true;
     for (index, entry) in entries.flatten().enumerate() {
         if index % 64 == 0 && cancelled() {
             return Err(tr!(ScanCancelled).into());
@@ -119,28 +140,31 @@ fn scan(dir: &Path, cancelled: impl Fn() -> bool) -> Result<Arc<[PathBuf]>, Stri
         // On Windows the entry data comes from directory enumeration. Do
         // not open a placeholder or resolve its contents to list its name.
         if entry.metadata().is_ok_and(|m| m.is_file()) {
-            names.push(HSTRING::from(name));
+            let key = if keyed { order.sort_key(&name) } else { None };
+            keyed = key.is_some();
+            names.push((name, key.unwrap_or_default()));
         }
     }
     if cancelled() {
         return Err(tr!(ScanCancelled).into());
     }
-    let order = order::current();
-    names.sort_unstable_by(|a, b| order.compare(a, b));
-    Ok(names
-        .into_iter()
-        .map(|name| dir.join(name.to_os_string()))
-        .collect())
+    if keyed {
+        names.sort_unstable_by(|(a, ka), (b, kb)| {
+            ka.cmp(kb)
+                .then_with(|| a.encode_wide().cmp(b.encode_wide()))
+        });
+    } else {
+        // Keep a single total ordering even if ICU cannot produce one key.
+        names.sort_unstable_by(|(a, _), (b, _)| order.compare(a, b));
+    }
+    Ok(names.into_iter().map(|(name, _)| dir.join(name)).collect())
 }
 
 struct Watch(isize);
 
 impl Watch {
     fn start(path: &Path) -> Option<Self> {
-        let flags = FILE_NOTIFY_CHANGE_FILE_NAME
-            | FILE_NOTIFY_CHANGE_ATTRIBUTES
-            | FILE_NOTIFY_CHANGE_SIZE
-            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
         let handle =
             unsafe { FindFirstChangeNotificationW(&HSTRING::from(path.as_os_str()), false, flags) }
                 .ok()?;
@@ -308,6 +332,8 @@ mod tests {
             &["z01.hdr", "z1.hdr", "z2.hdr", "z10.hdr"].map(|n| folder.join(n))
         );
         assert!(Arc::ptr_eq(&initial.paths, &get()?.paths));
+        std::fs::write(folder.join("z2.hdr"), b"changed").unwrap();
+        assert!(Arc::ptr_eq(&initial.paths, &get()?.paths));
         std::fs::rename(folder.join("z10.hdr"), folder.join("z3.hdr")).unwrap();
         let start = Instant::now();
         loop {
@@ -343,6 +369,15 @@ mod tests {
         ));
         assert!(!same_path(Path::new("x0001.png"), Path::new("x01.png")));
         assert!(!same_path(Path::new("a.png"), Path::new("ä.png")));
+        let long = "Ä".repeat(260);
+        assert!(same_name(
+            OsStr::new(&long),
+            OsStr::new(&long.to_lowercase())
+        ));
+        assert!(!same_name(
+            OsStr::new(&long),
+            OsStr::new(&format!("{long}a"))
+        ));
     }
 
     #[test]

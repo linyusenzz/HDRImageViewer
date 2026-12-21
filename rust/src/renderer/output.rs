@@ -4,7 +4,7 @@ use super::*;
 mod preserve;
 use crate::settings::{Headroom, Mode};
 pub use preserve::JpegCrop;
-use windows::Win32::Foundation::E_OUTOFMEMORY;
+use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
@@ -227,18 +227,23 @@ impl Pass {
     }
 }
 
-// Only batch workers keep this pair across calls. The renderer owns its
-// device, so targets cannot accidentally migrate to a different context.
+// JPEG preservation copies raw codes directly into staging, without an RTV.
+#[derive(Clone)]
 pub(super) struct Targets {
     size: (u32, u32, DXGI_FORMAT),
-    shader: ID3D11PixelShader,
-    buffer: ID3D11Texture2D,
-    target: ID3D11RenderTargetView,
+    surface: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     staging: ID3D11Texture2D,
+    rows: u32,
 }
 
 impl Targets {
-    fn new(device: &ID3D11Device, width: u32, height: u32, dxgi: DXGI_FORMAT) -> WinResult<Self> {
+    fn new(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        dxgi: DXGI_FORMAT,
+        bytes: u32,
+    ) -> WinResult<Self> {
         let mut desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -251,25 +256,24 @@ impl Targets {
         };
         // SAFETY: all resources use the same device and matching descriptors.
         unsafe {
-            let shader = created(|out| {
-                device.CreatePixelShader(
-                    include_bytes!("../../shaders/Export.PS.cso"),
-                    None,
-                    Some(out),
-                )
-            })?;
-            let buffer = created(|out| device.CreateTexture2D(&desc, None, Some(out)))?;
-            let target = created(|out| device.CreateRenderTargetView(&buffer, None, Some(out)))?;
+            let surface = if dxgi == DXGI_FORMAT_R8G8B8A8_UNORM {
+                None
+            } else {
+                let buffer = created(|out| device.CreateTexture2D(&desc, None, Some(out)))?;
+                let target =
+                    created(|out| device.CreateRenderTargetView(&buffer, None, Some(out)))?;
+                Some((buffer, target))
+            };
             desc.Usage = D3D11_USAGE_STAGING;
             desc.BindFlags = 0;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.Height = height.min((16 << 20) / (width * bytes));
             let staging = created(|out| device.CreateTexture2D(&desc, None, Some(out)))?;
             Ok(Self {
                 size: (width, height, dxgi),
-                shader,
-                buffer,
-                target,
+                surface,
                 staging,
+                rows: desc.Height,
             })
         }
     }
@@ -289,6 +293,7 @@ impl Renderer {
         self.center();
     }
 
+    #[cfg(test)]
     pub fn sdr_bitmap(&self) -> WinResult<Bitmap> {
         self.output_region(None, ExportFormat::Png)
     }
@@ -377,33 +382,54 @@ impl Renderer {
         })
     }
 
+    #[cfg(test)]
     pub fn output_region(&self, area: Option<[u32; 4]>, format: ExportFormat) -> WinResult<Bitmap> {
         self.output_with_gain(area, format, None)
     }
 
+    #[cfg(test)]
     pub fn output_with_gain(
         &self,
         area: Option<[u32; 4]>,
         format: ExportFormat,
         gain: Option<Reconstruction>,
     ) -> WinResult<Bitmap> {
-        self.render_output(area, format, gain, &mut None)
+        let mut request = self.render_output(area, format, gain, None)?;
+        request.submit(self, false)?;
+        while !request.advance(self, false)? {}
+        Ok(request.bitmap)
     }
 
     pub fn batch_output(&mut self, format: ExportFormat) -> WinResult<Bitmap> {
-        let mut targets = self.batch_targets.take();
-        let result = self.render_output(None, format, None, &mut targets);
+        let targets = self.batch_targets.take();
+        let mut request = self.render_output(None, format, None, targets)?;
+        request.submit(self, false)?;
+        while !request.advance(self, false)? {}
         // PNG is our fast batch path. Do not keep both GPU allocations
         // resident during memory-heavy AV1/HEVC or gain-map encoding.
         if matches!(
             format,
             ExportFormat::Png | ExportFormat::Pq(Codec::Png) | ExportFormat::Hlg(Codec::Png, _)
-        ) && let Ok(image) = &result
-            && image.pixels.len() <= 128 * 1024 * 1024
+        ) && request.bitmap.pixels.len() <= 128 * 1024 * 1024
         {
-            self.batch_targets = targets;
+            self.batch_targets = Some(request.targets);
         }
-        result
+        Ok(request.bitmap)
+    }
+
+    pub fn submit_output(
+        &self,
+        area: Option<[u32; 4]>,
+        format: ExportFormat,
+        gain: Option<Reconstruction>,
+    ) -> WinResult<Readback> {
+        let request = if format == ExportFormat::Preserve {
+            self.preserve_output(area.ok_or(E_INVALIDARG)?)?
+        } else {
+            self.render_output(area, format, gain, None)?
+        };
+        request.submit(self, true)?;
+        Ok(request)
     }
 
     fn render_output(
@@ -411,13 +437,12 @@ impl Renderer {
         area: Option<[u32; 4]>,
         format: ExportFormat,
         gain: Option<Reconstruction>,
-        targets: &mut Option<Targets>,
-    ) -> WinResult<Bitmap> {
+        targets: Option<Targets>,
+    ) -> WinResult<Readback> {
         let texture = self.source_texture()?;
         let (w, h) = texture.dimensions();
-        let hdr = format.hdr();
         let (dxgi, bytes) = match format {
-            ExportFormat::Preserve => return Err(windows::Win32::Foundation::E_INVALIDARG.into()),
+            ExportFormat::Preserve => return Err(E_INVALIDARG.into()),
             ExportFormat::Png | ExportFormat::Jpeg => (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 4),
             ExportFormat::Pq(_) | ExportFormat::Hlg(..) | ExportFormat::Tiff => {
                 (DXGI_FORMAT_R16G16B16A16_UNORM, 8)
@@ -427,7 +452,7 @@ impl Renderer {
             }
             ExportFormat::FloatTiff => (DXGI_FORMAT_R32G32B32A32_FLOAT, 16),
         };
-        let [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
+        let area @ [left, top, width, height] = area.unwrap_or([0, 0, w, h]);
         if matches!(format,ExportFormat::Hlg(_, n) if !(400..=1000).contains(&n))
             || !format.accepts_source(texture)
             || left >= w
@@ -437,114 +462,282 @@ impl Renderer {
             || width > w - left
             || height > h - top
         {
-            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+            return Err(E_INVALIDARG.into());
         }
         if !format.supports_size(width, height) {
-            return Err(Error::new(
-                windows::Win32::Foundation::E_INVALIDARG,
-                tr!(InvalidSize),
-            ));
+            return Err(Error::new(E_INVALIDARG, tr!(InvalidSize)));
         }
-        if width.max(height) > crate::decode::TEXTURE_SIDE {
-            // Render disjoint output rectangles in source coordinates. The
-            // texture strip boundaries and output block boundaries can differ.
-            // Keep each GPU target and staging allocation at or below 64 MiB.
-            const BLOCK: u32 = 2048;
-            let stride = width as usize * bytes;
-            let length = stride * height as usize;
-            if length > 1 << 30 {
-                return Err(Error::from_hresult(E_OUTOFMEMORY));
-            }
-            let mut pixels = Vec::new();
-            pixels
-                .try_reserve_exact(length)
-                .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
-            pixels.resize(length, 0);
-            for y in (0..height).step_by(BLOCK as usize) {
-                let rows = (height - y).min(BLOCK);
-                for x in (0..width).step_by(BLOCK as usize) {
-                    let cols = (width - x).min(BLOCK);
-                    let block = self.render_output(
-                        Some([left + x, top + y, cols, rows]),
-                        format,
-                        gain,
-                        targets,
-                    )?;
-                    let row_bytes = cols as usize * bytes;
-                    let start = y as usize * stride + x as usize * bytes;
-                    for (row, source) in block.pixels.chunks_exact(row_bytes).enumerate() {
-                        let offset = start + row * stride;
-                        pixels[offset..offset + row_bytes].copy_from_slice(source);
-                    }
-                }
-            }
-            return Ok(Bitmap {
-                width,
-                height,
-                format,
-                pixels,
-            });
+        if self.export_shader.get().is_none() {
+            let shader = unsafe {
+                created(|out| {
+                    self.device.CreatePixelShader(
+                        include_bytes!("../../shaders/Export.PS.cso"),
+                        None,
+                        Some(out),
+                    )
+                })?
+            };
+            _ = self.export_shader.set(shader);
         }
+        let mut controls = Controls::default();
+        controls.prefs.mode = if format.hdr() {
+            Mode::Alternate
+        } else {
+            Mode::Sdr
+        };
+        controls.prefs.clip = !format.hdr() && self.controls.prefs.clip;
+        Readback::new(
+            self,
+            area,
+            format,
+            (dxgi, bytes),
+            Transfer::Render { controls, gain },
+            targets,
+        )
+    }
+}
 
-        // Rebase viewport UV to the source pixel rectangle. Only the crop
-        // needs a render target and staging allocation, independent of zoom.
-        let layout = [
-            w as f32 / width as f32,
-            h as f32 / height as f32,
-            -(left as f32) / width as f32,
-            -(top as f32) / height as f32,
-        ];
-        let stride = width as usize * bytes;
+enum Transfer {
+    Render {
+        controls: Controls,
+        gain: Option<Reconstruction>,
+    },
+    Base {
+        gain_area: [u32; 4],
+        base_managed: bool,
+    },
+    Gain {
+        base: Bitmap,
+        base_managed: bool,
+    },
+}
+
+pub enum Output {
+    Rendered(Bitmap),
+    Crop(JpegCrop),
+}
+
+// Only one GPU block is outstanding. Dropping the request cancels all
+// remaining work without waiting for the immediate context to drain.
+pub struct Readback {
+    source: ID3D11ShaderResourceView,
+    targets: Targets,
+    transfer: Transfer,
+    bitmap: Bitmap,
+    origin: [u32; 2],
+    offset: [u32; 2],
+    block: [u32; 2],
+    row: u32,
+    bytes: u32,
+}
+
+impl Readback {
+    // Preserve the original projection even when dividing a viewport into
+    // smaller readbacks. Panoramas use the existing 2048px export grid.
+    const BLOCK: u32 = 2048;
+
+    fn new(
+        r: &Renderer,
+        [left, top, width, height]: [u32; 4],
+        format: ExportFormat,
+        (dxgi, bytes): (DXGI_FORMAT, u32),
+        transfer: Transfer,
+        targets: Option<Targets>,
+    ) -> WinResult<Self> {
+        // Dimensions have passed the format's 1 GiB limit. Reserve without
+        // eagerly touching the entire destination on the UI thread.
         let mut pixels = Vec::new();
         pixels
-            .try_reserve_exact(stride * height as usize)
+            .try_reserve_exact((width * height * bytes) as usize)
             .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
-        if targets
-            .as_ref()
-            .is_none_or(|t| t.size != (width, height, dxgi))
-        {
-            *targets = None;
-            *targets = Some(Targets::new(&self.device, width, height, dxgi)?);
-        }
-        let targets = targets.as_ref().unwrap();
-        let mut controls = Controls::default();
-        controls.prefs.mode = if hdr { Mode::Alternate } else { Mode::Sdr };
-        controls.prefs.clip = !hdr && self.controls.prefs.clip;
-        unsafe {
-            let export = Some(Pass {
-                shader: targets.shader.clone(),
-                format,
-                gain,
-            });
-            self.render_to(
-                &targets.target,
-                texture,
-                Scene {
-                    size: (width, height),
-                    layout,
-                    controls,
-                    split: None,
-                    clean: true,
-                    export,
-                },
-            );
-            let staging = &targets.staging;
-            self.context.CopyResource(staging, &targets.buffer);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            for y in 0..height as usize {
-                let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
-                pixels.extend_from_slice(std::slice::from_raw_parts(row, stride));
+        let wide = width.max(height) > crate::decode::TEXTURE_SIDE;
+        let cols = if wide { width.min(Self::BLOCK) } else { width };
+        let rows = if wide {
+            height.min(Self::BLOCK)
+        } else {
+            height
+        };
+        let targets = match targets {
+            Some(t) if t.size.0 >= cols && t.size.1 >= rows && t.size.2 == dxgi => t,
+            old => {
+                drop(old);
+                Targets::new(&r.device, cols, rows, dxgi, bytes)?
             }
-            self.context.Unmap(staging, 0);
-        }
-        Ok(Bitmap {
-            width,
-            height,
-            format,
-            pixels,
+        };
+        Ok(Self {
+            source: r.source_texture()?.view.clone(),
+            targets,
+            transfer,
+            bitmap: Bitmap {
+                format,
+                width,
+                height,
+                pixels,
+            },
+            origin: [left, top],
+            offset: [0, 0],
+            block: [cols, rows],
+            row: 0,
+            bytes,
         })
+    }
+
+    fn extent(&self) -> [u32; 3] {
+        let height = self.block[1].min(self.bitmap.height - self.offset[1]);
+        [
+            self.block[0].min(self.bitmap.width - self.offset[0]),
+            height,
+            self.targets.rows.min(height - self.row),
+        ]
+    }
+
+    fn submit(&self, r: &Renderer, polling: bool) -> WinResult<()> {
+        let texture = r.source_texture()?;
+        let [x, y] = self.offset;
+        let [cols, height, rows] = self.extent();
+        let left = self.origin[0] + x;
+        let top = self.origin[1] + y;
+        let staging = &self.targets.staging;
+        if let Transfer::Render { controls, gain } = self.transfer {
+            let (buffer, target) = self.targets.surface.as_ref().ok_or(E_POINTER)?;
+            // Changing the viewport origin perturbs interpolation in the
+            // gain plane. Keep the exact projection and split only the copy.
+            if self.row == 0 {
+                let (w, h) = texture.dimensions();
+                let layout = [
+                    w as f32 / cols as f32,
+                    h as f32 / height as f32,
+                    -(left as f32) / cols as f32,
+                    -(top as f32) / height as f32,
+                ];
+                r.render_to(
+                    target,
+                    texture,
+                    Scene {
+                        size: (cols, height),
+                        layout,
+                        controls,
+                        split: None,
+                        clean: true,
+                        export: Some(Pass {
+                            shader: r.export_shader.get().ok_or(E_POINTER)?.clone(),
+                            format: self.bitmap.format,
+                            gain,
+                        }),
+                    },
+                )?;
+            }
+            let rect = D3D11_BOX {
+                top: self.row,
+                right: cols,
+                bottom: self.row + rows,
+                back: 1,
+                ..Default::default()
+            };
+            // SAFETY: the matching staging and render textures cover this block.
+            unsafe {
+                r.context
+                    .CopySubresourceRegion(staging, 0, 0, 0, 0, buffer, 0, Some(&rect))
+            };
+        } else {
+            let (view, strips) = if matches!(self.transfer, Transfer::Base { .. }) {
+                (&texture.view, texture.strips.as_deref())
+            } else {
+                let gain = texture.gain.as_ref().ok_or(E_POINTER)?;
+                (&gain.view, gain.strips.as_deref())
+            };
+            r.copy_plane(staging, view, strips, [left, top + self.row, cols, rows])?;
+        }
+        if polling {
+            // No present is guaranteed while the progress overlay is active.
+            unsafe { r.context.Flush() };
+        }
+        Ok(())
+    }
+
+    // Every successful call consumes at most 16 MiB and submits at most one
+    // more block. The UI can service cancellation before the next poll.
+    pub fn poll(&mut self, r: &Renderer) -> WinResult<bool> {
+        if self.source != r.source_texture()?.view {
+            return Err(Error::new(E_INVALIDARG, tr!(FileChanged)));
+        }
+        self.advance(r, true)
+    }
+
+    fn advance(&mut self, r: &Renderer, polling: bool) -> WinResult<bool> {
+        if self.offset[1] >= self.bitmap.height {
+            return Err(E_INVALIDARG.into());
+        }
+        let flags = if polling {
+            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+        } else {
+            0
+        };
+        let [cols, height, rows] = self.extent();
+        let [x, y] = self.offset;
+        let mapped = match MappedSubresource::read(&r.context, &self.targets.staging, flags) {
+            Err(e) if polling && e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(false),
+            result => result?,
+        };
+        let stride = (self.bitmap.width * self.bytes) as usize;
+        let count = (cols * self.bytes) as usize;
+        let pixels = &mut self.bitmap.pixels;
+        let start = (x * self.bytes) as usize;
+        debug_assert_eq!(pixels.len(), y as usize * stride);
+        let spare = pixels.spare_capacity_mut();
+        for row in 0..rows as usize {
+            let dest = (self.row as usize + row) * stride + start;
+            // SAFETY: submit filled exactly cols texels on each staging row.
+            let src = unsafe { mapped.row::<u8>(row, count) };
+            spare[dest..dest + count].write_copy_of_slice(src);
+        }
+        drop(mapped);
+        self.row += rows;
+        if self.row == height {
+            self.row = 0;
+            self.offset[0] += cols;
+        }
+        if self.offset[0] == self.bitmap.width {
+            // SAFETY: the left-to-right pass just initialized all bytes of
+            // these rows. Never publish a partly written row on cancellation.
+            self.offset = [0, y + height];
+            unsafe { pixels.set_len(self.offset[1] as usize * stride) };
+        }
+        if self.offset[1] == self.bitmap.height {
+            let Transfer::Base {
+                gain_area,
+                base_managed,
+            } = self.transfer
+            else {
+                return Ok(true);
+            };
+            *self = r.raw_plane(
+                gain_area,
+                Transfer::Gain {
+                    base: Bitmap {
+                        pixels: std::mem::take(pixels),
+                        ..self.bitmap
+                    },
+                    base_managed,
+                },
+                Some(self.targets.clone()),
+            )?;
+        }
+        self.submit(r, polling)?;
+        Ok(false)
+    }
+
+    pub fn finish(self) -> Output {
+        debug_assert_eq!(self.offset, [0, self.bitmap.height]);
+        match self.transfer {
+            Transfer::Render { .. } => Output::Rendered(self.bitmap),
+            Transfer::Gain { base, base_managed } => Output::Crop(JpegCrop {
+                base,
+                gain: self.bitmap,
+                base_managed,
+            }),
+            Transfer::Base { .. } => unreachable!("gain plane was not submitted"),
+        }
     }
 }
 
@@ -556,6 +749,7 @@ mod tests {
         let image = |width, value| Image {
             width,
             height: 3,
+            has_alpha: true,
             pixels: Pixels::ScRgb(vec![[value, 0., 0., 1.]; width as usize * 3]),
         };
         let mut r = Renderer::new(1, 1).unwrap();
@@ -574,6 +768,10 @@ mod tests {
         assert_eq!(c.pixels, r.output_region(None, t).unwrap().pixels);
         let second = r.batch_targets.as_ref().unwrap().staging.clone();
         assert_ne!(first, second);
+        r.load(&image(19, 2.)).unwrap();
+        let smaller = r.batch_output(t).unwrap();
+        assert_eq!(second, r.batch_targets.as_ref().unwrap().staging);
+        assert_eq!(smaller.pixels, r.output_region(None, t).unwrap().pixels);
         r.batch_output(ExportFormat::Png).unwrap();
         assert_ne!(second, r.batch_targets.as_ref().unwrap().staging);
         r.batch_output(ExportFormat::Pq(Codec::Avif)).unwrap();
@@ -584,12 +782,180 @@ mod tests {
         assert!(r.batch_targets.is_none());
     }
 
+    fn poll_until_ready(r: &Renderer, mut request: Readback) -> Output {
+        let start = std::time::Instant::now();
+        while !request.poll(r).unwrap() {
+            assert!(start.elapsed().as_secs() < 30, "GPU readback stalled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        request.finish()
+    }
+
+    #[test]
+    fn cancelled_panorama_does_not_publish_partial_rows() {
+        let (width, height) = (16_385, 5);
+        let rgba = (0..width * height)
+            .flat_map(|i| {
+                [
+                    u8::from(i % 2 == 0) * 255,
+                    0,
+                    u8::from(i % 3 == 0) * 255,
+                    255,
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut r = Renderer::new(32, 32).unwrap();
+        r.load(&Image {
+            width,
+            height,
+            has_alpha: false,
+            pixels: Pixels::Rgba8(rgba.clone()),
+        })
+        .unwrap();
+        let begin = || {
+            let mut request = r
+                .render_output(None, ExportFormat::Png, None, None)
+                .unwrap();
+            request.targets.rows = 2;
+            request.submit(&r, true).unwrap();
+            request
+        };
+        let mut cancelled = begin();
+        assert!(!cancelled.advance(&r, false).unwrap());
+        assert!(cancelled.bitmap.pixels.is_empty());
+        drop(cancelled);
+        let Output::Rendered(image) = poll_until_ready(&r, begin()) else {
+            panic!()
+        };
+        assert_eq!(image.pixels.len(), rgba.len());
+        for (&[red, green, blue, alpha], &pixel) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(image.pixels.as_chunks::<4>().0)
+        {
+            assert_eq!(pixel, [blue, green, red, alpha]);
+        }
+    }
+
+    #[test]
+    fn polling_preserves_gain_codes_and_the_full_export_projection() {
+        use crate::gain::{Metadata, Pair};
+        let plane = |width, height| Image {
+            width,
+            height,
+            has_alpha: true,
+            pixels: Pixels::Rgba8(
+                (0..width * height)
+                    .flat_map(|n| [(n * 7) as u8, (n * 11) as u8, n as u8, 255])
+                    .collect(),
+            ),
+        };
+        let meta = Metadata {
+            params: [[0.; 4], [2.; 4], [1.; 4], [0.; 4], [0.; 4]],
+            headroom: [0., 2.],
+            apple: false,
+            use_base: true,
+            base_gamut: 0.,
+            alternate_gamut: 0.,
+            rec709: false,
+            base_managed: false,
+        };
+        let mut r = Renderer::new(51, 31).unwrap();
+        r.load(&Pair::combine(plane(127, 143), plane(44, 45), meta))
+            .unwrap();
+        let area = [9, 13, 97, 101];
+        let request = r
+            .submit_output(Some(area), ExportFormat::Preserve, None)
+            .unwrap();
+        let Output::Crop(crop) = poll_until_ready(&r, request) else {
+            panic!()
+        };
+        assert_eq!(&crop.base.pixels[..4], &[100, 84, 124, 255]);
+        let original = r.jpeg_crop(area).unwrap();
+        assert_eq!(crop.base.pixels, original.base.pixels);
+        assert_eq!(crop.gain.pixels, original.gain.pixels);
+
+        for format in [ExportFormat::Png, ExportFormat::FloatTiff] {
+            let full = r.output_region(Some(area), format).unwrap();
+            let mut request = r.render_output(Some(area), format, None, None).unwrap();
+            request.targets.rows = 7;
+            request.submit(&r, true).unwrap();
+            let Output::Rendered(bitmap) = poll_until_ready(&r, request) else {
+                panic!()
+            };
+            assert_eq!(bitmap.pixels.len(), full.pixels.len());
+            assert!(
+                bitmap.pixels == full.pixels,
+                "{format:?} changed across row blocks"
+            );
+        }
+        let mut stale = r.submit_output(None, ExportFormat::Png, None).unwrap();
+        r.load(&plane(127, 143)).unwrap();
+        assert!(stale.poll(&r).is_err());
+    }
+
+    #[test]
+    fn gain_export_preserves_coverage_and_limits_composited_light() {
+        use crate::gain::{Metadata, Pair};
+        let image = |alpha| Image {
+            width: 1,
+            height: 1,
+            has_alpha: true,
+            pixels: Pixels::Rgba8(vec![255, 255, 255, alpha]),
+        };
+        let mut r = Renderer::new(1, 1).unwrap();
+        let iso = Metadata {
+            params: [[0.; 4], [2.; 4], [1.; 4], [0.; 4], [0.; 4]],
+            headroom: [0., 2.],
+            apple: false,
+            use_base: false,
+            base_gamut: 0.,
+            alternate_gamut: 2.,
+            rec709: false,
+            base_managed: false,
+        };
+        for meta in [iso, crate::apple::metadata(4.)] {
+            for a in [0, 128, 255] {
+                r.load(&Pair::combine(image(a), image(255), meta)).unwrap();
+                let png = r.sdr_bitmap().unwrap();
+                let rgb = if a == 0 { 0 } else { 255 };
+                assert_eq!(png.pixels, [rgb, rgb, rgb, a]);
+                for ceiling in [0., 1.5] {
+                    let gain = Reconstruction {
+                        weight: 1.,
+                        white: 1.,
+                        ceiling,
+                    };
+                    let bmp = r
+                        .output_with_gain(None, ExportFormat::FloatTiff, Some(gain))
+                        .unwrap();
+                    let scale = if meta.apple { 1. } else { 203. / 80. };
+                    let light = scale * 4. * f32::from(a) / 255.;
+                    let expected = if ceiling > 0. {
+                        light.min(ceiling)
+                    } else {
+                        light
+                    };
+                    for &channel in bmp.pixels[..12].as_chunks::<4>().0 {
+                        let value = f32::from_le_bytes(channel);
+                        assert!(
+                            (value - expected).abs() < 0.003,
+                            "{meta:?} {a} {ceiling}: {value} vs {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn jpeg_reconstruction_uses_preview_or_explicit_percent() {
         use crate::gain::{Metadata, Pair};
         let pixel = || Image {
             width: 1,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![255; 4]),
         };
         let mut renderer = Renderer::new(1, 1).unwrap();
@@ -707,6 +1073,7 @@ mod tests {
             r.load(&Image {
                 width: 3,
                 height: 1,
+                has_alpha: true,
                 pixels: Pixels::Encoded16(pixels, crate::color::Color::cicp(9, transfer)),
             })
             .unwrap();
@@ -748,6 +1115,7 @@ mod tests {
         r.load(&Image {
             width: 8,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::ScRgb(nits.map(|n| [n / 80., n / 80., n / 80., 1.]).to_vec()),
         })
         .unwrap();
@@ -862,6 +1230,7 @@ mod tests {
         r.load(&Image {
             width: 4,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(row.concat()),
         })?;
         for &format in ExportFormat::choices(false) {
@@ -919,6 +1288,7 @@ mod tests {
         r.load(&Image {
             width: 2,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![255, 0, 0, 255, 0, 255, 0, 255]),
         })
         .unwrap();
@@ -973,6 +1343,7 @@ mod tests {
         r.load(&Image {
             width: 17_000,
             height: 64,
+            has_alpha: true,
             pixels: Pixels::Half([0x4000, 0x3c00, 0x3800, 0x3c00].repeat(17_000 * 64), 0.),
         })
         .unwrap();

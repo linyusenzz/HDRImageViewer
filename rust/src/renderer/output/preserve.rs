@@ -23,14 +23,23 @@ impl Renderer {
             .and_then(|t| t.gain.as_ref())
             .is_some_and(|g| !g.meta.apple && g.meta.headroom[0] < g.meta.headroom[1])
     }
+    #[cfg(test)]
     pub fn jpeg_crop(&self, area: [u32; 4]) -> WinResult<JpegCrop> {
+        let mut request = self.preserve_output(area)?;
+        request.submit(self, false)?;
+        while !request.advance(self, false)? {}
+        match request.finish() {
+            Output::Crop(crop) => Ok(crop),
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn preserve_output(&self, area: [u32; 4]) -> WinResult<Readback> {
         let source = self.source_texture()?;
         let gain = source.gain.as_ref().ok_or(E_INVALIDARG)?;
         let (w, h) = source.dimensions();
         let [x, y, width, height] = area;
-        if gain.meta.apple
-            || gain.meta.headroom[0].partial_cmp(&gain.meta.headroom[1])
-                != Some(std::cmp::Ordering::Less)
+        if !self.can_keep_gain()
             || x >= w
             || y >= h
             || width == 0
@@ -40,142 +49,108 @@ impl Renderer {
         {
             return Err(E_INVALIDARG.into());
         }
-        let (_, gain_width) = map_axis(x, width, w, gain.size.0);
-        let (_, gain_height) = map_axis(y, height, h, gain.size.1);
+        let (gx, gain_width) = map_axis(x, width, w, gain.size.0);
+        let (gy, gain_height) = map_axis(y, height, h, gain.size.1);
         if !ExportFormat::Preserve.supports_size(width, height)
             || !ExportFormat::Preserve.supports_size(gain_width, gain_height)
         {
             return Err(Error::new(E_INVALIDARG, tr!(InvalidSize)));
         }
-        let base_managed = gain.meta.base_managed;
-        let base = self.crop_source(&source.view, source.strips.as_deref(), (w, h), area)?;
-        let gain = self.crop_source(&gain.view, gain.strips.as_deref(), (w, h), area)?;
-        Ok(JpegCrop {
-            base,
-            gain,
-            base_managed,
-        })
+        self.raw_plane(
+            area,
+            Transfer::Base {
+                gain_area: [gx, gy, gain_width, gain_height],
+                base_managed: gain.meta.base_managed,
+            },
+            None,
+        )
     }
-    fn crop_source(
+
+    pub(super) fn raw_plane(
         &self,
+        area: [u32; 4],
+        transfer: Transfer,
+        targets: Option<Targets>,
+    ) -> WinResult<Readback> {
+        Readback::new(
+            self,
+            area,
+            ExportFormat::Jpeg,
+            (DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+            transfer,
+            targets,
+        )
+    }
+
+    pub(super) fn copy_plane(
+        &self,
+        staging: &ID3D11Texture2D,
         view: &ID3D11ShaderResourceView,
         strips: Option<&strips::Strips>,
-        base: (u32, u32),
         area: [u32; 4],
-    ) -> WinResult<Bitmap> {
-        let Some(strips) = strips else {
-            return self.plane_crop(view, base, area);
+    ) -> WinResult<()> {
+        // Copy each strip's non-overlapping core into its final position
+        // in the staging block. Copying between UNORM and SRGB views of
+        // the same RGBA8 family preserves the original JPEG codes.
+        let copy = |view: &ID3D11ShaderResourceView,
+                    [x, y, w, h]: [u32; 4],
+                    [dx, dy]: [u32; 2]|
+         -> WinResult<()> {
+            // SAFETY: both resources use this renderer's device. The caller
+            // has projected area into the bounds of this specific plane.
+            unsafe {
+                let input: ID3D11Texture2D = view.GetResource()?.cast()?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                input.GetDesc(&mut desc);
+                if !matches!(
+                    desc.Format,
+                    DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                ) || x + w > desc.Width
+                    || y + h > desc.Height
+                {
+                    return Err(E_INVALIDARG.into());
+                }
+                let rect = D3D11_BOX {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                    front: 0,
+                    back: 1,
+                };
+                self.context
+                    .CopySubresourceRegion(staging, 0, dx, dy, 0, &input, 0, Some(&rect));
+            }
+            Ok(())
         };
-        // Project once to the full plane before intersecting with the
-        // non-overlapping core of each strip. Never copy the filter halo.
-        let [w, h] = strips.size;
-        let (x, width) = map_axis(area[0], area[2], base.0, w);
-        let (y, height) = map_axis(area[1], area[3], base.1, h);
+        let Some(strips) = strips else {
+            return copy(view, area, [0, 0]);
+        };
         let axis = strips.axis;
-        let start = [x, y][axis];
-        let end = start + [width, height][axis];
-        let stride = width as usize * 4;
-        let length = stride * height as usize;
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(length)
-            .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
-        pixels.resize(length, 0);
+        let start = area[axis];
+        let end = start + area[axis + 2];
+        let mut copied = start;
         for (strip, plane) in &strips.parts {
             let lo = strip.start.max(start);
             let hi = strip.end.min(end);
             if hi <= lo {
                 continue;
             }
-            let mut rect = [x, y, width, height];
-            let mut size = strips.size;
-            size[axis] = strip.extent;
-            rect[axis] = lo - strip.origin;
-            rect[axis + 2] = hi - lo;
-            let part = self.plane_crop(plane, (size[0], size[1]), rect)?;
-            let offset = (lo - start) as usize * if axis == 0 { 4 } else { stride };
-            for (i, row) in part
-                .pixels
-                .chunks_exact(part.width as usize * 4)
-                .enumerate()
-            {
-                let target = offset + i * stride;
-                pixels[target..target + row.len()].copy_from_slice(row);
-            }
-        }
-        Ok(Bitmap {
-            format: ExportFormat::Jpeg,
-            width,
-            height,
-            pixels,
-        })
-    }
-
-    fn plane_crop(
-        &self,
-        view: &ID3D11ShaderResourceView,
-        base: (u32, u32),
-        area: [u32; 4],
-    ) -> WinResult<Bitmap> {
-        // SAFETY: these views refer to mip 0 of validated 2D JPEG textures.
-        // CopySubresourceRegion copies stored codes even on the sRGB view.
-        unsafe {
-            let input: ID3D11Texture2D = view.GetResource()?.cast()?;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            input.GetDesc(&mut desc);
-            if !matches!(
-                desc.Format,
-                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-            ) {
+            if lo != copied {
                 return Err(E_INVALIDARG.into());
             }
-            let (x, width) = map_axis(area[0], area[2], base.0, desc.Width);
-            let (y, height) = map_axis(area[1], area[3], base.1, desc.Height);
-            let rect = D3D11_BOX {
-                left: x,
-                top: y,
-                right: x + width,
-                bottom: y + height,
-                front: 0,
-                back: 1,
-            };
-            let target = D3D11_TEXTURE2D_DESC {
-                Width: width,
-                Height: height,
-                ArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: SAMPLE,
-                Format: desc.Format,
-                Usage: D3D11_USAGE_STAGING,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..Default::default()
-            };
-            let staging = created(|p| self.device.CreateTexture2D(&target, None, Some(p)))?;
-            let stride = width as usize * 4;
-            let mut pixels = Vec::new();
-            pixels
-                .try_reserve_exact(stride * height as usize)
-                .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
-            self.context
-                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &input, 0, Some(&rect));
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            for row in 0..height as usize {
-                let ptr = mapped
-                    .pData
-                    .cast::<u8>()
-                    .add(row * mapped.RowPitch as usize);
-                pixels.extend_from_slice(std::slice::from_raw_parts(ptr, stride));
-            }
-            self.context.Unmap(&staging, 0);
-            Ok(Bitmap {
-                format: ExportFormat::Jpeg,
-                width,
-                height,
-                pixels,
-            })
+            let mut rect = area;
+            rect[axis] = lo - strip.origin;
+            rect[axis + 2] = hi - lo;
+            let mut offset = [0, 0];
+            offset[axis] = lo - start;
+            copy(plane, rect, offset)?;
+            copied = hi;
         }
+        if copied != end {
+            return Err(E_INVALIDARG.into());
+        }
+        Ok(())
     }
 }
 
@@ -206,6 +181,7 @@ mod tests {
         let solid = |width: u32, height: u32, value: u8| Image {
             width,
             height,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![value; width as usize * height as usize * 4]),
         };
         let mut r = Renderer::new(32, 32).unwrap();

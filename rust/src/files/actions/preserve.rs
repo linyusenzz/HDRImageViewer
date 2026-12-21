@@ -8,8 +8,13 @@ pub(super) fn write(out: &mut impl Write, source: &Path, crop: JpegCrop) -> Resu
     // re-inject the source linear/custom ICC profile (which would trigger a
     // second color transform on reopen). The gain map is always raw.
     let base_profile: &[u8] = if crop.base_managed { &[] } else { &base_icc };
-    let base = encode_plane(crop.base, base_profile)?;
-    let gain = encode_plane(crop.gain, &map_icc)?;
+    let (base, gain) = std::thread::scope(|scope| {
+        let job = scope.spawn(|| encode_plane(crop.gain, &map_icc));
+        let base = encode_plane(crop.base, base_profile);
+        let gain = job.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        (base, gain)
+    });
+    let (base, gain) = (base?, gain?);
     crate::gain::pack_jpeg(out, &base, &gain, meta)
 }
 
@@ -26,9 +31,16 @@ fn encode_plane(mut plane: Bitmap, profile: &[u8]) -> Result<Vec<u8>, String> {
 
 // Keep only the source ICC APP2s. Never copy EXIF orientation or MPF offsets
 // from the source into the cropped, already oriented images.
-fn restore_icc(mut bytes: Vec<u8>, profile: &[u8]) -> Option<Vec<u8>> {
+fn restore_icc(bytes: Vec<u8>, profile: &[u8]) -> Option<Vec<u8>> {
     if !bytes.starts_with(&[255, 216]) {
         return None;
+    }
+    let mut output = Vec::new();
+    let mut keep = 2;
+    if !profile.is_empty() {
+        output.reserve_exact(bytes.len().checked_add(profile.len())?);
+        output.extend_from_slice(&bytes[..2]);
+        output.extend_from_slice(profile);
     }
     let mut start = 2;
     loop {
@@ -52,13 +64,20 @@ fn restore_icc(mut bytes: Vec<u8>, profile: &[u8]) -> Option<Vec<u8>> {
         let end = at + len;
         let payload = bytes.get(at + 2..end)?;
         if marker == 0xe2 && payload.starts_with(b"ICC_PROFILE\0") {
-            bytes.drain(start..end);
-        } else {
-            start = end
+            if output.is_empty() {
+                output.reserve_exact(bytes.len() - (end - start));
+                output.extend_from_slice(&bytes[..2]);
+            }
+            output.extend_from_slice(&bytes[keep..start]);
+            keep = end;
         }
+        start = end;
     }
-    bytes.splice(2..2, profile.iter().copied());
-    Some(bytes)
+    if output.is_empty() {
+        return Some(bytes);
+    }
+    output.extend_from_slice(&bytes[keep..]);
+    Some(output)
 }
 
 #[cfg(test)]
@@ -119,6 +138,20 @@ mod tests {
         let total = icc.len() as u32;
         icc[0..4].copy_from_slice(&total.to_be_bytes());
         icc
+    }
+
+    #[test]
+    fn repeated_icc_segments_are_removed_without_touching_other_markers() {
+        let icc = b"\xff\xe2\0\x13ICC_PROFILE\0\x01\x01old";
+        let soi = b"\xff\xd8";
+        let marker = b"\xff\xe0\0\x04ok";
+        let tail = b"\xff\xda\x01\x02";
+        let bytes = [soi.as_slice(), icc, marker, icc, tail].concat();
+        let result = restore_icc(bytes, &[]).unwrap();
+        assert_eq!(result, [soi.as_slice(), marker, tail].concat());
+        let ptr = result.as_ptr();
+        let unchanged = restore_icc(result, &[]).unwrap();
+        assert_eq!(unchanged.as_ptr(), ptr);
     }
 
     #[test]

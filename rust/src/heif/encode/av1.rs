@@ -47,6 +47,7 @@ const _: () = {
 
 crate::native::native_api! {
     Avif,"libavif-16.dll";
+    avifVersion()->*const c_char;
     avifImageCreate(u32,u32,u32,i32)->Handle;
     avifImageAllocatePlanes(Handle,u32)->i32;
     avifImageDestroy(Handle);
@@ -57,8 +58,53 @@ crate::native::native_api! {
     avifResultToString(i32)->*const c_char;
 }
 
+fn check_version(version: &str) -> Result<(), String> {
+    if version
+        .strip_prefix("1.4.")
+        .is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "libavif-16.dll · {} · ABI 1.4.x required, found {version:?}",
+            tr!(LoadFailed)
+        ))
+    }
+}
+
+impl Avif {
+    fn checked() -> Result<&'static Self, String> {
+        // The native loader retains the same DLL for the process lifetime.
+        // Check its layout before accessing either of the C struct prefixes.
+        let api = Self::get()?;
+        static ABI: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        ABI.get_or_init(|| {
+            // SAFETY: avifVersion returns a process-lifetime C string.
+            let version = unsafe { (api.avifVersion)() };
+            if version.is_null() {
+                return check_version("<null>");
+            }
+            check_version(&unsafe { CStr::from_ptr(version) }.to_string_lossy())
+        })
+        .clone()?;
+        Ok(api)
+    }
+}
+
+#[test]
+fn avif_struct_layout_requires_the_pinned_major_and_minor() {
+    Avif::checked().unwrap();
+    for version in ["1.4.0", "1.4.2", "1.4.12"] {
+        check_version(version).unwrap();
+    }
+    for version in ["2.4.2", "1.40.2", "1.5.0", "1.4.", "1.4.x", ""] {
+        let err = check_version(version).unwrap_err();
+        assert!(err.contains("1.4.x") && err.contains(version));
+    }
+}
+
 pub fn avif(out: &mut impl Write, image: Bitmap, transfer: u8) -> Result<(), String> {
-    let api = Avif::get()?;
+    let api = Avif::checked()?;
     // SAFETY: full range 10-bit YUV444. All planes remain owned by the
     // image. avifEncoderWrite returns a separate, caller-owned avifRWData.
     unsafe {

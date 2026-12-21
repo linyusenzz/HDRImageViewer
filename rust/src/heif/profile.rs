@@ -39,7 +39,7 @@ pub(super) fn resolve(
         if !has_icc {
             return None;
         }
-        let mut bytes = vec![0u8; size];
+        let mut bytes = Vec::<u8>::with_capacity(size);
         let status = unsafe {
             (api.heif_image_handle_get_raw_color_profile)(handle.0, bytes.as_mut_ptr().cast())
         };
@@ -47,6 +47,9 @@ pub(super) fn resolve(
             has_icc = false;
             return None;
         }
+        // SAFETY: the same immutable handle reported the size above. A
+        // successful profile copy initialized exactly this many bytes.
+        unsafe { bytes.set_len(size) };
         Some(color::icc_parts(&bytes))
     });
     Resolved {
@@ -236,10 +239,15 @@ mod tests {
         // to distinguish this from an untagged sRGB still.
         data[p] = 2;
         data[colr..colr + 4].copy_from_slice(b"colr");
-        let Pixels::Gain(pair) = load(Some(data), Request::Filmstrip) else {
+        let Pixels::Gain(pair) = load(Some(data.clone()), Request::Full(None)) else {
             panic!("unknown gamut skipped Apple detection")
         };
         assert!(pair.meta.apple);
         assert_eq!(pair.meta.base_gamut, 1.);
+        // Filmstrip needs the inferred gamut, never the auxiliary pixels.
+        assert!(
+            matches!(load(Some(data), Request::Filmstrip), Pixels::Heif(p)
+            if p.p3 && p.profile_gamut() == Some(pair.meta.base_gamut))
+        );
     }
 }

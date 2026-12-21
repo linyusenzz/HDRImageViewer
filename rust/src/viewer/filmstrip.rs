@@ -19,12 +19,34 @@ pub(super) struct Strip {
     scroll: ElementRef<ScrollView>,
     _observer: Option<ElementObservation>,
     metrics: ScrollViewMetrics,
+    filter: Rc<Cell<Option<Visible>>>,
+    latest: Rc<Cell<Option<ScrollViewMetrics>>>,
     previews: BTreeMap<usize, Option<Preview>>,
     cloud: BTreeMap<usize, bool>,
     job: Option<ComponentTask>,
     follow: bool,
     widths: Widths,
     settle: Option<ComponentTimer>,
+}
+
+// Moving within both edge tiles changes only the native scroll offset.
+// Keep the exact offset for wheel input and selection following.
+#[derive(Clone, Copy)]
+struct Visible {
+    metrics: ScrollViewMetrics,
+    min: f64,
+    max: f64,
+    follow: bool,
+}
+impl Visible {
+    fn contains(self, m: ScrollViewMetrics) -> bool {
+        let x = m.horizontal_offset;
+        self.metrics.viewport_width == m.viewport_width
+            && self.metrics.extent_width == m.extent_width
+            && (!self.follow || self.metrics.horizontal_offset == x)
+            && x >= self.min
+            && x < self.max
+    }
 }
 
 fn tile_tooltip(name: &str, has_load_error: bool, is_cloud: bool) -> String {
@@ -94,11 +116,22 @@ impl Strip {
     pub fn new(ctx: &ComponentContext<Viewer>) -> Self {
         let scroll = ElementRef::new();
         let sender = ctx.sender();
+        let filter: Rc<Cell<Option<Visible>>> = Rc::default();
+        let latest = Rc::default();
+        let visible = filter.clone();
+        let offset: Rc<Cell<Option<ScrollViewMetrics>>> = Rc::clone(&latest);
         let observer = scroll.observe_view(move |metrics| {
+            offset.set(Some(metrics));
+            if visible.get().is_some_and(|range| range.contains(metrics)) {
+                return;
+            }
+            visible.set(None);
             _ = sender.send(Message::Strip(Update::Metrics(metrics)));
         });
         Self {
             scroll,
+            filter,
+            latest,
             _observer: Some(observer),
             ..Self::default()
         }
@@ -113,7 +146,15 @@ impl Strip {
         self.settle = None;
         self.previews.clear();
         self.cloud.clear();
+        self.latest.take();
+        self.filter.take();
         self.metrics = ScrollViewMetrics::default();
+    }
+
+    pub fn estimate_width(&mut self, width: f64) {
+        if self.metrics.viewport_width <= 0. {
+            self.metrics.viewport_width = (width - 32.).max(1.);
+        }
     }
 
     pub fn select(&mut self, album: files::Album, preview: Option<Preview>, enabled: bool) {
@@ -124,6 +165,9 @@ impl Strip {
             self.widths.reset(album.paths.len());
         }
         self.album = album;
+        if let Some(m) = self.latest.get() {
+            self.metrics = m;
+        }
         if !enabled || self.album.paths.len() < 2 {
             self.hide();
             return;
@@ -220,7 +264,7 @@ impl Strip {
     pub fn wheel(&mut self, delta: i32) {
         self.follow = false;
         self.settle = None;
-        let m = self.metrics;
+        let m = self.latest.get().unwrap_or(self.metrics);
         let target = (m.horizontal_offset - f64::from(delta))
             .clamp(0., (m.extent_width - m.viewport_width).max(0.));
         let _ = self.scroll.request_scroll_to(target, 0., true, |_| {});
@@ -277,20 +321,26 @@ impl Strip {
         // Only one background batch at a time. Keep the first paint and
         // adjacent full-resolution uploads ahead of cold thumbnail decodes.
         self.job = Some(ctx.spawn_background(move |cancel| {
-            let start = Instant::now();
-            let mut batch = Vec::new();
-            for index in indices.into_iter().take(4) {
-                if cancel.is_cancelled() {
-                    break;
+            crate::decode::on_imaging_worker(move || {
+                let start = Instant::now();
+                let mut batch = Vec::new();
+                for index in indices.into_iter().take(4) {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let path = &paths[index];
+                    let cloud = !files::can_read_background(path);
+                    batch.push((
+                        index,
+                        Preview::load(path, skip_cloud, cloud, &|| cancel.is_cancelled()),
+                        cloud,
+                    ));
+                    if start.elapsed().as_millis() >= 25 {
+                        break;
+                    }
                 }
-                let path = &paths[index];
-                let cloud = !files::can_read_background(path);
-                batch.push((index, Preview::load(path, skip_cloud), cloud));
-                if start.elapsed().as_millis() >= 25 {
-                    break;
-                }
-            }
-            Message::Strip(Update::Ready(batch))
+                Message::Strip(Update::Ready(batch))
+            })
         }));
     }
 
@@ -302,86 +352,47 @@ impl Strip {
     ) -> View {
         let count = self.album.paths.len();
         let total = self.left(count);
-        let m = self.metrics;
+        let m = self.latest.get().unwrap_or(self.metrics);
         let x = m.horizontal_offset;
-        let first = self.at(x).saturating_sub(3);
-        let last = (self.at(x + m.viewport_width.max(1.)) + 4).min(count);
+        let w = m.viewport_width.max(1.);
+        let (a, b) = (self.at(x), self.at(x + w));
+        self.filter.set(Some(Visible {
+            metrics: m,
+            min: self.left(a).max(self.left(b) - w),
+            max: self.left(a + 1).min(if b + 1 == count {
+                f64::INFINITY
+            } else {
+                self.left(b + 1) - w
+            }),
+            follow: self.follow && self.on_screen(),
+        }));
+        let first = a.saturating_sub(3);
+        let last = (b + 4).min(count);
         let mut items = Vec::with_capacity(last - first + 2);
         items.push(keyed("before", Border::new().width(self.left(first))));
-        let badge_bg = if light {
-            Color::argb(235, 243, 243, 243)
-        } else {
-            Color::argb(235, 32, 32, 32)
-        };
-        let badge_border = if light {
-            Color::argb(30, 0, 0, 0)
-        } else {
-            Color::argb(40, 255, 255, 255)
-        };
+        let jump = ctx.callback(|path| Message::Strip(Update::Jump(path)));
         for index in first..last {
-            let path = &self.album.paths[index];
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let selected = index == self.album.index;
             let state = self.previews.get(&index);
             let preview = state.and_then(Option::as_ref);
             let is_cloud = self.cloud.get(&index).copied().unwrap_or(false);
-            let has_load_error = state.is_some() && preview.is_none() && !is_cloud;
-            let size = self.left(index + 1) - self.left(index);
-            let mut layers = vec![match preview {
-                Some(preview) => View::from(
-                    Image::new()
-                        .source_data(EncodedImage::new(preview.bmp.clone()))
-                        .stretch(Stretch::Uniform)
-                        .width(size - 18.)
-                        .height(46.)
-                        .automation_name(tr!(PreviewFile, name)),
-                ),
-                None => View::from(FontIcon::new().font_size(16.).opacity(0.65).glyph(
-                    if has_load_error {
-                        "\u{e783}"
-                    } else {
-                        "\u{eb9f}"
+            items.push(
+                component::<Thumbnail>(
+                    index,
+                    Tile {
+                        path: self.album.paths[index].clone(),
+                        count,
+                        index,
+                        light,
+                        selected: index == self.album.index,
+                        preview: preview.map(|p| Bitmap(p.bmp.clone())),
+                        is_cloud,
+                        has_load_error: state.is_some() && preview.is_none() && !is_cloud,
+                        size: self.left(index + 1) - self.left(index),
+                        jump: jump.clone(),
                     },
-                )),
-            }];
-            if is_cloud {
-                layers.push(
-                    Border::new()
-                        .horizontal_alignment(HorizontalAlignment::Right)
-                        .vertical_alignment(VerticalAlignment::Bottom)
-                        .margin(Thickness::new(0., 0., 4., 4.))
-                        .padding(3.)
-                        .corner_radius(10.)
-                        .background(badge_bg)
-                        .border_brush(badge_border)
-                        .border_thickness(1.)
-                        .is_hit_test_visible(false)
-                        .content(FontIcon::new().font_size(10.).glyph("\u{e753}"))
-                        .into(),
-                );
-            }
-            let (bg, border) = tile_colors(light, selected);
-            let target = path.clone();
-            let tile = Button::new()
-                .style(ButtonStyle::Subtle)
-                .width(size)
-                .height(64.)
-                .padding(0.)
-                .automation_id(format!("FilmstripItem{}", index + 1))
-                .automation_name(format!("{} / {count}  {name}", index + 1))
-                .on_click(ctx.callback(move |()| Message::Strip(Update::Jump(target.clone()))))
-                .content(
-                    Border::new()
-                        .width(size - 8.)
-                        .height(56.)
-                        .corner_radius(7.)
-                        .background(bg)
-                        .border_thickness(if selected { 2. } else { 1. })
-                        .border_brush(border)
-                        .content(Grid::new().children(layers)),
                 )
-                .tooltip(tile_tooltip(&name, has_load_error, is_cloud));
-            items.push(keyed(index, tile));
+                .keyed(),
+            );
         }
         items.push(keyed(
             "after",
@@ -409,9 +420,145 @@ impl Strip {
     }
 }
 
+#[derive(Clone)]
+struct Bitmap(Arc<[u8]>);
+impl PartialEq for Bitmap {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Tile {
+    path: PathBuf,
+    count: usize,
+    index: usize,
+    light: bool,
+    selected: bool,
+    preview: Option<Bitmap>,
+    is_cloud: bool,
+    has_load_error: bool,
+    size: f64,
+    jump: Callback<PathBuf>,
+}
+
+struct Thumbnail;
+impl Component for Thumbnail {
+    type Input = Tile;
+    type Message = ();
+    fn create(_: &Self::Input, _: &ComponentContext<Self>) -> Self {
+        Self
+    }
+    fn view(&self, input: &Tile, _: &mut ViewContext<Self>) -> View {
+        let Tile {
+            ref path,
+            count,
+            index,
+            light,
+            selected,
+            ref preview,
+            is_cloud,
+            has_load_error,
+            size,
+            ..
+        } = *input;
+        let badge_bg = if light {
+            Color::argb(235, 243, 243, 243)
+        } else {
+            Color::argb(235, 32, 32, 32)
+        };
+        let badge_border = if light {
+            Color::argb(30, 0, 0, 0)
+        } else {
+            Color::argb(40, 255, 255, 255)
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut layers = vec![match preview {
+            Some(preview) => View::from(
+                Image::new()
+                    .source_data(EncodedImage::new(preview.0.clone()))
+                    .stretch(Stretch::Uniform)
+                    .width(size - 18.)
+                    .height(46.)
+                    .automation_name(tr!(PreviewFile, name)),
+            ),
+            None => View::from(FontIcon::new().font_size(16.).opacity(0.65).glyph(
+                if has_load_error {
+                    "\u{e783}"
+                } else {
+                    "\u{eb9f}"
+                },
+            )),
+        }];
+        if is_cloud {
+            layers.push(
+                Border::new()
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .margin(Thickness::new(0., 0., 4., 4.))
+                    .padding(3.)
+                    .corner_radius(10.)
+                    .background(badge_bg)
+                    .border_brush(badge_border)
+                    .border_thickness(1.)
+                    .is_hit_test_visible(false)
+                    .content(FontIcon::new().font_size(10.).glyph("\u{e753}"))
+                    .into(),
+            );
+        }
+        let (bg, border) = tile_colors(light, selected);
+        let target = path.clone();
+        let jump = input.jump.clone();
+        Button::new()
+            .style(ButtonStyle::Subtle)
+            .width(size)
+            .height(64.)
+            .padding(0.)
+            .automation_id(format!("FilmstripItem{}", index + 1))
+            .automation_name(format!("{} / {count}  {name}", index + 1))
+            .on_click(move || jump.call(target.clone()))
+            .content(
+                Border::new()
+                    .width(size - 8.)
+                    .height(56.)
+                    .corner_radius(7.)
+                    .background(bg)
+                    .border_thickness(if selected { 2. } else { 1. })
+                    .border_brush(border)
+                    .content(Grid::new().children(layers)),
+            )
+            .tooltip(tile_tooltip(&name, has_load_error, is_cloud))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scroll_filter_preserves_edges_follow_and_resize() {
+        let mut metrics = ScrollViewMetrics {
+            horizontal_offset: 120.,
+            viewport_width: 800.,
+            extent_width: 5000.,
+            ..Default::default()
+        };
+        let mut visible = Visible {
+            metrics,
+            min: 100.,
+            max: 160.,
+            follow: false,
+        };
+        metrics.horizontal_offset = 160.;
+        assert!(!visible.contains(metrics));
+        metrics.horizontal_offset = 100.;
+        assert!(visible.contains(metrics));
+        visible.follow = true;
+        assert!(!visible.contains(metrics));
+        visible.follow = false;
+        metrics.viewport_width += 1.;
+        assert!(!visible.contains(metrics));
+    }
+
     #[test]
     fn offsets_survive_eviction_and_end_jump() {
         let mut strip = Strip::default();

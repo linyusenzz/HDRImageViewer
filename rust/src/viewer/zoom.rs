@@ -132,7 +132,6 @@ pub(super) struct Motion {
     path: Transition,
     first_presentation: Instant,
     displayed: f32,
-    tick: ComponentTimer,
 }
 
 impl Viewer {
@@ -153,17 +152,10 @@ impl Viewer {
         ) / scales.0
     }
 
-    pub(super) fn animations_enabled(&mut self) -> bool {
-        if self.motion_settings.is_none() {
-            self.motion_settings = windows::UI::ViewManagement::UISettings::new().ok();
-        }
-        self.animations_enabled_cached()
-    }
-
-    pub(super) fn animations_enabled_cached(&self) -> bool {
-        self.motion_settings
-            .as_ref()
-            .is_none_or(|settings| settings.AnimationsEnabled().unwrap_or(false))
+    pub(super) fn system_animations() -> bool {
+        windows::UI::ViewManagement::UISettings::new()
+            .and_then(|settings| settings.AnimationsEnabled())
+            .unwrap_or(true)
     }
 
     pub(super) fn finish_zoom(&mut self) {
@@ -181,12 +173,12 @@ impl Viewer {
         }
     }
 
-    pub(super) fn zoom_frame(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
+    pub(super) fn zoom_frame(&mut self) -> Result<(), String> {
         let Some(mut motion) = self.zoom_motion.take() else {
             return Ok(());
         };
-        let now = Instant::now();
-        let frame = if self.animations_enabled() && self.page == Page::Image {
+        let now = self.frame_now();
+        let frame = if self.animations_enabled && self.page == Page::Image {
             motion.path.sample(now.max(motion.first_presentation))
         } else {
             motion.path.to
@@ -196,7 +188,6 @@ impl Viewer {
         }
         if frame != motion.path.to {
             motion.displayed = frame.scale;
-            motion.tick = ctx.set_timeout(FRAME_DELAY, Message::ZoomFrame);
             self.zoom_motion = Some(motion);
         }
         self.draw()
@@ -204,12 +195,12 @@ impl Viewer {
 
     fn set_zoom_target(
         &mut self,
-        ctx: Option<&ComponentContext<Self>>,
+        animate: bool,
         next: Zoom,
         anchor: (f32, f32),
     ) -> Result<(), String> {
         let scales = self.scales();
-        let now = Instant::now();
+        let now = self.frame_now();
         let Some(renderer) = &self.renderer else {
             return Ok(());
         };
@@ -228,7 +219,7 @@ impl Viewer {
             },
             Zoom::Pixels(_) | Zoom::Relative(_) => from.anchored(scale, anchor),
         };
-        if ctx.is_some() && self.zoom_motion.as_ref().is_some_and(|m| m.path.to == to) {
+        if animate && self.zoom_motion.as_ref().is_some_and(|m| m.path.to == to) {
             self.magnification = next;
             return Ok(());
         }
@@ -237,11 +228,7 @@ impl Viewer {
         let immediate = renderer.has_fit_frame() || self.loading || self.live.active();
         self.magnification = next;
         self.error = None;
-        if let Some(ctx) = ctx
-            && from != to
-            && !immediate
-            && self.animations_enabled()
-        {
+        if animate && from != to && !immediate && self.animations_enabled {
             if let Some(motion) = &mut self.zoom_motion {
                 // Never postpone the pending frame during a burst of wheel input.
                 // Coalesce any inputs that arrived before the first
@@ -263,7 +250,6 @@ impl Viewer {
                 path,
                 first_presentation,
                 displayed: first.scale,
-                tick: ctx.set_timeout(FRAME_DELAY, Message::ZoomFrame),
             });
             return self.draw();
         }
@@ -276,14 +262,10 @@ impl Viewer {
         if self.current.is_none() {
             return Ok(());
         }
-        self.set_zoom_target(None, Zoom::Pixels(value), (0., 0.))
+        self.set_zoom_target(false, Zoom::Pixels(value), (0., 0.))
     }
 
-    pub(super) fn change_zoom(
-        &mut self,
-        ctx: &ComponentContext<Self>,
-        action: Action,
-    ) -> Result<(), String> {
+    pub(super) fn change_zoom(&mut self, action: Action) -> Result<(), String> {
         if self.current.is_none() {
             return Ok(());
         }
@@ -296,15 +278,10 @@ impl Viewer {
         if matches!(action, Action::Zoom(_)) && next == self.magnification {
             return Ok(());
         }
-        self.set_zoom_target(Some(ctx), next, (0., 0.))
+        self.set_zoom_target(true, next, (0., 0.))
     }
 
-    pub(super) fn wheel_zoom(
-        &mut self,
-        ctx: &ComponentContext<Self>,
-        delta: i32,
-        point: (f64, f64),
-    ) -> Result<(), String> {
+    pub(super) fn wheel_zoom(&mut self, delta: i32, point: (f64, f64)) -> Result<(), String> {
         let before = self.magnification.scale(self.scales());
         let next = self
             .magnification
@@ -316,7 +293,7 @@ impl Viewer {
             (point.0 / self.viewport.0) as f32 - 0.5,
             (point.1 / self.viewport.1) as f32 - 0.5,
         );
-        self.set_zoom_target(Some(ctx), next, anchor)
+        self.set_zoom_target(true, next, anchor)
     }
 
     pub(super) fn zoom_around(
@@ -589,6 +566,7 @@ mod tests {
         r.load(&crate::decode::Image {
             width: 400,
             height: 100,
+            has_alpha: true,
             pixels: crate::decode::Pixels::Rgba8(vec![255; 400 * 100 * 4]),
         })
         .unwrap();

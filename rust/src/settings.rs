@@ -21,6 +21,9 @@ impl Default for Loading {
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 // Numeric order is shared with ViewModeParams in GainMap.hlsl.
@@ -192,7 +195,7 @@ impl Preferences {
         }
         result
     }
-    pub fn save(self) -> io::Result<()> {
+    fn save(self) -> io::Result<()> {
         let path = Self::path().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         self.write(&path)
     }
@@ -231,9 +234,113 @@ impl Preferences {
     }
 }
 
+struct Save {
+    prefs: Preferences,
+    failed: Box<dyn FnOnce(&io::Error) + Send>,
+}
+
+// A single writer owns the temporary file. Dropping the sender interrupts
+// the debounce wait and drains the newest snapshot before restart or exit.
+#[derive(Default)]
+pub struct Writer {
+    worker: Option<(mpsc::Sender<Save>, thread::JoinHandle<io::Result<()>>)>,
+    latest: Option<Preferences>,
+}
+
+impl Writer {
+    pub fn save(
+        &mut self,
+        prefs: Preferences,
+        failed: impl FnOnce(&io::Error) + Send + 'static,
+    ) -> io::Result<()> {
+        if self.worker.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let task = thread::Builder::new()
+                .name("settings".into())
+                .spawn(move || write_changes(rx, Preferences::save))?;
+            self.worker = Some((tx, task));
+        }
+        let (tx, _) = self.worker.as_ref().unwrap();
+        tx.send(Save {
+            prefs,
+            failed: Box::new(failed),
+        })
+        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        self.latest = Some(prefs);
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        // Retry the last snapshot if a previous restart failed to save it.
+        if self.worker.is_none()
+            && let Some(prefs) = self.latest
+        {
+            self.save(prefs, |_| {})?;
+        }
+        if let Some((tx, task)) = self.worker.take() {
+            drop(tx);
+            task.join()
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))??;
+            self.latest = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        _ = self.flush();
+    }
+}
+
+fn write_changes(
+    rx: mpsc::Receiver<Save>,
+    mut write: impl FnMut(Preferences) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut result = Ok(());
+    while let Ok(mut change) = rx.recv() {
+        while let Ok(next) = rx.recv_timeout(Duration::from_millis(120)) {
+            change = next;
+        }
+        result = write(change.prefs);
+        if let Err(error) = &result {
+            (change.failed)(error);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shutdown_drains_the_latest_settings_and_reports_write_errors() {
+        let (tx, rx) = mpsc::channel();
+        let (errors, failures) = mpsc::channel();
+        for mode in Mode::ALL {
+            let errors = errors.clone();
+            tx.send(Save {
+                prefs: Preferences {
+                    mode,
+                    ..Default::default()
+                },
+                failed: Box::new(move |e| errors.send(e.kind()).unwrap()),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let mut written = Vec::new();
+        let result = write_changes(rx, |p| {
+            written.push(p.mode);
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(written, [Mode::Gain]);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            failures.try_recv().unwrap(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
     #[test]
     fn manual_headroom_is_relative_to_display_white() {
         let mut controls = Controls::default();

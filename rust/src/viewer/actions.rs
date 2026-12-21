@@ -2,10 +2,12 @@ mod export;
 use super::*;
 use crate::{
     files::actions as file,
-    renderer::output::{Codec, ExportFormat, GainCodec},
+    renderer::output::{Codec, ExportFormat, GainCodec, Output, Readback, Reconstruction},
 };
 use std::time::Duration;
 use windows::Storage::Streams::InMemoryRandomAccessStream;
+
+const READBACK_INTERVAL: Duration = Duration::from_millis(4);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
@@ -34,7 +36,9 @@ pub enum Update {
         Result<Option<file::Destination>, String>,
     ),
     Copied(file::ClipboardWrite, Result<file::CopyData, String>),
+    PollCopy(Key, file::ClipboardWrite),
     RetryCopy(file::ClipboardWrite, file::CopyData, Option<PathBuf>),
+    Revealed(Result<(), String>),
     Deleted(Key, Result<(), String>),
     Prepare(Key, Option<[u32; 4]>, file::Destination),
     CancelExport,
@@ -51,6 +55,7 @@ pub(super) struct FileActions {
     closing: Option<ComponentTimer>,
     busy: bool,
     progress: Option<export::Progress>,
+    readback: Option<Box<Readback>>,
     stream: Option<InMemoryRandomAccessStream>,
     copy_retry: Option<ComponentTimer>,
     pub notice: Option<String>,
@@ -687,10 +692,7 @@ impl Viewer {
                 } else if visible {
                     _ = self.canvas.request_focus();
                 }
-                self.controls
-                    .prefs
-                    .save()
-                    .map_err(|e| format!("{} · {e}", tr!(SettingsFailed)))?;
+                self.save_preferences(ctx, self.controls.prefs)?;
             }
             Command::Path => {
                 let write = self.file_actions.begin_copy();
@@ -699,32 +701,91 @@ impl Viewer {
                 self.file_actions
                     .publish(ctx, write, copy, Some(key.path))?;
             }
-            Command::Reveal => file::reveal(&key.path)
-                .map_err(|e| format!("{} · {e}", tr!(ContextMenuShowInExplorer)))?,
+            Command::Reveal => {
+                let done = ctx.completion();
+                std::thread::Builder::new()
+                    .name("reveal".into())
+                    .spawn(move || {
+                        let result = file::reveal(&key.path).map_err(|e| e.to_string());
+                        _ = done.complete(Message::File(Update::Revealed(result)));
+                    })
+                    .map_err(|e| format!("{} · {e}", tr!(ContextMenuShowInExplorer)))?;
+            }
             Command::Copy => {
                 let write = self.file_actions.begin_copy();
-                // Ordinary SDR photos convert to an oriented sRGB PNG on the
-                // worker. HDR and native codecs use the full GPU source.
-                let wic = !self.hdr && self.kind.common_wic();
-                let bitmap = if wic {
-                    None
-                } else {
-                    let renderer = self
-                        .renderer
-                        .as_ref()
-                        .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
-                    Some(renderer.sdr_bitmap().map_err(|e| e.to_string())?)
-                };
-                self.file_actions.busy = true;
-                ctx.spawn_background(move |_| {
-                    Message::File(Update::Copied(
-                        write,
-                        file::image_package(&key, bitmap)
-                            .map_err(|e| tr!(StatusCopyImageFailedFormat, key.path.display(), e)),
-                    ))
-                });
+                self.copy_image(ctx, key, write)?;
             }
         }
+        Ok(())
+    }
+
+    fn readback(
+        &mut self,
+        area: Option<[u32; 4]>,
+        format: ExportFormat,
+        gain: Option<Reconstruction>,
+    ) -> Result<Option<Output>, String> {
+        let pending = self.file_actions.readback.take();
+        let renderer = self
+            .renderer
+            .as_ref()
+            .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
+        let mut request = if let Some(request) = pending {
+            request
+        } else {
+            Box::new(
+                renderer
+                    .submit_output(area, format, gain)
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        if request.poll(renderer).map_err(|e| e.to_string())? {
+            Ok(Some(request.finish()))
+        } else {
+            self.file_actions.readback = Some(request);
+            Ok(None)
+        }
+    }
+
+    fn copy_image(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        key: Key,
+        write: file::ClipboardWrite,
+    ) -> Result<(), String> {
+        self.file_actions.copy_retry = None;
+        self.file_actions.busy = false;
+        if self.current.as_ref() != Some(&key) {
+            self.file_actions.readback = None;
+            return Ok(());
+        }
+        // Ordinary SDR photos convert to an oriented sRGB PNG on the
+        // worker. HDR and native codecs use the full GPU source.
+        let bitmap = if self.file_actions.readback.is_none() && !self.hdr && self.kind.common_wic()
+        {
+            None
+        } else {
+            match self.readback(None, ExportFormat::Png, None)? {
+                Some(Output::Rendered(image)) => Some(image),
+                Some(Output::Crop(_)) => unreachable!(),
+                None => {
+                    self.file_actions.busy = true;
+                    self.file_actions.copy_retry = Some(ctx.set_timeout(
+                        READBACK_INTERVAL,
+                        Message::File(Update::PollCopy(key, write)),
+                    ));
+                    return Ok(());
+                }
+            }
+        };
+        self.file_actions.busy = true;
+        ctx.spawn_background(move |_| {
+            Message::File(Update::Copied(
+                write,
+                file::image_package(&key, bitmap)
+                    .map_err(|e| tr!(StatusCopyImageFailedFormat, key.path.display(), e)),
+            ))
+        });
         Ok(())
     }
 
@@ -834,6 +895,10 @@ impl Viewer {
                 self.start_export(ctx, key, rect, dest);
             }
             Update::Prepare(key, rect, dest) => self.prepare_export(ctx, key, rect, dest)?,
+            Update::PollCopy(key, write) => self.copy_image(ctx, key, write)?,
+            Update::Revealed(result) => {
+                result.map_err(|e| format!("{} · {e}", tr!(ContextMenuShowInExplorer)))?;
+            }
             Update::CancelExport => {
                 if let Some(progress) = self.file_actions.progress.as_mut() {
                     progress.cancel(false);

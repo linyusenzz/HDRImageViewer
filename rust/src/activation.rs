@@ -11,6 +11,7 @@ use std::{
     },
     path::{Path, PathBuf},
     rc::Rc,
+    sync::OnceLock,
 };
 use windows::{
     Storage::{IStorageItem, StorageFile},
@@ -165,13 +166,16 @@ pub fn activated_files() -> Vec<PathBuf> {
     read_activated_files().unwrap_or_default()
 }
 
-fn marker() -> HSTRING {
-    let mut hash = DefaultHasher::new();
-    std::env::current_exe().ok().hash(&mut hash);
-    crate::settings::Preferences::path()
-        .and_then(|p| std::path::absolute(p).ok())
-        .hash(&mut hash);
-    HSTRING::from(format!("HDRImageViewer.Rust.{:016x}", hash.finish()))
+fn marker() -> &'static HSTRING {
+    static MARKER: OnceLock<HSTRING> = OnceLock::new();
+    MARKER.get_or_init(|| {
+        let mut hash = DefaultHasher::new();
+        std::env::current_exe().ok().hash(&mut hash);
+        crate::settings::Preferences::path()
+            .and_then(|p| std::path::absolute(p).ok())
+            .hash(&mut hash);
+        HSTRING::from(format!("HDRImageViewer.Rust.{:016x}", hash.finish()))
+    })
 }
 
 // Serialize simultaneous cold starts only until the HWND is published.
@@ -234,12 +238,12 @@ pub fn start(paths: &[PathBuf], new_window: bool) -> Option<Startup> {
 
 pub fn publish(hwnd: HWND) {
     unsafe {
-        let _ = SetPropW(hwnd, &marker(), Some(HANDLE(1usize as _)));
+        let _ = SetPropW(hwnd, marker(), Some(HANDLE(1usize as _)));
     }
 }
 
 pub fn unpublish(hwnd: HWND) -> bool {
-    unsafe { RemovePropW(hwnd, &marker()).is_ok() }
+    unsafe { RemovePropW(hwnd, marker()).is_ok() }
 }
 
 fn primary() -> Option<(HWND, u32)> {
@@ -249,7 +253,7 @@ fn primary() -> Option<(HWND, u32)> {
     unsafe {
         while let Ok(hwnd) = FindWindowExW(None, previous, PCWSTR::null(), PCWSTR::null()) {
             previous = Some(hwnd);
-            if GetPropW(hwnd, &key).0 as usize != 1 {
+            if GetPropW(hwnd, key).0 as usize != 1 {
                 continue;
             }
             let mut pid = 0;

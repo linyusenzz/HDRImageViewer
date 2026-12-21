@@ -185,7 +185,41 @@ impl Texture {
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) struct StatusKey {
+    controls: super::Controls,
+    size: (u32, u32),
+    layout: Option<[f32; 4]>,
+    video: Option<&'static str>,
+    scrgb: bool,
+    hdr_available: bool,
+    cached: bool,
+    heat: Option<bool>,
+    split: bool,
+}
+
 impl Renderer {
+    pub(crate) fn status_key(&self, zoom: f32) -> StatusKey {
+        let mut layout = self.image_layout(zoom);
+        if self.controls.headroom != crate::settings::Headroom::Abl
+            && let Some(rect) = &mut layout
+        {
+            // Pan only affects metering when ABL uses the visible luma.
+            rect[2..].fill(0.);
+        }
+        StatusKey {
+            controls: self.controls,
+            size: self.size,
+            layout,
+            video: self.video_surface(),
+            scrgb: self.scrgb_supported,
+            hdr_available: self.hdr_available,
+            cached: self.has_fit_frame(),
+            heat: self.heatmap.then(|| self.heatmap_unavailable()),
+            split: self.split.is_some(),
+        }
+    }
+
     pub fn still(&self) -> Option<&Texture> {
         self.texture.as_ref()
     }
@@ -356,6 +390,7 @@ mod tests {
             .prepare(&Image {
                 width: 2,
                 height: 2,
+                has_alpha: true,
                 pixels: Pixels::Rgba8(vec![128; 16]),
             })
             .unwrap();
@@ -380,6 +415,7 @@ mod tests {
             .prepare(&Image {
                 width: 2,
                 height: 2,
+                has_alpha: true,
                 pixels: Pixels::Encoded16(vec![32768; 16], Color::cicp(9, 16)),
             })
             .unwrap();
@@ -407,6 +443,7 @@ mod tests {
         let pixel = Image {
             width: 2,
             height: 2,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![200; 16]),
         };
         let meta = Metadata {
@@ -424,6 +461,7 @@ mod tests {
             Image {
                 width: 2,
                 height: 2,
+                has_alpha: true,
                 pixels: Pixels::Rgba8(vec![255; 16]),
             },
             meta,

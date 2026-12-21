@@ -263,7 +263,12 @@ impl Crop {
         self.awaiting_layout = false;
     }
 
-    pub fn overlay(&self, ctx: &ViewContext<Viewer>, view: (f64, f64)) -> View {
+    pub fn overlay(
+        &self,
+        ctx: &ViewContext<Viewer>,
+        view: (f64, f64),
+        moves: &Rc<gesture::Moves>,
+    ) -> View {
         let (w, h) = view;
         let Frame { x, y, w: cw, h: ch } = self.frame.arranged(self.scale).clipped(view);
         let white = Color::argb(245, 255, 255, 255);
@@ -277,6 +282,7 @@ impl Crop {
                 .height(height.max(0.))
         };
         let draggable = |border: Border, edges, id: &'static str, label: &'static str| {
+            let moves = moves.clone();
             let sender = ctx.sender();
             border
                 .automation_id(id)
@@ -290,8 +296,11 @@ impl Crop {
                     })
                 }))
                 .on_pointer_moved(move |p: PointerEventInfo| {
-                    if p.is_left_button_pressed {
-                        _ = sender.send(Message::Crop(Update::Move((p.window_x, p.window_y))));
+                    if p.is_left_button_pressed
+                        && moves.crop.replace(Some((p.window_x, p.window_y))).is_none()
+                        && !moves.observing.get()
+                    {
+                        _ = sender.send(Message::RequestFrame);
                     }
                 })
                 .on_pointer_released(ctx.callback(|_: PointerEventInfo| Message::Crop(Update::End)))
@@ -510,16 +519,30 @@ impl Viewer {
     pub(super) fn toggle_crop(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
         self.finish_zoom();
         self.contacts = Default::default();
+        self.moves.crop.take();
         if self.crop.take().is_none() {
             let Some(source) = self.renderer.as_ref().and_then(Renderer::image_size) else {
                 return Ok(());
             };
             let resize = !self.chrome.wide() || !self.inspector_visible() || self.strip_visible();
-            self.crop = Some(Crop::new(source, resize));
+            let mut crop = Crop::new(source, resize);
+            if resize
+                && let Some(layout) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.image_layout(self.zoom()))
+            {
+                // Seed the overlay without presenting at the old canvas size.
+                crop.present(layout, self.viewport, self.viewport_scale);
+            }
+            self.crop = Some(crop);
             self.strip.stop();
         }
         _ = self.canvas.request_focus();
         self.load_strip(ctx);
+        if self.crop.as_ref().is_some_and(|c| c.awaiting_layout) {
+            return Ok(());
+        }
         self.draw()
     }
 }
@@ -527,6 +550,41 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_flyout_sync_only_runs_on_mount_and_remount() {
+        let mut viewer = Viewer::default();
+        let key = Key::read(std::env::current_exe().unwrap()).unwrap();
+        let calls = Cell::new(0);
+        let schedule = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        viewer.sync_canvas_menu(true, schedule);
+        viewer.current = Some(key.clone());
+        viewer.sync_canvas_menu(false, schedule);
+        assert_eq!(calls.get(), 0);
+        viewer.sync_canvas_menu(true, schedule);
+        viewer.current.as_mut().unwrap().path = "second.jpg".into();
+        viewer.sync_canvas_menu(true, schedule);
+        assert_eq!(calls.get(), 1);
+        viewer.crop = Some(Crop::new((640, 320), false));
+        viewer.sync_canvas_menu(true, schedule);
+        viewer.crop = None;
+        viewer.sync_canvas_menu(true, schedule);
+        assert_eq!(calls.get(), 2);
+        viewer.page = Page::Settings;
+        viewer.sync_canvas_menu(true, schedule);
+        viewer.page = Page::Image;
+        viewer.sync_canvas_menu(true, schedule);
+        assert_eq!(calls.get(), 3);
+        viewer.current = None;
+        viewer.sync_canvas_menu(true, schedule);
+        viewer.current = Some(key);
+        viewer.sync_canvas_menu(true, schedule);
+        assert_eq!(calls.get(), 4);
+    }
+
     #[test]
     fn crop_navigation_projects_the_frame_and_discards_an_old_drag() {
         let mut c = Crop::new((640, 320), false);

@@ -4,6 +4,7 @@ pub mod index;
 pub use exif::summary as exif;
 pub use index::{Album, Catalog, retry_direction};
 use std::ffi::OsString;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
@@ -101,13 +102,87 @@ fn pick_image(owner: HWND) -> windows::core::Result<Vec<PathBuf>> {
 }
 
 pub fn selection(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut seen = std::collections::HashSet::new();
+    unique_paths(paths, &mut std::collections::HashSet::new()).collect()
+}
+
+pub(crate) fn unique_paths(
+    paths: impl IntoIterator<Item = PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+) -> impl Iterator<Item = PathBuf> {
     paths
         .into_iter()
         .filter(|path| supported(path))
         .map(|path| std::path::absolute(&path).unwrap_or(path))
-        .filter(|path| seen.insert(path.as_os_str().to_string_lossy().to_lowercase()))
-        .collect()
+        .filter(move |path| seen.insert(path.as_os_str().to_string_lossy().to_lowercase()))
+}
+
+// BufReader::seek discards all buffered data, even for the next atom's
+// header. Track the logical cursor so nearby absolute seeks can reuse it.
+pub(crate) struct MetadataReader<'a> {
+    reader: BufReader<std::fs::File>,
+    position: u64,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> MetadataReader<'a> {
+    /// The file must be freshly opened, at byte zero.
+    pub fn new(file: std::fs::File, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            reader: BufReader::with_capacity(16 * 1024, file),
+            position: 0,
+            cancelled,
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if (self.cancelled)() {
+            return Err(io::Error::other(tr!(LoadingCancelled)));
+        }
+        Ok(())
+    }
+}
+
+impl Read for MetadataReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        let count = self.reader.read(buf)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl BufRead for MetadataReader<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.check()?;
+        self.reader.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.reader.consume(amount);
+        self.position += amount as u64;
+    }
+}
+
+impl Seek for MetadataReader<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.check()?;
+        let offset = match from {
+            SeekFrom::Start(target) => {
+                i64::try_from(i128::from(target) - i128::from(self.position)).ok()
+            }
+            SeekFrom::Current(delta) => Some(delta),
+            SeekFrom::End(_) => None,
+        };
+        if let Some(delta) = offset
+            && let Some(target) = self.position.checked_add_signed(delta)
+        {
+            self.reader.seek_relative(delta)?;
+            self.position = target;
+        } else {
+            self.position = self.reader.seek(from)?;
+        }
+        Ok(self.position)
+    }
 }
 
 // Reactor drops expose only the item's name and path. Match the release's
@@ -141,6 +216,38 @@ pub fn can_read_background(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_seeks_reuse_the_buffer_and_respect_cancellation() -> io::Result<()> {
+        let data = (0..65536).map(|v| (v % 251) as u8).collect::<Vec<_>>();
+        let path = std::env::temp_dir().join(format!("hdr-metadata-{}.bin", std::process::id()));
+        std::fs::write(&path, &data)?;
+        let cancelled = std::cell::Cell::new(false);
+        let check = || cancelled.get();
+        let mut reader = MetadataReader::new(std::fs::File::open(&path)?, &check);
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes)?;
+        let buffered_end = reader.reader.get_mut().stream_position()?;
+        assert_eq!(buffered_end, 16 * 1024);
+        for start in [12, 4096, 2, 0] {
+            reader.seek(SeekFrom::Start(start as u64))?;
+            reader.read_exact(&mut bytes)?;
+            assert_eq!(bytes, data[start..start + 8]);
+            assert_eq!(reader.reader.get_mut().stream_position()?, buffered_end);
+        }
+        reader.seek(SeekFrom::Start(32768))?;
+        assert_eq!(reader.fill_buf()?[0], data[32768]);
+        reader.consume(12);
+        assert_eq!(reader.stream_position()?, 32780);
+        assert_eq!(reader.seek(SeekFrom::Current(-2))?, 32778);
+        reader.read_exact(&mut bytes)?;
+        assert_eq!(bytes, data[32778..32786]);
+        cancelled.set(true);
+        assert!(reader.read_exact(&mut bytes).is_err());
+        assert!(reader.seek(SeekFrom::Start(0)).is_err());
+        drop(reader);
+        std::fs::remove_file(path)
+    }
 
     #[test]
     #[ignore = "requires HDR_VIEWER_INTEGRATION"]

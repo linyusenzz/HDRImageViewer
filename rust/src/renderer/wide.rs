@@ -16,14 +16,19 @@ pub(super) struct Wide {
 }
 
 struct Shaders {
-    compute: Option<ID3D11ComputeShader>,
+    compute: Option<Compute>,
     pixel: OnceCell<Option<ID3D11PixelShader>>,
     display: ID3D11PixelShader,
 }
 
+struct Compute {
+    group: ID3D11ComputeShader,
+    direct: OnceCell<Option<ID3D11ComputeShader>>,
+}
+
 #[derive(Clone, Copy)]
 enum Reduction<'a> {
-    Compute(&'a ID3D11ComputeShader),
+    Compute(&'a Compute),
     Pixel(&'a ID3D11PixelShader),
 }
 
@@ -93,6 +98,10 @@ fn edge(position: u32, src: u32, dst: u32) -> u32 {
 }
 
 impl Wide {
+    pub(super) fn cached_bytes(&self) -> u64 {
+        self.cached.borrow().as_ref().map_or(0, |e| e.bytes)
+    }
+
     pub(super) fn clear(&self) {
         self.cached.borrow_mut().take();
     }
@@ -102,6 +111,7 @@ impl Wide {
         r: &Renderer,
         texture: &Texture,
         scene: &Scene,
+        active: bool,
     ) -> Option<Preview<'_>> {
         let strips = texture.strips.as_deref();
         debug_assert!(scene.export.is_none() && !texture.has_gain());
@@ -142,7 +152,6 @@ impl Wide {
             .get_or_init(|| Shaders::new(&r.device))
             .as_ref()?;
         let mut cache = self.cached.borrow_mut();
-        let active = r.texture.as_ref().is_some_and(|t| std::ptr::eq(t, texture));
         if let Some(entry) = cache.as_ref()
             && match (&entry.source, strips) {
                 (Some(previous), Some(s)) => Arc::ptr_eq(previous, &s.identity),
@@ -173,6 +182,9 @@ impl Wide {
                 // Count neighbour compaction against the same surface budget.
                 if active || cache.as_ref().is_some_and(|old| old.bytes + peak > LIMIT) {
                     cache.take();
+                }
+                if !active && r.linear.cached_bytes() + peak > LIMIT {
+                    r.linear.clear();
                 }
             })
         };
@@ -213,6 +225,10 @@ impl Shaders {
                         )
                     })
                     .ok()
+                    .map(|group| Compute {
+                        group,
+                        direct: OnceCell::new(),
+                    })
                 } else {
                     None
                 };
@@ -315,7 +331,23 @@ impl Reduction<'_> {
                 },
                 _ => Input::Whole(&texture.view),
             };
-            let view = self.reduce(r, input, extent, &mut c).ok()?;
+            let direct = match self {
+                Self::Compute(shaders) if (0..2).all(|i| src[i] <= 8 * out[i]) => shaders
+                    .direct
+                    .get_or_init(|| unsafe {
+                        created(|slot| {
+                            r.device.CreateComputeShader(
+                                include_bytes!("../../shaders/Wide.Direct.CS.cso"),
+                                None,
+                                Some(slot),
+                            )
+                        })
+                        .ok()
+                    })
+                    .as_ref(),
+                _ => None,
+            };
+            let view = self.reduce(r, input, extent, &mut c, direct).ok()?;
             if out == dst {
                 let mut gather = [0., 0., count as f32, 0.];
                 gather[axis] = d as f32;
@@ -344,6 +376,7 @@ impl Reduction<'_> {
         input: Input<'_>,
         extent: [u32; 2],
         c: &mut Constants,
+        direct: Option<&ID3D11ComputeShader>,
     ) -> WinResult<ID3D11ShaderResourceView> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: extent[0],
@@ -371,7 +404,7 @@ impl Reduction<'_> {
                     if separate {
                         ctx.ClearUnorderedAccessViewFloat(&uav, &[0.; 4]);
                     }
-                    ctx.CSSetShader(shader, None);
+                    ctx.CSSetShader(direct.unwrap_or(&shader.group), None);
                     ctx.CSSetConstantBuffers(0, Some(&[Some(r.constants.clone())]));
                     ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(uav)), None);
                 }
@@ -382,11 +415,22 @@ impl Reduction<'_> {
                     ctx.OMSetRenderTargets(Some(&[Some(target)]), None);
                 }
             }
-            let dispatch = |part: &ID3D11ShaderResourceView, c: &Constants, groups: [u32; 2]| {
-                ctx.UpdateSubresource(&r.constants, 0, None, std::ptr::from_ref(c).cast(), 0, 0);
+            let dispatch = |part: &ID3D11ShaderResourceView,
+                            c: &mut Constants,
+                            size: [u32; 2]|
+             -> WinResult<()> {
+                if direct.is_some() {
+                    c.gain_map[3][2..].copy_from_slice(&size.map(|n| n as f32));
+                }
+                r.write_constants(c)?;
                 match self {
                     Self::Compute(_) => {
                         ctx.CSSetShaderResources(0, Some(&[Some(part.clone())]));
+                        let groups = if direct.is_some() {
+                            size.map(|n| n.div_ceil(8))
+                        } else {
+                            size
+                        };
                         ctx.Dispatch(groups[0], groups[1], 1);
                     }
                     Self::Pixel(_) => {
@@ -394,16 +438,17 @@ impl Reduction<'_> {
                         ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                             TopLeftX: c.gain_map[0][0],
                             TopLeftY: c.gain_map[0][1],
-                            Width: groups[0] as f32,
-                            Height: groups[1] as f32,
+                            Width: size[0] as f32,
+                            Height: size[1] as f32,
                             MaxDepth: 1.,
                             ..Default::default()
                         }]));
                         ctx.Draw(3, 0);
                     }
                 }
+                Ok(())
             };
-            match input {
+            let result = match input {
                 Input::Whole(view) => dispatch(view, c, extent),
                 Input::Strips {
                     strips,
@@ -412,26 +457,30 @@ impl Reduction<'_> {
                 } => {
                     let axis = strips.axis;
                     let src = strips.size[axis];
-                    for (index, (strip, part)) in strips.parts.iter().enumerate() {
-                        let (lo, hi) = if separate {
-                            c.gain_map[2][axis] = strip.start as f32;
-                            c.gain_map[2][axis + 2] = strip.end as f32;
-                            c.gain_map[3][axis] = (index as u32 * dst) as f32;
-                            (strip.start * dst / src, (strip.end * dst).div_ceil(src))
-                        } else {
-                            (edge(strip.start, src, dst), edge(strip.end, src, dst))
-                        };
-                        if lo == hi {
-                            continue;
-                        }
-                        let mut groups = extent;
-                        groups[axis] = hi - lo;
-                        c.gain_map[0][axis] = lo as f32;
-                        c.gain_map[0][axis + 2] = strip.origin as f32;
-                        dispatch(part, c, groups);
-                    }
+                    strips
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .try_for_each(|(index, (strip, part))| {
+                            let (lo, hi) = if separate {
+                                c.gain_map[2][axis] = strip.start as f32;
+                                c.gain_map[2][axis + 2] = strip.end as f32;
+                                c.gain_map[3][axis] = (index as u32 * dst) as f32;
+                                (strip.start * dst / src, (strip.end * dst).div_ceil(src))
+                            } else {
+                                (edge(strip.start, src, dst), edge(strip.end, src, dst))
+                            };
+                            if lo == hi {
+                                return Ok(());
+                            }
+                            let mut size = extent;
+                            size[axis] = hi - lo;
+                            c.gain_map[0][axis] = lo as f32;
+                            c.gain_map[0][axis + 2] = strip.origin as f32;
+                            dispatch(part, c, size)
+                        })
                 }
-            }
+            };
             match self {
                 Self::Compute(_) => {
                     ctx.CSSetShaderResources(0, Some(&[None]));
@@ -444,7 +493,7 @@ impl Reduction<'_> {
                     ctx.OMSetRenderTargets(None, None);
                 }
             }
-            Ok(view)
+            result.map(|()| view)
         }
     }
 }
@@ -464,6 +513,43 @@ mod tests {
         let mut shaders = Shaders::new(&r.device).unwrap();
         shaders.compute = None;
         assert!(r.wide.shaders.set(Some(shaders)).is_ok());
+    }
+
+    #[test]
+    fn direct_dispatch_matches_each_strip_pixel_on_both_sides_of_eight_to_one() {
+        // 20003 / 2501 < 8, but some footprints touch nine texels.
+        // Both axes split at a non-integral boundary with partial groups.
+        for side in [2500, 2501] {
+            for (width, height, w, h) in [(LONG, 1, side, 1), (1, LONG, 1, side)] {
+                let image = Image {
+                    width,
+                    height,
+                    has_alpha: false,
+                    pixels: Pixels::Half(
+                        (0..LONG)
+                            .flat_map(|i| [if i % 3 == 0 { 0x3c00 } else { 0 }, 0, 0, 0x3c00])
+                            .collect(),
+                        0.,
+                    ),
+                };
+                let render = |pixel| {
+                    let mut r = Renderer::new(w, h).unwrap();
+                    if pixel {
+                        force_pixel_reduction(&r);
+                    }
+                    r.controls.prefs.mode = Mode::Alternate;
+                    r.load(&image).unwrap();
+                    let frame = readback(&r).unwrap();
+                    let shaders = r.wide.shaders.get().unwrap().as_ref().unwrap();
+                    if let Some(compute) = &shaders.compute {
+                        assert_eq!(matches!(compute.direct.get(), Some(Some(_))), side == 2501);
+                        assert!(shaders.pixel.get().is_none());
+                    }
+                    frame
+                };
+                assert_eq!(render(false), render(true));
+            }
+        }
     }
 
     #[test]
@@ -490,6 +576,7 @@ mod tests {
         r.load(&Image {
             width: width as u32,
             height: height as u32,
+            has_alpha: true,
             pixels: Pixels::Half(pixels, 0.),
         })
         .unwrap();
@@ -564,6 +651,7 @@ mod tests {
         r.load(&Image {
             width: W,
             height: H,
+            has_alpha: true,
             pixels: Pixels::Encoded16(row.repeat(H as usize), Color::cicp(1, 16)),
         })
         .unwrap();
@@ -575,6 +663,19 @@ mod tests {
         );
         let view = r.wide.cached.borrow().as_ref().unwrap().view.clone();
         assert_eq!(r.wide.cached.borrow().as_ref().unwrap().bytes, 16);
+        let mut neighbour = r.finish(
+            r.uploader()
+                .prepare(&Image {
+                    width: 32,
+                    height: 32,
+                    has_alpha: false,
+                    pixels: Pixels::Rgba8(vec![255; 32 * 32 * 4]),
+                })
+                .unwrap(),
+        );
+        neighbour.fit = fit::State::NeighbourOnly;
+        assert!(r.cache_fit(&mut neighbour));
+        assert_eq!(view, r.wide.cached.borrow().as_ref().unwrap().view);
         r.controls.prefs.mode = Mode::Sdr;
         readback(&r).unwrap();
         assert_eq!(view, r.wide.cached.borrow().as_ref().unwrap().view);
@@ -628,6 +729,7 @@ mod tests {
                 r.load(&Image {
                     width,
                     height,
+                    has_alpha: true,
                     pixels: Pixels::Encoded16(
                         [red, black, black, u16::MAX].repeat(LONG as usize),
                         Color::png([1, 16, 0, range]),
@@ -672,6 +774,7 @@ mod tests {
             r.load(&Image {
                 width,
                 height,
+                has_alpha: true,
                 pixels: Pixels::Encoded16(pixels, Color::cicp(1, 16)),
             })
             .unwrap();
@@ -721,6 +824,7 @@ mod tests {
             r.load(&Image {
                 width,
                 height,
+                has_alpha: true,
                 pixels: Pixels::Half(pixels, 0.),
             })
             .unwrap();
@@ -741,6 +845,7 @@ mod tests {
         r.load(&Image {
             width: LONG,
             height: 1,
+            has_alpha: true,
             pixels: Pixels::Half([0x4000, 0, 0, 0x3c00].repeat(LONG as usize), 0.),
         })
         .unwrap();
@@ -780,6 +885,7 @@ mod tests {
             Image {
                 width: W,
                 height: H,
+                has_alpha: true,
                 pixels: Pixels::Rgba8(pixels),
             }
         };

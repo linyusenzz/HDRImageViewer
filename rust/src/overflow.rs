@@ -3,8 +3,9 @@
 //! Projections follow Microsoft.UI.Xaml.winmd (WinUI 2.3.9) and
 //! Microsoft.UI.winmd (InteractiveExperiences 2.1.9).
 use std::{
+    cell::{Cell, RefCell},
     ffi::c_void,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 use windows::{
     Foundation::EventHandler,
@@ -14,8 +15,8 @@ use windows::{
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetCursorPos},
     },
     core::{
-        AgileReference, EventRevoker, HRESULT, HSTRING, IInspectable, IInspectable_Vtbl, Interface,
-        Result, RuntimeName, RuntimeType, factory, imp,
+        AgileReference, HRESULT, HSTRING, IInspectable, IInspectable_Vtbl, Interface, Result,
+        RuntimeName, RuntimeType, Weak, factory, imp,
     },
 };
 use windows_collections::{IMap, IObservableVector, IVector, IVectorView};
@@ -376,10 +377,9 @@ unsafe fn read<T: Interface>(object: &impl Interface, get: Get<Ptr>) -> Result<T
     }
 }
 
-fn window_root(args: &Args, window: isize) -> Result<Option<Root>> {
-    // SAFETY: NewFocusedElement returns DependencyObject, not UIElement.
+fn element_window_root(focused: &impl Interface, window: isize) -> Result<Option<Root>> {
+    // SAFETY: query UIElement before using XamlRoot on a focused DependencyObject.
     unsafe {
-        let focused: Dependency = read(args, args.vtable().focused)?;
         let element = focused.cast::<Element>()?;
         let root: Root = read(&element, element.vtable().root)?;
         let second = root.cast::<Root2>()?;
@@ -387,33 +387,15 @@ fn window_root(args: &Args, window: isize) -> Result<Option<Root>> {
         let mut id = 0;
         (environment.vtable().window_id)(environment.as_raw(), &mut id).ok()?;
         // Same Win32 WindowId representation as Reactor's native transient menus.
-        Ok((id == window as u64).then_some(root))
+        Ok((id == window as usize as u64).then_some(root))
     }
 }
 
-fn root_from_focused(window: isize) -> Option<Root> {
-    let manager = factory::<Focus, Focus>().ok()?;
+fn root_from_focused(manager: &Focus, window: isize) -> Option<Root> {
     // SAFETY: GetFocusedElement() (slot 19) returns the currently focused element
     // on the UI thread (if any) before FocusManager.GotFocus fires.
-    unsafe {
-        let mut raw = std::ptr::null_mut();
-        (manager.vtable().get_focused)(manager.as_raw(), &mut raw)
-            .ok()
-            .ok()?;
-        if raw.is_null() {
-            return None;
-        }
-        let focused: IInspectable = imp::from_abi(raw).ok()?;
-        let element = focused.cast::<Element>().ok()?;
-        let root: Root = read(&element, element.vtable().root).ok()?;
-        let second = root.cast::<Root2>().ok()?;
-        let environment: Environment = read(&second, second.vtable().environment).ok()?;
-        let mut id = 0;
-        (environment.vtable().window_id)(environment.as_raw(), &mut id)
-            .ok()
-            .ok()?;
-        (id == window as u64).then_some(root)
-    }
+    let focused: IInspectable = unsafe { read(manager, manager.vtable().get_focused).ok()? };
+    element_window_root(&focused, window).ok()?
 }
 
 pub fn cursor_in_title_bar(window: isize) -> bool {
@@ -436,11 +418,16 @@ pub fn cursor_in_title_bar(window: isize) -> bool {
 // weak reference back to the menu so dropping the window breaks the chain.
 #[derive(Default)]
 pub struct CanvasMenu {
-    owner: std::cell::RefCell<Option<ElementFlyout>>,
-    detached: std::cell::Cell<Option<IInspectable>>,
+    owner: RefCell<Option<ElementFlyout>>,
+    detached: Cell<Option<IInspectable>>,
 }
 
 impl CanvasMenu {
+    pub fn clear(&self) {
+        self.detached.take();
+        self.owner.take();
+    }
+
     // WinUI opens ContextFlyout after PointerReleased even if the release
     // itself is handled. Temporarily detach it for this dispatch only.
     pub fn suspend(&self) {
@@ -458,9 +445,11 @@ impl CanvasMenu {
     }
 
     pub fn resume(&self) {
-        if let Some(flyout) = self.detached.take()
-            && let Some(el) = self.owner.borrow().clone()
-        {
+        let Some(flyout) = self.detached.take() else {
+            return;
+        };
+        let owner = self.owner.borrow().clone();
+        if let Some(el) = owner {
             // SAFETY: Return the exact interface obtained by suspend().
             unsafe {
                 let _ = (el.vtable().set_context_flyout)(el.as_raw(), flyout.as_raw());
@@ -472,41 +461,83 @@ impl CanvasMenu {
 pub struct Subscription {
     pub canvas_menu: std::rc::Rc<CanvasMenu>,
     window: isize,
-    _listener: EventRevoker,
-    root: Arc<OnceLock<AgileReference<Root>>>,
+    root: Arc<WindowRoot>,
+    command_bar: RefCell<Weak<Bar>>,
+}
+
+#[derive(Default)]
+struct WindowRoot {
+    value: OnceLock<AgileReference<Root>>,
+    // The WinRT callback requires Send + Sync even for UI-thread events.
+    listener: Mutex<Option<(AgileReference<Focus>, i64)>>,
+}
+
+impl WindowRoot {
+    fn revoke(&self) {
+        // Never hold the lock across a possibly reentrant COM call.
+        let listener = self
+            .listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((manager, token)) = listener
+            && let Ok(manager) = manager.resolve()
+        {
+            // SAFETY: token belongs to this FocusManager.GotFocus registration.
+            unsafe {
+                let _ = (manager.vtable().remove)(manager.as_raw(), token);
+            }
+        }
+    }
+}
+
+impl Drop for WindowRoot {
+    fn drop(&mut self) {
+        self.revoke();
+    }
 }
 
 pub fn subscribe(window: isize, ready: impl Fn() + Send + Sync + 'static) -> Result<Subscription> {
     let manager = factory::<Focus, Focus>()?;
-    let root = Arc::new(OnceLock::new());
-    if let Some(eager) = root_from_focused(window)
+    let subscription = Subscription {
+        canvas_menu: Default::default(),
+        window,
+        root: Arc::default(),
+        command_bar: Default::default(),
+    };
+    let root = &subscription.root;
+    if let Some(eager) = root_from_focused(&manager, window)
         && let Ok(agile) = AgileReference::new(&eager)
     {
-        let _ = root.set(agile);
+        let _ = root.value.set(agile);
+        return Ok(subscription);
     }
-    let captured = Arc::downgrade(&root);
+    let captured = Arc::downgrade(root);
     let listener = EventHandler::<Args>::new(move |_, args| {
         if let Some(captured) = captured.upgrade()
-            && captured.get().is_none()
+            && captured.value.get().is_none()
             && let Some(args) = args.as_ref()
-            && let Ok(Some(root)) = window_root(args, window)
+            // SAFETY: NewFocusedElement returns DependencyObject.
+            && let Ok(focused) = unsafe { read::<Dependency>(args, args.vtable().focused) }
+            && let Ok(Some(root)) = element_window_root(&focused, window)
             && let Ok(root) = AgileReference::new(&root)
-            && captured.set(root).is_ok()
+            && captured.value.set(root).is_ok()
         {
+            captured.revoke();
             ready();
         }
         Ok(())
     });
+    let source = AgileReference::new(&manager)?;
     let mut token = 0;
     // SAFETY: FocusManager.GotFocus takes EventHandler<FocusManagerGotFocusEventArgs>.
     unsafe { (manager.vtable().add)(manager.as_raw(), listener.as_raw(), &mut token).ok()? };
-    let remove = manager.vtable().remove;
-    Ok(Subscription {
-        canvas_menu: Default::default(),
-        window,
-        _listener: EventRevoker::new(manager, token, remove),
-        root,
-    })
+    *root.listener.lock().unwrap_or_else(|e| e.into_inner()) = Some((source, token));
+    if subscription.has_root() {
+        // Also cover synchronous focus delivery inside add().
+        root.revoke();
+    }
+    Ok(subscription)
 }
 
 fn escape_xml(s: &str) -> String {
@@ -566,11 +597,15 @@ pub struct ContextItem {
 
 impl Subscription {
     pub fn has_root(&self) -> bool {
-        self.root.get().is_some()
+        self.root.value.get().is_some()
+    }
+
+    fn root(&self) -> Option<Root> {
+        self.root.value.get()?.resolve().ok()
     }
 
     fn walk(&self, mut visit: impl FnMut(&Dependency) -> bool) {
-        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+        let Some(root) = self.root() else {
             return;
         };
         let Ok(tree) = factory::<Tree, Tree>() else {
@@ -607,8 +642,7 @@ impl Subscription {
         }
     }
 
-    fn automation_id(node: &Dependency) -> Option<HSTRING> {
-        let props = factory::<Automation, Automation>().ok()?;
+    fn automation_id(props: &Automation, node: &Dependency) -> Option<HSTRING> {
         let mut id = HSTRING::new();
         unsafe {
             (props.vtable().id)(props.as_raw(), node.as_raw(), &mut id)
@@ -618,19 +652,36 @@ impl Subscription {
         Some(id)
     }
 
-    // Narrowing the window can replace the whole CommandBar, so never retain it.
-    fn bar(&self) -> Option<Bar> {
+    fn find<T: Interface>(&self, target: &str) -> Option<T> {
+        let props = factory::<Automation, Automation>().ok()?;
         let mut found = None;
         self.walk(|node| {
-            if let Ok(bar) = node.cast::<Bar>()
-                && Self::automation_id(node).is_some_and(|id| id == "ViewerCommandBar")
+            if let Ok(control) = node.cast::<T>()
+                && Self::automation_id(&props, node).is_some_and(|id| id == target)
             {
-                found = Some(bar);
+                found = Some(control);
                 return true;
             }
             false
         });
         found
+    }
+
+    // Narrowing the window can replace the whole CommandBar. Never keep the
+    // previous one alive, or reuse a bar detached from this XamlRoot.
+    fn bar(&self) -> Option<Bar> {
+        let cached = self.command_bar.borrow().clone();
+        if let Some(bar) = cached.upgrade()
+            && let Ok(element) = bar.cast::<Element>()
+            && let Ok(root) = unsafe { read::<Root>(&element, element.vtable().root) }
+            && self.root().is_some_and(|current| current == root)
+        {
+            return Some(bar);
+        }
+        let bar = self.find::<Bar>("ViewerCommandBar")?;
+        self.command_bar
+            .replace(bar.downgrade().unwrap_or_default());
+        Some(bar)
     }
 
     fn open_bar(&self) -> Option<Bar> {
@@ -644,7 +695,7 @@ impl Subscription {
     }
 
     pub fn has_open_popups(&self) -> bool {
-        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+        let Some(root) = self.root() else {
             return false;
         };
         let Ok(tree) = factory::<Tree, Tree>() else {
@@ -675,7 +726,7 @@ impl Subscription {
     /// True whenever the CommandBar overflow menu or any WinUI popup/flyout
     /// (such as ZoomMenu or the canvas ContextFlyout) is currently open.
     pub fn is_open(&self) -> bool {
-        self.open_bar().is_some() || self.has_open_popups()
+        self.has_open_popups() || self.open_bar().is_some()
     }
 
     /// Never move focus back to the canvas while WinUI is opening More or
@@ -690,7 +741,7 @@ impl Subscription {
 
     /// True if the currently focused WinUI element is a TextBlock with active text selection.
     pub fn focused_has_selected_text(&self) -> bool {
-        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+        let Some(root) = self.root() else {
             return false;
         };
         let Ok(manager) = factory::<Focus, Focus>() else {
@@ -718,7 +769,7 @@ impl Subscription {
     /// True if the currently focused WinUI element is a Space-consuming interactive control
     /// (Button/ToggleButton/ToggleSwitch/CheckBox/ComboBox/Slider/SelectorBarItem/TextBox/NumberBox).
     pub fn focused_consumes_space(&self) -> bool {
-        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+        let Some(root) = self.root() else {
             return false;
         };
         let Ok(manager) = factory::<Focus, Focus>() else {
@@ -745,17 +796,7 @@ impl Subscription {
 
     /// Scroll the Inspector ScrollViewer back to top (used by Alt+Enter / File Info).
     pub fn scroll_inspector_top(&self) {
-        let mut target = None;
-        self.walk(|node| {
-            if let Ok(sv) = node.cast::<ScrollViewerNative>()
-                && Self::automation_id(node).is_some_and(|id| id == "InspectorScroll")
-            {
-                target = Some(sv);
-                return true;
-            }
-            false
-        });
-        let Some(sv) = target else {
+        let Some(sv) = self.find::<ScrollViewerNative>("InspectorScroll") else {
             return;
         };
         if let Some(zero) = windows::Foundation::PropertyValue::CreateDouble(0.0)
@@ -779,22 +820,18 @@ impl Subscription {
     /// Enrich Reactor's native MenuFlyout attached to the image canvas with icons,
     /// right-aligned KeyboardAcceleratorTextOverride, AutomationIds, and critical Delete foreground.
     pub fn enhance_context_menu(&self, specs: &[ContextItem]) {
-        let Ok(props) = factory::<Automation, Automation>() else {
+        let Some(el) = self.find::<ElementFlyout>("CanvasContextMenuOwner") else {
             return;
         };
-        let mut flyout: Option<MenuFlyout> = None;
-        self.walk(|node| {
-            if let Ok(el) = node.cast::<ElementFlyout>() {
-                let raw = unsafe { read::<IInspectable>(&el, el.vtable().context_flyout) };
-                if let Ok(candidate) = raw.and_then(|v| v.cast::<MenuFlyout>()) {
-                    self.canvas_menu.owner.replace(Some(el));
-                    flyout = Some(candidate);
-                    return true;
-                }
-            }
-            false
-        });
-        let Some(flyout) = flyout else {
+        // SAFETY: UIElement.ContextFlyout returns FlyoutBase. Other controls
+        // (e.g. the inspector) may have their own editing menus.
+        let Ok(flyout) = (unsafe { read::<IInspectable>(&el, el.vtable().context_flyout) })
+            .and_then(|v| v.cast::<MenuFlyout>())
+        else {
+            return;
+        };
+        self.canvas_menu.owner.replace(Some(el));
+        let Ok(props) = factory::<Automation, Automation>() else {
             return;
         };
         let Ok(items) =
@@ -805,6 +842,12 @@ impl Subscription {
         let Ok(count) = items.Size() else {
             return;
         };
+        if let Ok(first) = items.GetAt(0)
+            && let Ok(dep) = first.cast::<Dependency>()
+            && Self::automation_id(&props, &dep).is_some_and(|id| id == "SaveAsMenuItem")
+        {
+            return;
+        }
         let mut spec_idx = 0usize;
         for i in 0..count {
             let Ok(entry) = items.GetAt(i) else {
@@ -858,7 +901,7 @@ impl Subscription {
 
     /// Apply critical red styling to the active Delete confirmation ContentDialog primary button.
     pub fn style_delete_dialog(&self) {
-        let Some(root) = self.root.get().and_then(|r| r.resolve().ok()) else {
+        let Some(root) = self.root() else {
             return;
         };
         let Ok(tree) = factory::<Tree, Tree>() else {
@@ -899,17 +942,7 @@ impl Subscription {
     /// (Reactor 0.101 TextBox does not expose FontFamily/FontSize/Foreground).
     /// Returns `(styled, foreground_applied)`.
     pub fn style_render_status(&self, light: bool, matches_system_theme: bool) -> (bool, bool) {
-        let mut target: Option<Control> = None;
-        self.walk(|node| {
-            if Self::automation_id(node).is_some_and(|id| id == "RenderStatusTextBox")
-                && let Ok(control) = node.cast::<Control>()
-            {
-                target = Some(control);
-                return true;
-            }
-            false
-        });
-        let Some(control) = target else {
+        let Some(control) = self.find::<Control>("RenderStatusTextBox") else {
             return (false, false);
         };
         let Ok(ff_factory) = factory::<FontFamily, FontFamilyFactory>() else {
@@ -956,17 +989,7 @@ impl Subscription {
         label: &str,
         click: impl Fn() + Send + Sync + 'static,
     ) -> bool {
-        let mut bar = None;
-        self.walk(|node| {
-            if let Ok(info) = node.cast::<InfoBarNative>()
-                && Self::automation_id(node).is_some_and(|id| id == "LanguageRestartInfoBar")
-            {
-                bar = Some(info);
-                return true;
-            }
-            false
-        });
-        let Some(info) = bar else {
+        let Some(info) = self.find::<InfoBarNative>("LanguageRestartInfoBar") else {
             return false;
         };
         let markup = format!(
@@ -1091,28 +1114,16 @@ impl Button {
         } else {
             ("AppBarButton", String::new())
         };
-        let escape = |s: &str| {
-            s.replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        };
-        let (label, name, help) = (escape(label), escape(name), escape(help));
-        let markup = HSTRING::from(format!(
+        let (label, name, help) = (escape_xml(label), escape_xml(name), escape_xml(help));
+        let control = load_xaml(&format!(
             r#"<{tag} xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
             AutomationProperties.AutomationId="{id}" AutomationProperties.Name="{name}"
             AutomationProperties.HelpText="{help}" ToolTipService.ToolTip="{help}"
             Label="{label}" IsEnabled="{enabled}"{state}>
             <{tag}.Icon><FontIcon Glyph="{glyph}"/></{tag}.Icon></{tag}>"#
-        ));
-        let reader = factory::<Reader, Reader>()?;
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: XamlReader.Load takes HSTRING and returns IInspectable.
-        // The command owns the handler, which captures only the sender.
+        ))?;
+        // SAFETY: The command owns the handler, which captures only the sender.
         unsafe {
-            (reader.vtable().load)(reader.as_raw(), std::mem::transmute_copy(&markup), &mut raw)
-                .ok()?;
-            let control: windows_core::IInspectable = imp::from_abi(raw)?;
             let button = control.cast::<ButtonBase>()?;
             let handler: Routed = Click(click).into();
             let mut token = 0;

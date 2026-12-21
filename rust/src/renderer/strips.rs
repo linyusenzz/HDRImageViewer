@@ -9,7 +9,6 @@ pub(super) struct Strips {
     pub(super) axis: usize,
     pub(super) size: [u32; 2],
     pub(super) parts: Vec<(Strip, ID3D11ShaderResourceView)>,
-    rasterizer: ID3D11RasterizerState,
 }
 
 impl Uploader {
@@ -21,6 +20,7 @@ impl Uploader {
         encoding: Encoding,
         data: &D3D11_SUBRESOURCE_DATA,
         deferred: &mut Option<ID3D11DeviceContext>,
+        no_mips: bool,
     ) -> WinResult<Texture> {
         let axis = usize::from(height > width);
         let pitch = data.SysMemPitch as usize;
@@ -46,20 +46,12 @@ impl Uploader {
                 },
                 ..*data
             };
-            let texture = unsafe { self.upload(size[0], size[1], encoding, &part, deferred)? };
+            let texture =
+                unsafe { self.upload(size[0], size[1], encoding, &part, deferred, no_mips)? };
             bytes += texture.bytes;
             parts.push((strip, texture.view.clone()));
             first.get_or_insert(texture);
         }
-        let desc = D3D11_RASTERIZER_DESC {
-            FillMode: D3D11_FILL_SOLID,
-            CullMode: D3D11_CULL_BACK,
-            DepthClipEnable: true.into(),
-            ScissorEnable: true.into(),
-            ..Default::default()
-        };
-        let rasterizer =
-            unsafe { created(|out| self.device.CreateRasterizerState(&desc, Some(out)))? };
         let mut texture = first.ok_or(E_POINTER)?;
         texture.width = width as f32;
         texture.height = height as f32;
@@ -69,7 +61,6 @@ impl Uploader {
             axis,
             size: [width, height],
             parts,
-            rasterizer,
         }));
         Ok(texture)
     }
@@ -145,16 +136,18 @@ fn visit<'a>(
 }
 
 pub(super) fn draw(
-    context: &ID3D11DeviceContext,
+    renderer: &Renderer,
     texture: &Texture,
     scene: &Scene,
     bounds: RECT,
+    (left, top): (i32, i32),
     draw: impl Fn(Patch<'_>, Option<Patch<'_>>),
 ) {
     let base = texture.strips.as_deref();
     let gain = texture.gain.as_ref();
     let aux = gain.and_then(|g| g.strips.as_deref());
-    let Some(state) = base.or(aux) else {
+    let context = &renderer.context;
+    if base.is_none() && aux.is_none() {
         draw(
             Patch::full(&texture.view, scene),
             gain.map(|g| Patch::full(&g.view, scene)),
@@ -165,14 +158,14 @@ pub(super) fn draw(
     // final scissor to the local render target (possibly just one pixel).
     let scissor = |rect: RECT| {
         let local = RECT {
-            left: rect.left - bounds.left,
-            top: rect.top - bounds.top,
-            right: rect.right - bounds.left,
-            bottom: rect.bottom - bounds.top,
+            left: rect.left - left,
+            top: rect.top - top,
+            right: rect.right - left,
+            bottom: rect.bottom - top,
         };
         unsafe { context.RSSetScissorRects(Some(&[local])) };
     };
-    unsafe { context.RSSetState(&state.rasterizer) };
+    unsafe { context.RSSetState(&renderer.scissor_rasterizer) };
     visit(scene, &texture.view, base, bounds, |primary, region| {
         if let Some(gain) = gain {
             visit(scene, &gain.view, aux, region, |map, overlap| {
@@ -228,6 +221,7 @@ mod tests {
             let image = Image {
                 width,
                 height,
+                has_alpha: true,
                 pixels: Pixels::Rgba8(data),
             };
             r.load(&image).unwrap();
@@ -265,6 +259,7 @@ mod tests {
         r.load(&Image {
             width: 7,
             height: 8,
+            has_alpha: true,
             pixels: Pixels::Rgba8(vec![255; 7 * 8 * 4]),
         })
         .unwrap();
@@ -281,6 +276,7 @@ mod tests {
         r.load(&Image {
             width,
             height,
+            has_alpha: true,
             pixels: Pixels::Half(
                 [0x4000, 0x3c00, 0x3800, 0x3c00].repeat(width as usize * height as usize),
                 0.,
@@ -346,6 +342,7 @@ mod tests {
         r.load(&Image {
             width,
             height,
+            has_alpha: true,
             pixels: Pixels::Half(data.clone(), 0.),
         })?;
         let mut loaded = Renderer::new(513, 48)?;
@@ -448,6 +445,7 @@ mod tests {
                 Image {
                     width,
                     height,
+                    has_alpha: true,
                     pixels: Pixels::Rgba8(pixels),
                 }
             };

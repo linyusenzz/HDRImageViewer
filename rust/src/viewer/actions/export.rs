@@ -193,11 +193,11 @@ impl Viewer {
     }
 
     fn export_pixels(
-        &self,
+        &mut self,
         key: &Key,
         rect: Option<[u32; 4]>,
         format: Option<ExportFormat>,
-    ) -> Result<file::SaveData, String> {
+    ) -> Result<Option<file::SaveData>, String> {
         if self.current.as_ref() != Some(key)
             || self.loading
             || (rect.is_some() && self.crop.as_ref().and_then(|crop| crop.pixels()) != rect)
@@ -205,20 +205,14 @@ impl Viewer {
             return Err(tr!(FileChanged).into());
         }
         let Some(format) = format else {
-            return Ok(file::SaveData::Original);
+            return Ok(Some(file::SaveData::Original));
         };
         let r = self
             .renderer
             .as_ref()
             .ok_or_else(|| tr!(FileChanged).to_string())?;
-        if format == ExportFormat::Preserve {
-            return match rect {
-                None => Ok(file::SaveData::OriginalGainJpeg),
-                Some(area) => r
-                    .jpeg_crop(area)
-                    .map(file::SaveData::Crop)
-                    .map_err(|e| e.to_string()),
-            };
+        if format == ExportFormat::Preserve && rect.is_none() {
+            return Ok(Some(file::SaveData::OriginalGainJpeg));
         }
         if let Some(rect) = rect
             && matches!(
@@ -227,13 +221,13 @@ impl Viewer {
             )
             && self.kind.common_wic()
         {
-            return Ok(file::SaveData::SdrCrop {
+            return Ok(Some(file::SaveData::SdrCrop {
                 format,
                 rect,
                 source: r.image_size().ok_or_else(|| tr!(FileChanged).to_string())?,
-            });
+            }));
         }
-        let strength = if rect.is_none() {
+        let strength = if rect.is_none() && self.file_actions.readback.is_none() {
             r.save_reconstruction(
                 format,
                 self.controls,
@@ -243,9 +237,10 @@ impl Viewer {
         } else {
             None
         };
-        r.output_with_gain(rect, format, strength)
-            .map(file::SaveData::Rendered)
-            .map_err(|e| e.to_string())
+        Ok(self.readback(rect, format, strength)?.map(|out| match out {
+            Output::Rendered(image) => file::SaveData::Rendered(image),
+            Output::Crop(crop) => file::SaveData::Crop(crop),
+        }))
     }
 
     pub(super) fn prepare_export(
@@ -260,24 +255,29 @@ impl Viewer {
         };
         progress.prepare = None;
         let cropped = rect.is_some();
+        let cancel = progress.cancel.clone();
+        let image = if progress.cancelled() {
+            Err(tr!(StatusSaveAsCancelled).into())
+        } else {
+            self.export_pixels(&key, rect, dest.format)
+        };
+        let image = match image {
+            Ok(Some(image)) => image,
+            Ok(None) => {
+                if let Some(progress) = &mut self.file_actions.progress {
+                    progress.prepare = Some(ctx.set_timeout(
+                        READBACK_INTERVAL,
+                        Message::File(Update::Prepare(key, rect, dest)),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(e) => return self.finish_export(ctx, key, cropped, String::new(), Err(e)),
+        };
         let dimensions = rect
             .map(|[_, _, w, h]| (w, h))
             .or_else(|| self.renderer.as_ref().and_then(Renderer::image_size));
         let summary = export_summary(&dest, dimensions, cropped, self.hdr);
-        if progress.cancelled() {
-            return self.finish_export(
-                ctx,
-                key,
-                cropped,
-                summary,
-                Err(tr!(StatusSaveAsCancelled).into()),
-            );
-        }
-        let cancel = progress.cancel.clone();
-        let image = match self.export_pixels(&key, rect, dest.format) {
-            Ok(image) => image,
-            Err(e) => return self.finish_export(ctx, key, cropped, summary, Err(e)),
-        };
         ctx.spawn_background(move |_| {
             let result =
                 file::save_cancellable(&key, dest, image, &|| cancel.load(Ordering::Relaxed));
@@ -298,6 +298,7 @@ impl Viewer {
         let Some(progress) = actions.progress.take() else {
             return Ok(());
         };
+        actions.readback = None;
         actions.busy = false;
         actions.modal_guard.set(false);
         if progress.close {

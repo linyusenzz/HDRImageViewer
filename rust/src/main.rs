@@ -39,12 +39,15 @@ fn main() {
     let Some(startup) = activation::start(&paths, new_window) else {
         return;
     };
+    let first = cache::LaunchImage::begin(paths.first());
     let policy = WindowPolicy::new()
         .title(tr!(RustTitle))
         .theme(preferences.theme)
         .client_size(1305.0, 832.0);
-    let result =
-        App::run_component_with_policy::<viewer::Viewer>((paths, preferences, startup), policy);
+    let result = App::run_component_with_policy::<viewer::Viewer>(
+        (paths, preferences, startup, first),
+        policy,
+    );
     batch::shutdown();
     if let Err(error) = result {
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};

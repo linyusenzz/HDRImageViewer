@@ -1,6 +1,7 @@
 //! Gain metadata in the same log2 units as Rendering/Shaders/GainMap.hlsl.
 mod encode;
 mod icc;
+mod mpf;
 use crate::apple;
 use crate::decode::{Image, Pixels};
 pub use encode::{encode, pack_jpeg};
@@ -21,6 +22,7 @@ impl Pair {
         Image {
             width: base.width,
             height: base.height,
+            has_alpha: base.has_alpha,
             pixels: Pixels::Gain(Box::new(Self { base, map, meta })),
         }
     }
@@ -99,39 +101,96 @@ impl Metadata {
     }
 
     pub fn adobe(bytes: &[u8]) -> Option<Self> {
-        const NS: &str = "http://ns.adobe.com/hdr-gain-map/1.0/";
         let xml = std::str::from_utf8(bytes.get(bytes.iter().position(|&b| b == b'<')?..)?).ok()?;
+        Self::xmp(xml)
+    }
+
+    pub(super) fn xmp(xml: &str) -> Option<Self> {
+        use std::{borrow::Cow, collections::HashMap};
+        const ISO: &str = "http://ns.iso.org/iso21496-1/1.0/";
+        const ADOBE: &str = "http://ns.adobe.com/hdr-gain-map/1.0/";
+        const KEYS: &[&str] = &[
+            "GainMapMin",
+            "GainMapMax",
+            "Gamma",
+            "OffsetSDR",
+            "OffsetSdr",
+            "OffsetHDR",
+            "OffsetHdr",
+            "HDRCapacityMin",
+            "HdrCapacityMin",
+            "HDRCapacityMax",
+            "HdrCapacityMax",
+            "UseBaseColorSpace",
+            "BaseRenditionIsHDR",
+            "BaseRenditionIsHdr",
+        ];
         let doc = roxmltree::Document::parse(xml.trim_end_matches('\0')).ok()?;
-        let field = |key: &str| {
-            doc.descendants().find_map(|n| {
-                if let Some(v) = n.attribute((NS, key)) {
-                    return Some(v.to_owned());
+        // Keep the first occurrence of each spelling. ISO takes precedence,
+        // but never combine partial fields from different namespaces.
+        let mut fields: [HashMap<&str, Cow<'_, str>>; 2] = Default::default();
+        let mut open = Vec::<(usize, usize, &str)>::new();
+        for node in doc.descendants() {
+            while open
+                .last()
+                .is_some_and(|(end, ..)| node.range().start >= *end)
+            {
+                open.pop();
+            }
+            if node.is_text() {
+                for &(_, ns, key) in &open {
+                    let value = fields[ns].get_mut(key).unwrap().to_mut();
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(node.text()?);
                 }
-                n.has_tag_name((NS, key)).then(|| {
-                    n.descendants()
-                        .filter(|n| n.is_text())
-                        .filter_map(|n| n.text())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-            })
-        };
+                continue;
+            }
+            let field = |ns, key| match ns {
+                Some(ISO) if KEYS.contains(&key) => Some(0),
+                Some(ADOBE) if KEYS.contains(&key) => Some(1),
+                _ => None,
+            };
+            for attr in node.attributes() {
+                if let Some(ns) = field(attr.namespace(), attr.name()) {
+                    fields[ns]
+                        .entry(attr.name())
+                        .or_insert(Cow::Borrowed(attr.value()));
+                }
+            }
+            let tag = node.tag_name();
+            if let Some(ns) = field(tag.namespace(), tag.name())
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    fields[ns].entry(tag.name())
+            {
+                entry.insert(Cow::Borrowed(""));
+                open.push((node.range().end, ns, tag.name()));
+            }
+        }
+        fields.iter().find_map(|values| {
+            Self::from_fields(|keys| keys.iter().find_map(|&k| values.get(k).map(|v| v.as_ref())))
+        })
+    }
+
+    fn from_fields<'a>(field: impl Fn(&[&str]) -> Option<&'a str>) -> Option<Self> {
         // A primary XMP packet with only Version is not reconstruction metadata.
-        field("GainMapMax")?;
-        let number =
-            |name, default| field(name).map_or(Some(default), |s| s.trim().parse::<f32>().ok());
-        let flag = |name, default| {
+        field(&["GainMapMax"])?;
+        let number = |name: &[&str], default| {
+            field(name).map_or(Some(default), |s| s.trim().parse::<f32>().ok())
+        };
+        let flag = |name: &[&str], default| {
             field(name).map_or(default, |s| {
                 s.trim().eq_ignore_ascii_case("true") || s.trim() == "1"
             })
         };
         let mut params = [[0.0; 4]; 5];
         for (row, (key, default)) in params.iter_mut().zip([
-            ("GainMapMin", 0.0),
-            ("GainMapMax", 1.0),
-            ("Gamma", 1.0),
-            ("OffsetSDR", 1.0 / 64.0),
-            ("OffsetHDR", 1.0 / 64.0),
+            (&["GainMapMin"][..], 0.0),
+            (&["GainMapMax"], 1.0),
+            (&["Gamma"], 1.0),
+            (&["OffsetSDR", "OffsetSdr"], 1.0 / 64.0),
+            (&["OffsetHDR", "OffsetHdr"], 1.0 / 64.0),
         ]) {
             let Some(values) = field(key) else {
                 row[..3].fill(default);
@@ -150,21 +209,21 @@ impl Metadata {
             }
         }
         let headroom = [
-            number("HDRCapacityMin", 0.0)?,
-            number("HDRCapacityMax", params[1][0])?,
+            number(&["HDRCapacityMin", "HdrCapacityMin"], 0.0)?,
+            number(&["HDRCapacityMax", "HdrCapacityMax"], params[1][0])?,
         ];
         let mut result = Self {
             params,
             headroom,
             apple: false,
-            use_base: flag("UseBaseColorSpace", true),
+            use_base: flag(&["UseBaseColorSpace"], true),
             base_gamut: 0.0,
             alternate_gamut: 1.0,
             rec709: false,
             base_managed: false,
         }
         .checked()?;
-        if flag("BaseRenditionIsHDR", false) {
+        if flag(&["BaseRenditionIsHDR", "BaseRenditionIsHdr"], false) {
             result.headroom.reverse();
             result.params.swap(3, 4);
             // The same map now describes the inverse transform.
@@ -193,6 +252,7 @@ pub struct Jpeg {
 
 #[derive(Default)]
 struct Header {
+    index: Option<mpf::Index>,
     possible_exif: bool,
     icc: bool,
     adobe: bool,
@@ -220,13 +280,16 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
         return None;
     }
     let mut data = Vec::new();
+    let mut pos = 2u64;
     for _ in 0..512 {
         if read_byte(input)? != 0xff {
             return None;
         }
         let mut id = read_byte(input)?;
+        pos += 2;
         while id == 0xff {
             id = read_byte(input)?;
+            pos += 1;
         }
         match id {
             0x01 | 0xd0..=0xd7 => continue,
@@ -236,6 +299,7 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
         let len = u16::from_be_bytes([read_byte(input)?, read_byte(input)?]).checked_sub(2)?;
         data.resize(len as usize, 0);
         input.read_exact(&mut data).ok()?;
+        pos += u64::from(len) + 2;
         match id {
             0xda => {
                 if let Some(color) = icc.color() {
@@ -253,9 +317,12 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
                 // exclude the standard XMP packets from orientation queries.
                 h.possible_exif |= !data.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
                     && !data.starts_with(b"http://ns.adobe.com/xmp/extension/\0");
-                if data.windows(12).any(|s| s == b"hdr-gain-map") {
+                let adobe = data.windows(12).any(|s| s == b"hdr-gain-map");
+                let iso = data.windows(10).any(|s| s == b"iso21496-1");
+                if adobe || iso {
                     h.marked = true;
-                    h.adobe = true;
+                    h.adobe |= adobe;
+                    h.iso_marker |= iso;
                     h.xmp = h.xmp.or_else(|| Metadata::adobe(&data));
                 }
                 if data
@@ -279,11 +346,12 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
                     out.extend_from_slice(&[0xff, 0xe2]);
                     out.extend_from_slice(&(len + 2).to_be_bytes());
                     out.extend_from_slice(&data);
-                } else {
-                    // The crop pass only needs the exact APP2s. jpeg_layout
-                    // has already assembled and parsed both color profiles.
-                    icc.add(&data[icc::SIGNATURE.len()..]);
                 }
+                icc.add(&data[icc::SIGNATURE.len()..]);
+            }
+            0xe2 if data.starts_with(b"MPF\0") && h.index.is_none() => {
+                // MP offsets are relative to the TIFF header, after the signature.
+                h.index = mpf::parse(&data[4..], pos - u64::from(len) + 4);
             }
             0xe2 => {
                 if let Some(raw) = data.strip_prefix(b"urn:iso:std:iso:ts:21496:-1\0") {
@@ -298,64 +366,219 @@ fn header(input: &mut impl Read, mut profile: Option<&mut Vec<u8>>) -> Option<He
     None
 }
 
-fn scan_end(input: &mut impl BufRead) -> Option<()> {
+// Scan whole entropy chunks. Only marker lengths straddling buffers need
+// extra reads. A run of fill bytes may itself span several buffers.
+fn scan(input: &mut impl BufRead, mut capture: Option<&mut Vec<u8>>, soi: bool) -> Option<()> {
+    let mut marker = false;
+    let mut skip = 0;
     loop {
-        if input.skip_until(0xff).ok()? == 0 {
+        let bytes = input.fill_buf().ok()?;
+        if bytes.is_empty() {
             return None;
         }
-        let mut id = read_byte(input)?;
-        while id == 0xff {
-            id = read_byte(input)?;
+        let mut used = bytes.len().min(skip);
+        skip -= used;
+        let mut found = None;
+        while used < bytes.len() {
+            if !marker {
+                let Some(pos) = bytes[used..].iter().position(|&b| b == 0xff) else {
+                    used = bytes.len();
+                    break;
+                };
+                used += pos + 1;
+                marker = true;
+            }
+            while bytes.get(used) == Some(&0xff) {
+                used += 1;
+            }
+            let Some(&id) = bytes.get(used) else { break };
+            used += 1;
+            marker = false;
+            if (soi && id == 0xd8) || (!soi && !matches!(id, 0 | 1 | 0xd0..=0xd7)) {
+                found = Some(id);
+                break;
+            }
         }
-        match id {
-            0xd9 => return Some(()),
-            0xd8 => return None, // truncated scan must not consume the next JPEG
-            0 | 1 | 0xd0..=0xd7 => {}
-            _ => {
-                let len =
-                    u16::from_be_bytes([read_byte(input)?, read_byte(input)?]).checked_sub(2)?;
-                if std::io::copy(&mut input.take(len as u64), &mut std::io::sink()).ok()?
-                    != len as u64
-                {
-                    return None;
+        if let Some(out) = &mut capture {
+            out.extend_from_slice(&bytes[..used]);
+        }
+        input.consume(used);
+        match found {
+            None => {}
+            Some(0xd8) => return soi.then_some(()),
+            Some(0xd9) => return Some(()),
+            Some(_) => {
+                let mut len = [0; 2];
+                input.read_exact(&mut len).ok()?;
+                if let Some(out) = &mut capture {
+                    out.extend_from_slice(&len);
                 }
+                skip = usize::from(u16::from_be_bytes(len).checked_sub(2)?);
             }
         }
     }
 }
 
+fn scan_end(input: &mut impl BufRead) -> Option<()> {
+    scan(input, None, false)
+}
+
 fn find_soi(input: &mut impl BufRead) -> bool {
-    loop {
-        if input.skip_until(0xff).ok().is_none_or(|n| n == 0) {
-            return false;
-        }
-        let Some(mut next) = read_byte(input) else {
-            return false;
-        };
-        while next == 0xff {
-            let Some(b) = read_byte(input) else {
-                return false;
-            };
-            next = b;
-        }
-        if next == 0xd8 {
-            return true;
-        }
+    scan(input, None, true).is_some()
+}
+
+struct Capture<'a, R>(R, &'a mut Vec<u8>);
+impl<R: Read> Read for Capture<'_, R> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(output)?;
+        self.1.extend_from_slice(&output[..n]);
+        Ok(n)
     }
 }
 
-pub fn jpeg_pair(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Metadata, Vec<u8>)> {
-    let (meta, start, size) = jpeg_layout(&mut file, markers)?;
-    markers.span = Some((start, size));
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut data = vec![0; size as usize];
-    file.read_exact(&mut data).ok()?;
-    Some((meta, data))
+const MAX_SCAN: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum Keep {
+    Layout,
+    Bytes,
+    Profiles,
 }
 
-fn jpeg_layout(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Metadata, u64, u64)> {
-    const MAX: u64 = 128 * 1024 * 1024;
-    let base = header(&mut file, None)?;
+struct Candidate {
+    start: u64,
+    size: u64,
+    gamut: Option<f32>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Selection {
+    marked: bool,
+    candidate: Option<(Metadata, Candidate)>,
+}
+
+impl Selection {
+    // Prefer explicit reconstruction metadata. If metadata lives on the
+    // primary, an unmarked fallback must be the only appended JPEG.
+    fn consider(&mut self, base: &Header, gain: &Header, image: Candidate, first: bool) -> bool {
+        let ratio = base.ratio.or(gain.ratio).unwrap_or(2.0);
+        if let Some(meta) = gain
+            .iso
+            .or(gain.xmp)
+            .or_else(|| gain.apple.then(|| apple::metadata(ratio)))
+        {
+            self.candidate = Some((meta, image));
+            return true;
+        }
+        if first || gain.marked {
+            self.marked = gain.marked;
+            let meta = base.iso.or(base.xmp).or_else(|| {
+                base.apple
+                    .then(|| apple::metadata(base.ratio.unwrap_or(2.0)))
+            });
+            self.candidate = meta.map(|m| (m, image));
+        } else if !self.marked {
+            self.candidate = None;
+        }
+        false
+    }
+}
+
+fn appended(
+    file: &mut (impl BufRead + Seek),
+    base: &Header,
+    markers: &mut Jpeg,
+    keep: Keep,
+    origin: u64,
+    index: Option<&mpf::Index>,
+) -> Option<Selection> {
+    let mut choice = Selection::default();
+    let mut position = 0;
+    if let Some(index) = index {
+        // Check the primary boundary without scanning its compressed payload.
+        if index.primary < origin + 2 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(index.primary - 2)).ok()?;
+        let mut eoi = [0; 2];
+        file.read_exact(&mut eoi).ok()?;
+        if eoi != [0xff, 0xd9] {
+            return None;
+        }
+        position = index.primary;
+    }
+    let mut input = file.take(MAX_SCAN);
+    if index.is_none() {
+        scan_end(&mut input)?;
+    }
+    for i in 0..32 {
+        let start = if let Some(index) = index {
+            let Some(&(start, size)) = index.images.get(i) else {
+                break;
+            };
+            if start != position {
+                input.get_mut().seek(SeekFrom::Start(start)).ok()?;
+            }
+            position = start + size;
+            input.set_limit(size);
+            start
+        } else {
+            if !find_soi(&mut input) {
+                break;
+            }
+            origin + MAX_SCAN - input.limit() - 2
+        };
+        // Only sequential scanning has already consumed the SOI.
+        let prefix: &[u8] = if index.is_none() { &[0xff, 0xd8] } else { &[] };
+        let before = input.limit() + prefix.len() as u64;
+        let mut stream = prefix.chain(&mut input);
+        let mut bytes = Vec::new();
+        let gain = match keep {
+            Keep::Layout => header(&mut stream, None),
+            Keep::Profiles => header(&mut stream, Some(&mut bytes)),
+            Keep::Bytes => header(&mut Capture(stream, &mut bytes), None),
+        };
+        let Some(gain) = gain else {
+            return index.is_none().then_some(choice);
+        };
+        markers.iso |= gain.iso_marker;
+        markers.adobe |= gain.adobe;
+        markers.apple |= gain.apple;
+        let capture = matches!(keep, Keep::Bytes)
+            && (gain.iso.is_some()
+                || gain.xmp.is_some()
+                || gain.apple
+                || ((i == 0 || gain.marked)
+                    && (base.iso.is_some() || base.xmp.is_some() || base.apple)));
+        // Verify the exact secondary EOI while consuming the payload. An
+        // oversized MP entry may also end with FF D9 after a second JPEG.
+        if scan(&mut input, capture.then_some(&mut bytes), false).is_none() {
+            return index.is_none().then_some(choice);
+        }
+        if index.is_some() && input.limit() != 0 {
+            return None;
+        }
+        let image = Candidate {
+            start,
+            size: before - input.limit(),
+            gamut: gain.gamut,
+            bytes,
+        };
+        if choice.consider(base, &gain, image, i == 0) {
+            break;
+        }
+    }
+    Some(choice)
+}
+
+fn locate(
+    mut file: impl BufRead + Seek,
+    markers: &mut Jpeg,
+    keep: Keep,
+    profile: Option<&mut Vec<u8>>,
+) -> Option<(Metadata, Vec<u8>)> {
+    let base = header(&mut file, profile)?;
     *markers = Jpeg {
         no_exif: !base.possible_exif,
         icc: base.icc,
@@ -365,77 +588,158 @@ fn jpeg_layout(mut file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Met
         span: None,
     };
     let origin = file.stream_position().ok()?;
-    let mut input = (&mut file).take(MAX);
-    scan_end(&mut input)?;
-    let mut fallback = None;
-    let mut selected = None;
-    // An appended preview may itself carry a version-only XMP. Prefer
-    // explicit reconstruction metadata and accept only a unique unmarked
-    // image when the metadata lives on the primary.
-    for index in 0..32 {
-        if !find_soi(&mut input) {
-            break;
+    let mut trial = *markers;
+    let indexed = base
+        .index
+        .as_ref()
+        .and_then(|index| appended(&mut file, &base, &mut trial, keep, origin, Some(index)));
+    let choice = if let Some(choice) = indexed {
+        *markers = trial;
+        choice
+    } else {
+        if base.index.is_some() {
+            file.seek(SeekFrom::Start(origin)).ok()?;
         }
-        let start = MAX - input.limit() - 2;
-        let mut stream = std::io::Cursor::new([0xff, 0xd8]).chain(&mut input);
-        let Some(gain) = header(&mut stream, None) else {
-            break;
-        };
-        markers.iso |= gain.iso_marker;
-        markers.adobe |= gain.adobe;
-        markers.apple |= gain.apple;
-        if scan_end(&mut stream).is_none() {
-            break;
-        }
-        let span = (start, MAX - input.limit() - start, gain.gamut);
-        if let Some(meta) = gain.iso.or(gain.xmp).or_else(|| {
-            gain.apple
-                .then(|| apple::metadata(base.ratio.or(gain.ratio).unwrap_or(2.0)))
-        }) {
-            selected = Some((span, meta));
-            break;
-        }
-        if index == 0 || gain.marked {
-            fallback = Some((span, gain.marked));
-        } else if !fallback.is_some_and(|(_, marked)| marked) {
-            fallback = None;
-        }
-    }
-    let ((start, size, gamut), mut meta) = selected.or_else(|| {
-        let (span, _) = fallback?;
-        Some((
-            span,
-            base.iso.or(base.xmp).or_else(|| {
-                base.apple
-                    .then(|| apple::metadata(base.ratio.unwrap_or(2.0)))
-            })?,
-        ))
-    })?;
+        appended(&mut file, &base, markers, keep, origin, None)?
+    };
+    let (mut meta, image) = choice.candidate?;
+    markers.span = Some((image.start, image.size));
     meta.base_gamut = base.gamut.unwrap_or(0.0);
     meta.rec709 = base.rec709;
-    meta.alternate_gamut = gamut.unwrap_or(1.0);
-    Some((meta, origin + start, size))
+    meta.alternate_gamut = image.gamut.unwrap_or(1.0);
+    Some((meta, image.bytes))
+}
+
+pub fn jpeg_pair(file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Metadata, Vec<u8>)> {
+    locate(file, markers, Keep::Bytes, None)
+}
+
+fn jpeg_layout(file: impl BufRead + Seek, markers: &mut Jpeg) -> Option<(Metadata, u64, u64)> {
+    let (meta, _) = locate(file, markers, Keep::Layout, None)?;
+    let (start, size) = markers.span?;
+    Some((meta, start, size))
 }
 
 pub fn jpeg_profiles(path: &Path) -> Option<(Metadata, [Vec<u8>; 2])> {
-    let mut file = BufReader::new(File::open(path).ok()?);
-    let (meta, start, size) = jpeg_layout(&mut file, &mut Jpeg::default())?;
+    let file = BufReader::with_capacity(64 << 10, File::open(path).ok()?);
+    let mut primary = Vec::new();
+    let (meta, map) = locate(
+        file,
+        &mut Jpeg::default(),
+        Keep::Profiles,
+        Some(&mut primary),
+    )?;
     if meta.apple
         || meta.headroom[0].partial_cmp(&meta.headroom[1]) != Some(std::cmp::Ordering::Less)
     {
         return None;
     }
-    let mut profiles = [Vec::new(), Vec::new()];
-    file.rewind().ok()?;
-    header(&mut file, Some(&mut profiles[0]))?;
-    file.seek(SeekFrom::Start(start)).ok()?;
-    header(&mut file.take(size), Some(&mut profiles[1]))?;
-    Some((meta, profiles))
+    Some((meta, [primary, map]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xmp_prefers_iso_and_never_mixes_partial_namespaces() {
+        let packet = br#"<x xmlns:a="http://ns.adobe.com/hdr-gain-map/1.0/"
+            xmlns:i="http://ns.iso.org/iso21496-1/1.0/"
+            a:GainMapMax="5" a:Gamma="3" i:GainMapMax="2" i:OffsetSdr="0.4"
+            i:OffsetSDR="0.25" i:BaseRenditionIsHdr="true">
+            <i:HdrCapacityMax>4</i:HdrCapacityMax></x>"#;
+        let m = Metadata::adobe(packet).unwrap();
+        assert_eq!(m.headroom, [4., 0.]);
+        assert_eq!(m.params[1][0], -2.);
+        assert_eq!(m.params[2][0], 1.);
+        assert_eq!(m.params[4][0], 0.25);
+    }
+
+    #[test]
+    fn mpf_seeks_over_the_primary_and_reads_the_gain_only_once() {
+        use std::io::{self, Cursor};
+        struct Counted<'a>(Cursor<&'a [u8]>, usize);
+        impl Read for Counted<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(bytes)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Counted<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        let packet = br#"<x xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:GainMapMax="2"/>"#;
+        let mut map = vec![0xff, 0xd8, 0xff, 0xe1];
+        map.extend(((packet.len() + 2) as u16).to_be_bytes());
+        map.extend(packet);
+        map.extend([0xff, 0xda, 0, 2]);
+        map.resize(1024, 1);
+        map.extend([0xff, 0xd9]);
+        for little in [false, true] {
+            let word = if little {
+                u16::to_le_bytes
+            } else {
+                u16::to_be_bytes
+            };
+            let long = if little {
+                u32::to_le_bytes
+            } else {
+                u32::to_be_bytes
+            };
+            let mut bytes = b"\xff\xd8\xff\xe2\0\x4cMPF\0".to_vec();
+            let tiff = bytes.len();
+            bytes.extend(if little { b"II*\0" } else { b"MM\0*" });
+            bytes.extend(long(8));
+            bytes.extend(word(2));
+            for (tag, kind, count, value) in [(0xb001, 4, 1, 2), (0xb002, 7, 32, 38)] {
+                bytes.extend(word(tag));
+                bytes.extend(word(kind));
+                bytes.extend(long(count));
+                bytes.extend(long(value));
+            }
+            bytes.extend(long(0));
+            for v in [0, 4096, 0, 0, 0, map.len() as u32, 4096 - tiff as u32, 0] {
+                bytes.extend(long(v));
+            }
+            assert_eq!(bytes.len(), tiff + 70);
+            bytes.extend([0xff, 0xda, 0, 2]);
+            bytes.resize(4094, 1);
+            bytes.extend([0xff, 0xd9]);
+            bytes.extend(&map);
+            let mut input = BufReader::with_capacity(13, Counted(Cursor::new(&bytes), 0));
+            let mut markers = Jpeg::default();
+            assert_eq!(jpeg_pair(&mut input, &mut markers).unwrap().1, map);
+            assert_eq!(markers.span, Some((4096, map.len() as u64)));
+            assert!(input.get_ref().1 < 128 + map.len());
+
+            // A bad length spans two complete JPEGs, ending at a valid EOI.
+            // All three consumers must recover the exact first image.
+            let mut oversized = bytes.clone();
+            oversized.extend(&map);
+            oversized[tiff + 58..tiff + 62].copy_from_slice(&long(2 * map.len() as u32));
+            for keep in [Keep::Bytes, Keep::Layout, Keep::Profiles] {
+                let (_, payload) =
+                    locate(Cursor::new(&oversized), &mut markers, keep, None).unwrap();
+                assert_eq!(markers.span, Some((4096, map.len() as u64)));
+                if matches!(keep, Keep::Bytes) {
+                    assert_eq!(payload, map);
+                }
+            }
+
+            // A legal-looking index pointing one byte into the map must
+            // fall back to scanning from the original primary SOS.
+            bytes[tiff + 62..tiff + 66].copy_from_slice(&long(4097 - tiff as u32));
+            for capacity in 1..=13 {
+                let mut input = BufReader::with_capacity(capacity, Counted(Cursor::new(&bytes), 0));
+                assert_eq!(jpeg_pair(&mut input, &mut markers).unwrap().1, map);
+                assert_eq!(markers.span, Some((4096, map.len() as u64)));
+                assert!(input.get_ref().1 < 64 + bytes.len());
+            }
+        }
+    }
 
     #[test]
     fn iso_fractions_channels_and_invalid_fields() {
@@ -531,6 +835,13 @@ mod tests {
         scan_end(&mut bytes).unwrap();
         assert_eq!(bytes, &[0xff, 0xd8]);
         assert!(scan_end(&mut &data[..13]).is_none());
+        for capacity in 1..=data.len() {
+            let mut input = BufReader::with_capacity(capacity, data.as_slice());
+            let mut captured = Vec::new();
+            scan(&mut input, Some(&mut captured), false).unwrap();
+            assert_eq!(captured, data[..14]);
+            assert!(find_soi(&mut input));
+        }
     }
 
     #[test]

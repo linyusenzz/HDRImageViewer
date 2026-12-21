@@ -4,6 +4,67 @@ use super::*;
 type Point = (f64, f64);
 const PAN_THRESHOLD: f64 = 3.;
 
+// Store the latest sample for each of the two contacts supported by
+// Contacts. Crop and divider drags are absolute and only need one slot.
+type Sample = (u32, Point);
+
+#[derive(Default)]
+pub(super) struct Moves {
+    active: Cell<[Option<u32>; 2]>,
+    contacts: [Cell<Option<Sample>>; 2],
+    pub observing: Cell<bool>,
+    pub sampled: Cell<bool>,
+    pub crop: Cell<Option<Point>>,
+    pub split: Cell<Option<f32>>,
+}
+
+impl Moves {
+    pub fn pending(&self) -> bool {
+        self.crop.get().is_some()
+            || self.split.get().is_some()
+            || self.contacts.iter().any(|p| p.get().is_some())
+    }
+
+    // Snapshot moves in the event callback. By the time the message is
+    // dispatched, a newer sample may already belong to a different gesture.
+    pub fn transition(&self, contact: Contact) -> impl Iterator<Item = Contact> + use<> {
+        let mut active = self.active.get();
+        match contact {
+            Contact::Down(id, _) if !active.contains(&Some(id)) => {
+                if let Some(slot) = active.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some(id);
+                }
+            }
+            Contact::Up(id) => {
+                if let Some(i) = active.iter().position(|&p| p == Some(id)) {
+                    active[i] = None;
+                }
+            }
+            Contact::Cancel => active = [None; 2],
+            _ => {}
+        }
+        self.active.set(active);
+        self.take().chain(std::iter::once(contact))
+    }
+
+    pub fn record(&self, id: u32, point: Point) -> bool {
+        let Some(i) = self.active.get().iter().position(|&p| p == Some(id)) else {
+            return false;
+        };
+        let wake = !self.observing.get() && !self.pending();
+        self.contacts[i].set(Some((id, point)));
+        wake
+    }
+
+    pub fn take(&self) -> impl Iterator<Item = Contact> + use<> {
+        let points = self.contacts.each_ref().map(Cell::take);
+        points
+            .into_iter()
+            .flatten()
+            .map(|(id, point)| Contact::Move(id, point))
+    }
+}
+
 pub enum Contact {
     Down(u32, Point),
     Move(u32, Point),
@@ -192,6 +253,49 @@ impl Viewer {
 mod tests {
     use super::*;
     use Contact::*;
+
+    #[test]
+    fn high_rate_moves_keep_both_contacts_and_wake_only_once() {
+        let moves = Moves::default();
+        for id in [42, 7, 3] {
+            assert_eq!(moves.transition(Down(id, (0., 0.))).count(), 1);
+        }
+        assert!(!moves.record(3, (0., 0.)));
+        assert!(moves.record(42, (0., 0.)));
+        for i in 1..1000 {
+            assert!(!moves.record(42, (i as f64, 1.)));
+            assert!(!moves.record(7, (2., i as f64)));
+        }
+        let mut samples = moves.take();
+        assert!(matches!(samples.next(), Some(Move(42, (999., 1.)))));
+        assert!(matches!(samples.next(), Some(Move(7, (2., 999.)))));
+        assert!(samples.next().is_none());
+        assert!(!moves.pending());
+        moves.observing.set(true);
+        assert!(!moves.record(7, (3., 4.)));
+        assert!(moves.pending());
+    }
+
+    #[test]
+    fn pending_pan_precedes_pinch_even_if_events_queue_before_dispatch() {
+        let moves = Moves::default();
+        let mut c = Contacts::default();
+        let down = moves.transition(Down(1, (0., 0.)));
+        assert!(moves.record(1, (30., 0.)));
+        let pinch = moves.transition(Down(2, (100., 0.)));
+        assert!(moves.record(2, (170., 0.)));
+        let up = moves.transition(Up(2));
+        let mut motions = down
+            .chain(pinch)
+            .chain(up)
+            .filter_map(|p| c.update(p, true));
+        let pan = motions.next().unwrap();
+        assert_eq!((pan.to, pan.scale), ((30., 0.), None));
+        assert_eq!(motions.next().unwrap().scale, Some(2.));
+        assert!(motions.next().is_none());
+        assert!(!moves.record(2, (10., 0.)));
+        assert!(!moves.pending());
+    }
 
     #[test]
     fn pan_starts_at_three_dips_on_either_axis_and_includes_the_first_move() {

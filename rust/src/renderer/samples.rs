@@ -8,9 +8,9 @@ type Rgb = [f32; 3];
 
 enum GainSamples {
     Raw(Vec<Rgb>),
-    Byte {
-        codes: Vec<[u8; 3]>,
-        curves: Box<[Rgb; 256]>,
+    Table {
+        codes: Vec<[u16; 3]>,
+        curves: Vec<Rgb>,
     },
 }
 
@@ -24,7 +24,7 @@ pub(super) struct Grid {
     size: (usize, usize),
     primary: Vec<Rgb>,
     map: GainSamples,
-    measured: RefCell<Option<Measurements>>,
+    measured: RefCell<[Option<Measurements>; 2]>,
     transparent: bool,
 }
 
@@ -312,16 +312,21 @@ impl Grid {
             let primary: Option<[f32; 256]> = (!is_hlg_base && use_table(encoding))
                 .then(|| std::array::from_fn(|v| decode_base_channel(v as f32 / 255.)));
             let index = |v: f32| (v * 255. + 0.5) as u8;
-            // Store exact byte indices instead of expanding a log gain for
-            // each sample. A new display weight needs only 256 exp2 calls
-            // per channel, even when the viewer moves between displays.
+            // Preserve the original quantization so a change in weight
+            // only evaluates exp2 once per channel and distinct code.
+            let maximum = match aux_encoding {
+                Encoding::Unorm { bits: 10, .. } if self.primary.len() >= 2048 => Some(1023),
+                e if use_table(e) => Some(255),
+                _ => None,
+            };
             let mut map = aux.primary;
-            self.map = if use_table(aux_encoding) {
-                let curves = Box::new(std::array::from_fn(|v| {
-                    std::array::from_fn(|i| decode_gain(v as f32 / 255., i))
-                }));
-                GainSamples::Byte {
-                    codes: map.iter().map(|pixel| pixel.map(index)).collect(),
+            self.map = if let Some(max) = maximum {
+                let curves = (0..=max)
+                    .map(|v| std::array::from_fn(|i| decode_gain(v as f32 / max as f32, i)))
+                    .collect();
+                let code = |v: f32| (v.clamp(0., 1.) * max as f32 + 0.5) as u16;
+                GainSamples::Table {
+                    codes: map.iter().map(|p| p.map(code)).collect(),
                     curves,
                 }
             } else {
@@ -404,12 +409,19 @@ impl Grid {
         // parameter is either gain weight, HLG target peak, or zero for
         // display-independent linear/PQ. Reference white is applied afterwards.
         let mut cached = self.measured.borrow_mut();
-        if cached
-            .as_ref()
-            .is_none_or(|m| m.parameter != parameter || m.clip != clip)
-        {
+        let matches = |entry: &Option<Measurements>| {
+            entry.as_ref().is_some_and(|m| {
+                m.parameter == parameter
+                    && m.clip == clip
+                    && (viewport.is_none() || !m.luma.is_empty())
+            })
+        };
+        if !matches(&cached[0]) {
+            cached.swap(0, 1);
+        }
+        if !matches(&cached[0]) {
             let mut peaks = Vec::with_capacity(self.primary.len());
-            let mut luma = Vec::with_capacity(self.primary.len());
+            let mut luma = viewport.map(|_| Vec::with_capacity(self.primary.len()));
             let mut peak = 0f32;
             let mut sum = 0f64;
             let weights = match gamut as u8 {
@@ -430,9 +442,10 @@ impl Grid {
                 }
             };
             let lookup = match (&self.map, meta) {
-                (GainSamples::Byte { codes, curves }, Some(m)) => {
-                    Some((codes, curves.map(|v| factors(v, m))))
-                }
+                (GainSamples::Table { codes, curves }, Some(m)) => Some((
+                    codes,
+                    curves.iter().map(|&v| factors(v, m)).collect::<Vec<_>>(),
+                )),
                 _ => None,
             };
             for (i, &base) in self.primary.iter().enumerate() {
@@ -466,13 +479,14 @@ impl Grid {
                 let [r, g, b] = rgb;
                 let high = r.max(g).max(b).max(0.);
                 let y = dot(rgb, BT709).max(0.);
-                if high.is_finite() && y.is_finite() {
+                let valid = high.is_finite() && y.is_finite();
+                if valid {
                     peak = peak.max(high);
                     sum += f64::from(y);
                     peaks.push(high);
-                    luma.push(y);
-                } else {
-                    luma.push(0.);
+                }
+                if let Some(luma) = &mut luma {
+                    luma.push(if valid { y } else { 0. });
                 }
             }
             let average = (sum / peaks.len().max(1) as f64) as f32;
@@ -482,10 +496,10 @@ impl Grid {
                 let index = ((peaks.len() - 1) as f32 * 0.995).round_ties_even() as usize;
                 *peaks.select_nth_unstable_by(index, f32::total_cmp).1
             };
-            *cached = Some(Measurements {
+            cached[0] = Some(Measurements {
                 parameter,
                 clip,
-                luma,
+                luma: luma.unwrap_or_default(),
                 stats: Stats {
                     peak,
                     percentile,
@@ -493,7 +507,7 @@ impl Grid {
                 },
             });
         }
-        let measured = cached.as_ref().unwrap();
+        let measured = cached[0].as_ref().unwrap();
         let mut stats = measured.stats;
         if let Some([w, h, x, y]) = viewport
             && (w > 1. || h > 1.)
@@ -679,19 +693,21 @@ mod tests {
                         primary
                     };
                     let scalar = decode(256);
-                    let fast = decode(512);
+                    let fast = decode(if aux == 10 { 2048 } else { 512 });
                     assert_eq!(&fast.primary[..256], scalar.primary);
                     for weight in [0., 0.125, 0.45, 1.] {
                         for clip in [false, true] {
-                            let stats = |g: &Grid| g.stats(Some(meta), gamut, weight, clip, None);
+                            let stats = |g: &Grid| {
+                                g.stats(Some(meta), gamut, weight, clip, Some([1., 1., 0., 0.]))
+                            };
                             let a = stats(&scalar);
                             let b = stats(&fast);
                             assert_eq!(a.peak, b.peak);
                             assert_eq!(a.average, b.average);
                             let samples = scalar.measured.borrow();
-                            let expected = &samples.as_ref().unwrap().luma;
+                            let expected = &samples[0].as_ref().unwrap().luma;
                             let expanded = fast.measured.borrow();
-                            assert_eq!(&expanded.as_ref().unwrap().luma[..256], expected);
+                            assert_eq!(&expanded[0].as_ref().unwrap().luma[..256], expected);
                         }
                     }
                 }
@@ -816,6 +832,28 @@ mod tests {
                 [0., 1., 0.]
             ]
         );
+    }
+
+    #[test]
+    fn split_hlg_keeps_both_peaks_and_only_abl_builds_luma() {
+        let grid = Grid {
+            size: (2, 1),
+            primary: vec![[1.; 3], [0.1; 3]],
+            ..Grid::transparent_marker()
+        };
+        for target in [1000., 400., 1000.] {
+            grid.stats(None, 2., target, false, None);
+        }
+        {
+            let cached = grid.measured.borrow();
+            for (entry, target) in cached.iter().zip([1000., 400.]) {
+                let m = entry.as_ref().unwrap();
+                assert_eq!(m.parameter, target);
+                assert!(m.luma.is_empty());
+            }
+        }
+        grid.stats(None, 2., 1000., false, Some([1., 1., 0., 0.]));
+        assert_eq!(grid.measured.borrow()[0].as_ref().unwrap().luma.len(), 2);
     }
 
     #[test]

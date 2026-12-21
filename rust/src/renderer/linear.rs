@@ -12,9 +12,7 @@ pub(super) struct Linear {
 struct Shaders {
     full: ID3D11PixelShader,
     half: ID3D11PixelShader,
-    display: ID3D11PixelShader,
     tile: ID3D11PixelShader,
-    sampler: ID3D11SamplerState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,7 +43,6 @@ pub(super) fn needs_area(texture: &Texture, size: (u32, u32), layout: [f32; 4]) 
 
 pub(super) struct Preview<'a> {
     pub(super) shader: &'a ID3D11PixelShader,
-    pub(super) sampler: &'a ID3D11SamplerState,
     pub(super) view: ID3D11ShaderResourceView,
     tile: Option<[f32; 4]>,
 }
@@ -112,6 +109,13 @@ impl Region {
 }
 
 impl Linear {
+    pub(super) fn cached_bytes(&self) -> u64 {
+        self.cached
+            .borrow()
+            .as_ref()
+            .map_or(0, |e| e.region.bytes())
+    }
+
     pub(super) fn clear(&self) {
         self.cached.borrow_mut().take();
     }
@@ -121,6 +125,7 @@ impl Linear {
         r: &'a Renderer,
         texture: &Texture,
         scene: &Scene,
+        current: bool,
     ) -> Option<Preview<'a>> {
         debug_assert!(scene.export.is_none() && !texture.has_gain() && texture.strips.is_none());
         let (w, h) = texture.dimensions();
@@ -130,7 +135,6 @@ impl Linear {
             .get_or_init(|| Shaders::new(&r.device).ok())
             .as_ref()?;
         let mut cache = self.cached.borrow_mut();
-        let current = r.texture.as_ref().is_some_and(|t| std::ptr::eq(t, texture));
         // Only the current immutable source can populate this cache. Selecting
         // or replacing it clears the entry. Compaction of neighbours is transient.
         let view = if current
@@ -145,6 +149,9 @@ impl Linear {
                     .is_some_and(|e| e.region.bytes() + region.bytes() > PREVIEW_BUDGET)
             {
                 cache.take();
+            }
+            if !current && r.wide.cached_bytes() + region.bytes() > PREVIEW_BUDGET {
+                r.wide.clear();
             }
             let view = shaders.convert(r, texture, region).ok()?;
             if current {
@@ -162,10 +169,9 @@ impl Linear {
             shader: if tile.is_some() {
                 &shaders.tile
             } else {
-                &shaders.display
+                &r.base_shader
             },
             view,
-            sampler: &shaders.sampler,
             tile,
         })
     }
@@ -173,20 +179,13 @@ impl Linear {
 
 impl Shaders {
     fn new(device: &ID3D11Device) -> WinResult<Self> {
-        let desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_ANISOTROPIC,
-            MaxAnisotropy: 4,
-            ..sampler_desc()
-        };
         unsafe {
             let shader =
                 |code: &[u8]| created(|out| device.CreatePixelShader(code, None, Some(out)));
             Ok(Self {
                 full: shader(include_bytes!("../../shaders/Linear1.PS.cso"))?,
                 half: shader(include_bytes!("../../shaders/Linear2.PS.cso"))?,
-                display: shader(include_bytes!("../../shaders/LinearDisplay.PS.cso"))?,
                 tile: shader(include_bytes!("../../shaders/Tile.PS.cso"))?,
-                sampler: created(|out| device.CreateSamplerState(&desc, Some(out)))?,
             })
         }
     }
@@ -230,6 +229,7 @@ impl Shaders {
             let tex = created(|out| r.device.CreateTexture2D(&desc, None, Some(out)))?;
             let view = created(|out| r.device.CreateShaderResourceView(&tex, None, Some(out)))?;
             let target = created(|out| r.device.CreateRenderTargetView(&tex, None, Some(out)))?;
+            r.write_constants(&c)?;
             let ctx = &r.context;
             ctx.OMSetRenderTargets(Some(&[Some(target)]), None);
             ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -240,7 +240,6 @@ impl Shaders {
             }]));
             ctx.PSSetShader(shader, None);
             ctx.PSSetShaderResources(0, Some(&[Some(texture.view.clone()), None]));
-            ctx.UpdateSubresource(&r.constants, 0, None, (&raw const c).cast(), 0, 0);
             ctx.Draw(3, 0);
             ctx.PSSetShaderResources(0, Some(&[None, None]));
             ctx.OMSetRenderTargets(None, None);
@@ -299,6 +298,7 @@ mod tests {
             r.load(&Image {
                 width: 20_000,
                 height: 10,
+                has_alpha: true,
                 pixels: Pixels::Encoded16(
                     [black, black, black, alpha, white, white, white, u16::MAX].repeat(100_000),
                     Color::png([9, 18, 0, full_range]),
@@ -333,6 +333,7 @@ mod tests {
         r.load(&Image {
             width: 3073,
             height: 2080,
+            has_alpha: true,
             pixels: Pixels::Half(pair.repeat(1040), 0.),
         })
         .unwrap();
@@ -359,6 +360,7 @@ mod tests {
         r.load(&Image {
             width: 512,
             height: 512,
+            has_alpha: true,
             pixels: Pixels::Encoded16(pixels, Color::cicp(1, 16)),
         })
         .unwrap();
@@ -367,6 +369,9 @@ mod tests {
             assert!((samples::half(pixel[0]) - expected).abs() < 0.002);
         }
         let view = r.linear.cached.borrow().as_ref().unwrap().view.clone();
+        r.resize(24, 24).unwrap();
+        readback(&r).unwrap();
+        assert_eq!(view, r.linear.cached.borrow().as_ref().unwrap().view);
         r.cache_active_fit();
         assert_eq!(view, r.linear.cached.borrow().as_ref().unwrap().view);
         r.controls.prefs.mode = Mode::Sdr;
@@ -375,14 +380,18 @@ mod tests {
         r.load(&Image {
             width: 512,
             height: 512,
+            has_alpha: true,
             pixels: Pixels::Rgba8([0, 255, 0, 255].repeat(512 * 512)),
         })
         .unwrap();
         assert!(r.linear.cached.borrow().is_none());
         let pixel = readback(&r).unwrap()[0].map(samples::half);
         assert!(pixel[1] > 0.9 && pixel[0] < 0.002);
+        let reduced = r.linear.cached.borrow().as_ref().unwrap().view.clone();
         r.resize(1024, 1024).unwrap();
-        assert!(r.linear.cached.borrow().is_none());
+        assert_eq!(reduced, r.linear.cached.borrow().as_ref().unwrap().view);
+        readback(&r).unwrap();
+        assert_ne!(reduced, r.linear.cached.borrow().as_ref().unwrap().view);
     }
 
     #[test]
@@ -394,6 +403,7 @@ mod tests {
         r.load(&Image {
             width: 1024,
             height: 1024,
+            has_alpha: true,
             pixels: Pixels::Half(pixels, 0.),
         })
         .unwrap();
@@ -411,6 +421,7 @@ mod tests {
         r.load(&Image {
             width: 512,
             height: 512,
+            has_alpha: true,
             pixels: Pixels::Rgba8([255, 0, 0, 255, 0, 255, 0, 0].repeat(512 * 256)),
         })
         .unwrap();
@@ -444,6 +455,7 @@ mod tests {
         r.load(&Image {
             width: 4000,
             height: 3000,
+            has_alpha: true,
             pixels: Pixels::Encoded16(pixels, Color::cicp(1, 16)),
         })
         .unwrap();

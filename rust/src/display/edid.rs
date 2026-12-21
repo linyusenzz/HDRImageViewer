@@ -1,7 +1,7 @@
 //! Read only the active target of the viewer's monitor. A duplicate display
 //! path or missing metadata must not import another screen's brightness.
 use super::*;
-use std::ptr;
+use std::{collections::BTreeMap, ptr, sync::Mutex};
 use windows::Devices::Display::{DisplayMonitor, DisplayMonitorDescriptorKind};
 
 const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
@@ -45,11 +45,58 @@ pub(super) struct Limits {
     pub sustained: Option<f32>,
 }
 
-pub(super) fn read(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<Limits> {
-    parse(&descriptor(target)?)
+#[derive(Default)]
+struct Cache {
+    generation: u64,
+    limits: BTreeMap<Vec<u16>, Limits>,
 }
 
-pub(super) fn descriptor(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<Vec<u8>> {
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    generation: 0,
+    limits: BTreeMap::new(),
+});
+
+impl Cache {
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.limits.clear();
+    }
+}
+
+pub(super) fn invalidate() {
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn cached(
+    cache: &Mutex<Cache>,
+    path: Vec<u16>,
+    lookup: impl FnOnce(&[u16]) -> Option<Limits>,
+) -> Option<Limits> {
+    let generation = {
+        let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(limits) = cache.limits.get(&path) {
+            return Some(*limits);
+        }
+        cache.generation
+    };
+    // Never hold the lock across a WinRT/registry query. A display change
+    // can invalidate an in-flight lookup even if the device path is reused.
+    let limits = lookup(&path)?;
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.generation != generation {
+        return None;
+    }
+    cache.limits.insert(path, limits);
+    Some(limits)
+}
+
+pub(super) fn read(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<Limits> {
+    cached(&CACHE, monitor_path(target)?, |path| {
+        parse(&descriptor(path)?)
+    })
+}
+
+pub(super) fn monitor_path(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<Vec<u16>> {
     let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -66,7 +113,10 @@ pub(super) fn descriptor(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Option<Vec<u
     if end == 0 {
         return None;
     }
-    let path = &name.monitorDevicePath[..end];
+    Some(name.monitorDevicePath[..end].to_vec())
+}
+
+pub(super) fn descriptor(path: &[u16]) -> Option<Vec<u8>> {
     if let Some(bytes) = winrt_descriptor(path)
         && !bytes.is_empty()
     {
@@ -235,6 +285,25 @@ mod tests {
         block[..12].copy_from_slice(&[2, 3, 12, 0, 0x21, 1, 0xe5, 6, 4, 1, 128, 64]);
         check(block);
         data
+    }
+
+    #[test]
+    fn limits_cache_is_per_path_and_rejects_stale_reads_after_display_change() {
+        let cache = Mutex::new(Cache::default());
+        let limits = parse(&fixture());
+        assert_eq!(cached(&cache, vec![1], |_| None), None);
+        assert_eq!(cached(&cache, vec![1], |_| limits), limits);
+        assert_eq!(cached(&cache, vec![1], |_| panic!("cache miss")), limits);
+        assert_eq!(
+            cached(&cache, vec![2], |_| {
+                cache.lock().unwrap().clear();
+                limits
+            }),
+            None
+        );
+        for path in [1, 2] {
+            assert_eq!(cached(&cache, vec![path], |_| None), None);
+        }
     }
 
     #[test]

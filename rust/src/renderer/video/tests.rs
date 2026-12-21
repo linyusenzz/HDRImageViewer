@@ -58,11 +58,59 @@ fn rejected_fp16_reuses_fallback_until_requested_output_changes() {
     assert!(r.video_surface().is_none());
 }
 
+#[test]
+fn video_shader_decodes_bgra_once_and_keeps_fp16_scene_light() {
+    let _apt = Apartment::enter().unwrap();
+    let mut r = Renderer::new(8, 4).unwrap();
+    r.controls.display.white = 2.;
+    r.controls.display.peak = 5.;
+    r.controls.prefs.mode = Mode::Sdr;
+    r.controls.white_nits = Some(400.);
+    for float in [false, true] {
+        r.copy_video(16, 8, float, |_| Ok(())).unwrap();
+        let texture = &r.video.as_ref().unwrap().texture;
+        assert_eq!(texture.is_hdr(), float);
+        let (bytes, stride, expected) = if float {
+            (
+                [0u8, 0x44, 0, 0x44, 0, 0x44, 0, 0x3c].repeat(128),
+                16 * 8,
+                4.,
+            )
+        } else {
+            (
+                [128u8, 128, 128, 255].repeat(128),
+                16 * 4,
+                2. * samples::srgb(128. / 255.),
+            )
+        };
+        // SAFETY: the buffer covers all 16 x 8 pixels in the requested surface format.
+        unsafe {
+            let image = texture.view.GetResource().unwrap();
+            r.context
+                .UpdateSubresource(&image, 0, None, bytes.as_ptr().cast(), stride, 0);
+        }
+        for pixel in readback(&r).unwrap() {
+            let pixel = pixel.map(samples::half);
+            assert!((pixel[1] - expected).abs() < 0.005, "{float} {pixel:?}");
+        }
+    }
+}
+
 // Test the actual Windows codec, player surface, shader, and FP16 back buffer.
 // Explicit HDR output settings keep this independent of the monitor being used.
 #[test]
 #[ignore = "Run test-hdr-motion.ps1 with the Windows HEVC decoder installed"]
 fn media_player_hdr_output() {
+    check_player_output(&["color", "upright", "pq", "hlg", "embedded"]);
+}
+
+#[test]
+#[ignore = "requires the H.264 sample from test-hdr-motion.ps1"]
+fn media_player_sdr_output() {
+    check_player_output(&["sdr709"]);
+}
+
+fn check_player_output(tags: &[&'static str]) {
     let _apt = Apartment::enter().unwrap();
     let dir =
         std::env::var_os("HDR_VIEWER_VIDEO").expect("test-hdr-motion.ps1 sets HDR_VIEWER_VIDEO");
@@ -72,7 +120,7 @@ fn media_player_hdr_output() {
     r.controls.display.peak = 5.;
     r.controls.white_nits = Some(400.);
     r.controls.prefs.mode = Mode::Sdr;
-    for tag in ["color", "upright", "sdr709", "pq", "hlg", "embedded"] {
+    for &tag in tags {
         let key = Key::read(Path::new(&dir).join(format!("{tag}.jpg"))).unwrap();
         let clip = motion::find(
             &key,
@@ -103,9 +151,15 @@ fn media_player_hdr_output() {
                     move |_, args| {
                         let _ = fail.send(Err(args
                             .ok()
-                            .and_then(|a| a.ErrorMessage())
-                            .map(|s| s.to_string_lossy())
-                            .unwrap_or_default()));
+                            .map(|a| {
+                                format!(
+                                    "{tag}: {:?} {:?} {:?}",
+                                    a.Error(),
+                                    a.ExtendedErrorCode(),
+                                    a.ErrorMessage()
+                                )
+                            })
+                            .unwrap_or_else(|_| tag.to_owned())));
                         Ok(())
                     },
                 ),

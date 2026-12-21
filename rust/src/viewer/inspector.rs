@@ -68,42 +68,60 @@ fn exif_display(loaded: bool, exif: Option<&str>) -> &str {
     }
 }
 
-impl Viewer {
-    pub(super) fn inspector_width(&self) -> f64 {
-        if self.chrome.wide() {
-            chrome::INSPECTOR_WIDTH - 20.
-        } else {
-            (self.chrome.width - 32.).clamp(240., 324.)
-        }
+struct MetadataField;
+#[derive(Clone, PartialEq)]
+struct FieldInput {
+    label: &'static str,
+    value: String,
+    shortcuts: ShortcutScope,
+}
+impl Component for MetadataField {
+    type Input = FieldInput;
+    type Message = ();
+    fn create(_: &Self::Input, _: &ComponentContext<Self>) -> Self {
+        Self
     }
-
-    pub(super) fn selectable_text(&self, text: TextBlock) -> Border {
-        self.shortcut_scope(FocusKind::Selectable, text.is_text_selection_enabled(true))
-    }
-
     // Like the release inspector, use a fixed label column for metadata and
     // keep short placeholder values next to their labels.
-    fn field(&self, label: &'static str, value: &str) -> View {
+    fn view(&self, input: &Self::Input, _: &mut ViewContext<Self>) -> View {
         Grid::new()
             .columns([GridLength::Auto, GridLength::STAR])
             .children((
                 TextBlock::new()
-                    .text(label)
+                    .text(input.label)
                     .width(84.)
                     .margin(Thickness::new(0., 0., 12., 0.))
                     .text_wrapping(TextWrapping::Wrap)
                     .opacity(0.8),
-                self.selectable_text(
-                    TextBlock::new()
-                        .text(value)
-                        .text_wrapping(TextWrapping::Wrap),
-                )
-                .grid_column(1),
+                input
+                    .shortcuts
+                    .wrap(
+                        FocusKind::Selectable,
+                        TextBlock::new()
+                            .text(&input.value)
+                            .is_text_selection_enabled(true)
+                            .text_wrapping(TextWrapping::Wrap),
+                    )
+                    .grid_column(1),
             ))
             .into()
     }
+}
 
-    pub(super) fn inspector(&self, ctx: &ViewContext<Self>) -> View {
+struct InspectorHeader;
+#[derive(Clone, PartialEq)]
+struct HeaderInput {
+    selected: usize,
+    action: Callback<Action>,
+    shortcuts: ShortcutScope,
+}
+impl Component for InspectorHeader {
+    type Input = HeaderInput;
+    type Message = ();
+    fn create(_: &Self::Input, _: &ComponentContext<Self>) -> Self {
+        Self
+    }
+    fn view(&self, input: &Self::Input, _: &mut ViewContext<Self>) -> View {
         let tabs = [
             tr!(InspectorTabDetails_Text),
             tr!(InspectorTabAnalysis_Text),
@@ -114,11 +132,13 @@ impl Viewer {
             "InspectorAnalysisTab",
             "InspectorGamutTab",
         ];
-        let selected = self.tab;
-        let header = Grid::new()
+        let selected = input.selected;
+        let select = input.action.clone();
+        let close = input.action.clone();
+        Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .children((
-                self.shortcut_scope(
+                input.shortcuts.wrap(
                     FocusKind::Tabs,
                     SelectorBar::new()
                         .automation_id("InspectorSectionSelector")
@@ -136,9 +156,9 @@ impl Viewer {
                                 })
                                 .collect::<Vec<_>>(),
                         )
-                        .on_selected_text_changed(ctx.callback(
+                        .on_selected_text_changed(Callback::new(
                             move |name: Option<std::rc::Rc<str>>| {
-                                Message::Action(Action::Tab(
+                                select.call(Action::Tab(
                                     tabs.iter()
                                         .position(|&s| Some(s) == name.as_deref())
                                         .unwrap_or(selected),
@@ -153,9 +173,43 @@ impl Viewer {
                 )
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)
-                .on_click(ctx.callback(|()| Message::Action(Action::CloseInspector)))
+                .on_click(Callback::new(move |()| close.call(Action::CloseInspector)))
                 .tooltip(tr!(HideShortcut)),
-            ));
+            ))
+            .into()
+    }
+}
+
+impl Viewer {
+    pub(super) fn inspector_width(&self) -> f64 {
+        if self.chrome.wide() {
+            chrome::INSPECTOR_WIDTH - 20.
+        } else {
+            (self.chrome.width - 32.).clamp(240., 324.)
+        }
+    }
+
+    pub(super) fn selectable_text(&self, text: TextBlock) -> Border {
+        self.shortcut_scope(FocusKind::Selectable, text.is_text_selection_enabled(true))
+    }
+
+    fn field(&self, label: &'static str, value: &str) -> View {
+        View::component::<MetadataField>(FieldInput {
+            label,
+            value: value.to_owned(),
+            shortcuts: self.pending_key.clone(),
+        })
+    }
+
+    pub(super) fn inspector(&self, ctx: &ViewContext<Self>) -> View {
+        let header = component::<InspectorHeader>(
+            "inspector-header",
+            HeaderInput {
+                selected: self.tab,
+                action: ctx.callback(Message::Action),
+                shortcuts: self.pending_key.clone(),
+            },
+        );
         let items = if self.tab == 0 {
             self.details(ctx)
         } else {
@@ -279,12 +333,7 @@ impl Viewer {
             ] {
                 fields.push(self.field(label, &text));
             }
-            let mut status = self
-                .renderer
-                .as_ref()
-                .filter(|_| still.is_some())
-                .map(|r| r.render_status(self.zoom()))
-                .unwrap_or_else(|| tr!(WorkspaceWaiting).into());
+            let mut status = self.diagnostic_status();
             match self.drop_count {
                 Some(0) => status = tr!(StatusDragDropNoSupportedFiles).into(),
                 Some(n) if n > 1 && !self.loading && self.error.is_none() => {
@@ -428,15 +477,22 @@ impl Viewer {
                 tr!(InspectorSectionFile_Header),
                 "FileExpander",
                 vec![
-                    self.selectable_text(
-                        TextBlock::new()
-                            .text(&filename)
-                            .font_size(20.)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .text_wrapping(TextWrapping::WrapWholeWords),
-                    )
-                    .margin(Thickness::new(0., 0., 0., 4.))
-                    .tooltip(path.map(|p| p.to_string_lossy()).unwrap_or_default()),
+                    {
+                        let title = self
+                            .selectable_text(
+                                TextBlock::new()
+                                    .text(&filename)
+                                    .font_size(20.)
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .text_wrapping(TextWrapping::WrapWholeWords),
+                            )
+                            .margin(Thickness::new(0., 0., 0., 4.));
+                        if let Some(path) = path {
+                            title.tooltip(path.to_string_lossy())
+                        } else {
+                            title.into()
+                        }
+                    },
                     self.field(tr!(InspectorLabelFormat_Text), format),
                     self.field(tr!(InspectorLabelDecoder_Text), decoder),
                 ],

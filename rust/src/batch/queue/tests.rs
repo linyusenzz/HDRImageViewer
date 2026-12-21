@@ -9,6 +9,80 @@ use std::{
 };
 
 struct Sandbox(PathBuf);
+
+#[test]
+fn duplicate_tracking_survives_removal_and_readdition() {
+    let temp = Sandbox::new();
+    let first = temp.put("École.png", b"first");
+    let alias = temp.0.join("école.PNG");
+    let other = temp.put("other.png", b"other");
+    let mut queue = Queue::default();
+    queue.add(vec![first.clone(), other.clone()]);
+    queue.add(vec![alias.clone()]);
+    assert_eq!(queue.counts.pending, 2);
+    queue.remove(&HashSet::from([0]));
+    queue.add(vec![alias.clone(), first, other.clone()]);
+    assert_eq!(queue.jobs(), vec![(0, other), (1, alias)]);
+    assert_eq!(queue.counts.pending, 2);
+}
+
+#[test]
+fn name_probe_failure_releases_the_next_ticket() {
+    let temp = Sandbox::new();
+    let mut names = Names::default();
+    let first = names.reserve(Path::new("a/test.png"), None).unwrap();
+    let second = names.reserve(Path::new("b/test.png"), None).unwrap();
+    let other = names.reserve(Path::new("c/other.png"), None).unwrap();
+    let out = temp.out();
+    thread::scope(|scope| {
+        let pending = scope.spawn(|| second.choose(&out, &|| false));
+        assert_eq!(
+            other.choose(&out, &|| false).unwrap(),
+            out.join("other-export.png")
+        );
+        assert!(first.choose(&out, &|| true).is_err());
+        assert_eq!(
+            pending.join().unwrap().unwrap(),
+            out.join("test-export.png")
+        );
+    });
+}
+
+#[test]
+fn workers_respect_codec_memory_and_queue_limits() {
+    use ExportFormat::*;
+    let plenty = 32 << 30;
+    for format in [
+        Pq(Codec::Avif),
+        Hlg(Codec::Avif, 1000),
+        Gain(GainCodec::Avif, false),
+        Gain(GainCodec::Avif, true),
+    ] {
+        assert_eq!(worker_count(Some(format), 20, 32, plenty), 1);
+    }
+    for format in [
+        Png,
+        Jpeg,
+        Tiff,
+        FloatTiff,
+        Jxr,
+        Pq(Codec::Png),
+        Hlg(Codec::Png, 1000),
+    ] {
+        assert_eq!(worker_count(Some(format), 20, 8, plenty), 4);
+        assert_eq!(worker_count(Some(format), 20, 8, 6 << 30), 2);
+        assert_eq!(worker_count(Some(format), 20, 8, 0), 1);
+    }
+    assert_eq!(worker_count(None, 20, 8, 0), 4);
+    assert_eq!(worker_count(None, 2, 8, plenty), 2);
+    assert_eq!(worker_count(None, 8, 1, plenty), 1);
+    assert_eq!(worker_count(Some(Pq(Codec::Jxl)), 8, 16, plenty), 2);
+    assert_eq!(
+        worker_count(Some(Gain(GainCodec::Heic, false)), 8, 8, plenty),
+        1
+    );
+}
+
 impl Sandbox {
     fn new() -> Self {
         static ID: AtomicUsize = AtomicUsize::new(0);
@@ -247,6 +321,29 @@ fn cancel_running_and_waiting_jobs() {
 }
 
 #[test]
+fn rendered_batch_still_rejects_a_changed_source_before_commit() {
+    let temp = Sandbox::new();
+    let key = Key::read(temp.put("seed", b"before")).unwrap();
+    temp.put("seed", b"after");
+    let result = save_new(
+        &key,
+        Destination {
+            path: temp.out().join("changed.png"),
+            format: Some(ExportFormat::Png),
+        },
+        Some(Bitmap {
+            width: 1,
+            height: 1,
+            format: ExportFormat::Png,
+            pixels: vec![255; 4],
+        }),
+        &|| false,
+    );
+    assert_eq!(result.unwrap_err(), tr!(FileChanged));
+    assert_eq!(temp.files(), 0);
+}
+
+#[test]
 fn interrupted_write_and_destination_race_leave_no_temp_files() {
     let temp = Sandbox::new();
     let key = Key::read(temp.put("photo.jpg", &[0xab; 50000])).unwrap();
@@ -371,6 +468,7 @@ fn float_crops_round_trip_negative_values_alpha_and_highlights() -> Result<(), S
         let source = decode::Image {
             width: 3,
             height: 2,
+            has_alpha: true,
             pixels: decode::Pixels::ScRgb(vec![
                 [5.; 4],
                 expected[0],
@@ -560,6 +658,7 @@ fn cropped_hdr_light_levels_use_selected_area_and_peak() -> Result<(), String> {
     r.load(&decode::Image {
         width: 39,
         height: 23,
+        has_alpha: true,
         pixels: decode::Pixels::ScRgb(pixels),
     })?;
     for codec in [Codec::Avif, Codec::Heic] {

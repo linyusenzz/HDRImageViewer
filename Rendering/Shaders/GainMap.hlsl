@@ -133,11 +133,25 @@ float4 SampleTextureFiltered(Texture2D tex, float2 uv, float2 duvDx, float2 duvD
     float2 dyTexels = duvDy * texSize;
     float texelsPerPixel = max(length(dxTexels), length(dyTexels));
 
+#if defined(NATIVE_GAIN_PLANES) || defined(LINEAR_VIEW)
+    // Below the blend interval only the magnified taps contribute.
+    float4 trilinear = 0.0f;
+    [branch] if (texelsPerPixel > 0.75f)
+    {
+#if defined(LINEAR_VIEW_TILE)
+        trilinear = SanitizeFinite4(tex.SampleGrad(LinearClampSampler,
+            (uv * texSize - GainMapMin.zw) / tileSize, dxTexels / tileSize, dyTexels / tileSize));
+#else
+        trilinear = SanitizeFinite4(tex.SampleGrad(LinearClampSampler, uv, duvDx, duvDy));
+#endif
+    }
+#else
 #if defined(LINEAR_VIEW_TILE)
     float4 trilinear = SanitizeFinite4(tex.SampleGrad(LinearClampSampler,
         (uv * texSize - GainMapMin.zw) / tileSize, dxTexels / tileSize, dyTexels / tileSize));
 #else
     float4 trilinear = SanitizeFinite4(tex.SampleGrad(LinearClampSampler, uv, duvDx, duvDy));
+#endif
 #endif
     float4 result = trilinear;
     if (texelsPerPixel < 1.0f)
@@ -198,6 +212,22 @@ float4 SampleTextureFiltered(Texture2D tex, float2 uv, float2 duvDx, float2 duvD
             magnified = lerp(catmull, pixelGrid, gridBlend);
         }
 
+#if defined(NATIVE_GAIN_PLANES) || defined(LINEAR_VIEW)
+        // Even at blend=1 the compiled lerp evaluates a + (b - a).
+        // For nearby same-sign taps the subtraction is exact (Sterbenz).
+        // Across strong edges, retain mip-zero rounding to match the FP16
+        // result. Leave room for hardware interpolation of the four taps.
+        [branch] if (texelsPerPixel <= 0.75f &&
+            any(max2x2 - min2x2 > 0.75f * min(abs(min2x2), abs(max2x2))))
+        {
+#if defined(LINEAR_VIEW_TILE)
+            trilinear = SanitizeFinite4(tex.SampleLevel(LinearClampSampler,
+                (uv * texSize - GainMapMin.zw) / tileSize, 0.0f));
+#else
+            trilinear = SanitizeFinite4(tex.SampleLevel(LinearClampSampler, uv, 0.0f));
+#endif
+        }
+#endif
         float magBlend = smoothstep(1.0f, 0.75f, texelsPerPixel);
         result = lerp(trilinear, magnified, magBlend);
     }
@@ -573,6 +603,13 @@ float3 ApplySingleLayerDisplayFitToneMap(float3 value)
 
 float3 ApplySingleLayerToneMap(float3 value)
 {
+#if defined(NATIVE_GAIN_PLANES) || defined(LINEAR_VIEW)
+    float3 mapped = 0.0f;
+    [branch] if (ToneMapOutput.y > 1.5f)
+        mapped = ApplySingleLayerDisplayFitToneMap(value);
+    else
+        mapped = ApplyAdaptiveToneMapWithWhiteScale(value, GetSingleLayerToneMapWhiteScale());
+#else
     float3 mapped = ApplyAdaptiveToneMapWithWhiteScale(
         value,
         GetSingleLayerToneMapWhiteScale());
@@ -580,6 +617,7 @@ float3 ApplySingleLayerToneMap(float3 value)
     {
         mapped = ApplySingleLayerDisplayFitToneMap(value);
     }
+#endif
 
     return mapped;
 }
@@ -600,6 +638,9 @@ float3 DecodeBaseImageSample(float3 encoded)
     float3 sceneLinear = 0.0f;
     bool isLinearSceneScRgb = transfer > 4.5f;
     bool isLinearScRgb = transfer > 3.5f && transfer < 4.5f;
+#if defined(NATIVE_GAIN_PLANES) || defined(LINEAR_VIEW)
+    [branch]
+#endif
     if (Orientation.y > 0.5f)
     {
         if (transfer > 1.5f && transfer < 2.5f)
@@ -695,17 +736,31 @@ float3 DecodeBaseImageSample(float3 encoded)
 float3 DecodeGainMapBaseSample(float3 encoded)
 {
     float3 result = encoded;
+#ifdef NATIVE_GAIN_PLANES
+    [branch]
+#endif
     if (Orientation.y <= 0.5f)
     {
+#ifdef NATIVE_GAIN_PLANES
+        [branch]
+#endif
         if (GainMapControl.z > 3.5f)
         {
             result = AdobeRgbToLinear(encoded);
         }
+#ifdef NATIVE_GAIN_PLANES
+        else [branch] if (GainMapControl.z > 2.5f)
+#else
         else if (GainMapControl.z > 2.5f)
+#endif
         {
             result = RommRgbToLinear(encoded);
         }
+#ifdef NATIVE_GAIN_PLANES
+        else [branch] if (SourceEncoding.x > 0.5f && SourceEncoding.x < 1.5f)
+#else
         else if (SourceEncoding.x > 0.5f && SourceEncoding.x < 1.5f)
+#endif
         {
             result = Rec709ToLinear(encoded);
         }
@@ -924,6 +979,9 @@ float4 LinearizeSource(float4 encodedSample)
     float transfer = SourceEncoding.x;
     float gamut = SourceEncoding.y;
     float3 linearRgb = encoded;
+#if defined(NATIVE_GAIN_PLANES) || defined(LINEAR_VIEW)
+    [branch]
+#endif
     if (transfer > 3.5f)
     {
         linearRgb = encoded;
@@ -940,11 +998,19 @@ float4 LinearizeSource(float4 encodedSample)
     {
         linearRgb = Rec709ToLinear(encoded);
     }
+#if defined(NATIVE_GAIN_PLANES) || defined(LINEAR_VIEW)
+    else [branch] if (gamut > 3.5f)
+#else
     else if (gamut > 3.5f)
+#endif
     {
         linearRgb = AdobeRgbToLinear(encoded);
     }
+#if defined(NATIVE_GAIN_PLANES) || defined(LINEAR_VIEW)
+    else [branch] if (gamut > 2.5f)
+#else
     else if (gamut > 2.5f)
+#endif
     {
         linearRgb = RommRgbToLinear(encoded);
     }

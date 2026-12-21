@@ -26,7 +26,7 @@ fn compare(path: &Path, renamed: &Path, kind: Container, gain: bool) {
         r.select(texture);
         let frame = readback(&r).unwrap();
         let copy = r.sdr_bitmap().unwrap();
-        let cold = thumbnail::Preview::load(p, true).unwrap();
+        let cold = thumbnail::Preview::load(p, true, false, &|| false).unwrap();
         (size, signal, tag, frame, copy.pixels, warm, cold.bmp)
     };
     let expected = show(path);

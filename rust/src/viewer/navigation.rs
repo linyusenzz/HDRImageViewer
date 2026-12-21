@@ -225,6 +225,7 @@ impl Navigation {
         let wake = !self.visible && (self.immersive || self.available != [false; 2]);
         let sender = ctx.sender();
         Border::new()
+            .automation_id("CanvasContextMenuOwner")
             .on_pointer_moved(move |p: PointerEventInfo| {
                 origin.set(Some((p.window_x - p.x, p.window_y - p.y)));
                 let point = Some((p.window_x, p.window_y));

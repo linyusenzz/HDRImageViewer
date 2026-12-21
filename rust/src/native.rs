@@ -21,8 +21,15 @@ fn candidate_names(name: &str) -> &'static [&'static str] {
 }
 
 fn find_single_path(name: &str) -> Result<(PathBuf, bool), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = exe.parent().ok_or(tr!(AppDir))?;
+    static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let dir = get_or_try_init(&DIRECTORY, &LOCK, || {
+        let mut dir = std::env::current_exe().map_err(|e| e.to_string())?;
+        if !dir.pop() {
+            return Err(tr!(AppDir).to_owned());
+        }
+        Ok(dir)
+    })?;
     let relative = Path::new(r"encoders\x64").join(name);
     let path = dir.join(&relative);
     if path.is_file() {

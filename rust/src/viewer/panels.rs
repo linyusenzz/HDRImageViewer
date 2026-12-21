@@ -3,7 +3,6 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-const FRAME: Duration = Duration::from_millis(8);
 const ENTRANCE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy)]
@@ -40,10 +39,11 @@ impl Slide {
 // VisibilityMotion.cs only animates newly shown content. Remove the outgoing
 // controls at once so they cannot cover the next page or intercept its input.
 #[derive(Default, Clone, Copy)]
-pub(super) struct Entrance(Option<Instant>);
+pub(super) struct Entrance(Option<Instant>, Option<Instant>);
 
 impl Entrance {
     fn sync(&mut self, visible: bool, entering: bool, now: Instant) {
+        self.1 = Some(now);
         if visible && entering {
             self.0 = Some(now);
         } else if !visible
@@ -70,7 +70,7 @@ impl Entrance {
     }
 
     pub(super) fn apply(self, element: Border, distance: f64) -> Border {
-        let level = self.level(Instant::now());
+        let level = self.1.map_or(1., |now| self.level(now));
         element
             .opacity(level)
             .translation(0., distance * (1. - level))
@@ -86,7 +86,7 @@ pub(super) struct Panels {
     pub(super) comparison: Entrance,
     pub(super) page: Entrance,
     toolbar: Option<Slide>,
-    tick: Option<ComponentTimer>,
+    now: Option<Instant>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -126,14 +126,16 @@ impl Panels {
     }
 
     pub(super) fn inspector_level(&self) -> f64 {
-        self.inspector.map_or(1., |s| s.level(Instant::now()))
+        self.inspector
+            .map_or(1., |s| s.level(self.now.unwrap_or(s.start)))
     }
 
     pub(super) fn toolbar_level(&self) -> f64 {
-        self.toolbar.map_or(1., |s| s.level(Instant::now()))
+        self.toolbar
+            .map_or(1., |s| s.level(self.now.unwrap_or(s.start)))
     }
 
-    fn moving(&self) -> bool {
+    pub(super) fn moving(&self) -> bool {
         self.inspector.is_some()
             || self.toolbar.is_some()
             || self.tab.active()
@@ -154,11 +156,12 @@ impl Panels {
             page.sync(true, page_changed, now);
             *self = Self {
                 page,
-                tick: self.tick.take(),
+                now: Some(now),
                 ..Self::default()
             };
             return;
         }
+        self.now = Some(now);
         self.page = Entrance::default();
         if !old.can_animate(new) {
             *self = Self::default();
@@ -232,15 +235,8 @@ impl Viewer {
         if new == old && !self.panels.moving() {
             return;
         }
-        let animate = self.animations_enabled();
-        self.panels.sync(old, new, animate, Instant::now());
-        if self.panels.moving() && self.panels.tick.is_none() {
-            self.panels.tick = Some(ctx.set_timeout(FRAME, Message::PanelFrame));
-        }
-    }
-
-    pub(super) fn panel_tick(&mut self) {
-        self.panels.tick = None;
+        self.panels
+            .sync(old, new, self.animations_enabled, self.frame_now());
     }
 }
 

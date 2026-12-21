@@ -1,3 +1,6 @@
+#ifndef NATIVE_GAIN_PLANES
+#define LINEAR_VIEW 1
+#endif
 #include "../../Rendering/Shaders/GainMap.hlsl"
 
 // SourceEncoding.z is a boolean for gain maps and zero for full-range
@@ -23,7 +26,7 @@ float4 LinearStorage(float4 rgba)
     else if (SourceEncoding.w <= 0.5f && ViewerTools.w > 1.001f)
         rgba = saturate(rgba * ViewerTools.w);
     float4 value = 0.0f;
-    if (SourceEncoding.w > 0.5f)
+    [branch] if (SourceEncoding.w > 0.5f)
     {
         float3 linearRgb = SanitizeFinite3(rgba.rgb);
         float alpha = saturate(rgba.a);
