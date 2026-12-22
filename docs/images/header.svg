@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 272" width="1280" height="272" role="img" aria-labelledby="title">
+  <title id="title">HDR Image Viewer · Windows 11 x64</title>
+  <defs>
+    <clipPath id="frame"><rect width="1280" height="272" rx="20"/></clipPath>
+    <linearGradient id="sky" x2=".12" y2="1">
+      <stop stop-color="#122548"/><stop offset=".33" stop-color="#176281"/>
+      <stop offset=".57" stop-color="#42c1bd"/><stop offset=".73" stop-color="#ffcf82"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#fffed6"/><stop offset=".16" stop-color="#ffde72"/>
+      <stop offset=".36" stop-color="#ffa453" stop-opacity=".86"/>
+      <stop offset=".65" stop-color="#ffad6c" stop-opacity=".36"/><stop offset="1" stop-color="#ffc885" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="far">
+      <stop stop-color="#186272"/><stop offset=".44" stop-color="#6099a3"/>
+      <stop offset=".76" stop-color="#d37b61"/><stop offset="1" stop-color="#342e51"/>
+    </linearGradient>
+    <linearGradient id="near" x2="0" y2="1">
+      <stop stop-color="#084456"/><stop offset="1" stop-color="#14777a"/>
+    </linearGradient>
+    <linearGradient id="water" x2="0" y2="1">
+      <stop stop-color="#ffe7a4"/><stop offset=".14" stop-color="#ee9975"/>
+      <stop offset=".6" stop-color="#14536b"/><stop offset="1" stop-color="#132841"/>
+    </linearGradient>
+    <linearGradient id="shade">
+      <stop stop-color="#071623"/><stop offset=".29" stop-color="#071a29"/>
+      <stop offset=".43" stop-color="#072033" stop-opacity=".98"/>
+      <stop offset=".54" stop-color="#072134" stop-opacity=".90"/>
+      <stop offset=".69" stop-color="#072134" stop-opacity=".1"/><stop offset=".77" stop-color="#072134" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="scale">
+      <stop stop-color="#30e5d3"/><stop offset=".5" stop-color="#8de197"/><stop offset="1" stop-color="#ffcf4b"/>
+    </linearGradient>
+    <path id="star" d="M0-5 1-1 5 0 1 1 0 5-1 1-5 0-1-1Z"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="272" fill="url(#sky)"/>
+    <circle cx="1054" cy="143" r="200" fill="url(#glow)"/>
+    <g fill="#fcf9e9" opacity=".8">
+      <use href="#star" x="816" y="43"/><use href="#star" x="1196" y="30"/>
+      <circle cx="784" cy="68" r="1.2"/><circle cx="896" cy="27" r="1.1"/><circle cx="942" cy="57" r="1.4"/>
+      <circle cx="1157" cy="56" r="1.1"/><circle cx="1216" cy="47" r="1.2"/><circle cx="1088" cy="21" r="1.1"/>
+    </g>
+    <g fill="#fff5cf" opacity=".44">
+      <path d="M847 87 971 79 938 84 986 84Z"/><path d="m1101 97 70-7 68 2-49 2Z"/>
+      <path d="m887 56 28-4 14 1Z"/><path d="m949 113 64-3-26 3Z"/>
+    </g>
+    <circle cx="1054" cy="143" r="31" fill="#fffbd3"/>
+    <path fill="url(#far)" d="M555 172 780 91 841 135 884 123 895 128 937 107 962 135 977 140 1004 157 1014 155 1032 166 1052 173 1076 160 1087 163 1126 129 1141 125 1186 67 1263 131 1280 125V200H555Z"/>
+    <path fill="#ffda9a" opacity=".8" d="m1186 67-45 58 15-9 10-14 5 1 10-19 4 5 2-8 16 12Zm-249 40 25 28-13-8-8-10-4 3-8-7Z"/>
+    <path fill="url(#near)" d="M604 137 745 55 782 91 801 94 842 128 862 134 891 157 912 150 948 164 967 175 1024 187 1028 192H604Z"/>
+    <path fill="#204255" d="m1280 103-41-17-39 45-19-5-57 35-23 4-26 13-38 12h243Z"/>
+    <path fill="#102f42" d="m1280 110-56 34-32 3-26 18-67 18-26 7h207Z"/>
+    <path fill="url(#water)" d="M610 189h670v83H610Z"/>
+    <path fill="#fff4b0" d="M985 189h132l-78 3 49 1-26 2 17 2-54 1 24-3-41-1 38-2Zm38 13h59l-32 2Zm6 7h56l-28 2Zm11 6h35l-23 2Zm-26 8h47l-26 2Zm40 9h36l-19 2Z"/>
+    <path fill="#f9c597" opacity=".64" d="M968 206h58l-35 2Zm111-6h72l-39 2Zm-83 13h40l-20 2Zm101 6h49l-29 2Zm-96 18h80l-44 2Zm68 12h58l-38 2Z"/>
+    <path fill="#0c4858" d="m640 76 159 62 47 32 46 4 51 12 43 4-58 4 31 5-103 14-216 6Z"/>
+    <path fill="#081f32" d="m1280 133-76 39-20 2-21 12-47 7 74 3-57 8 91 8 56 27Z"/>
+    <path fill="#071b2c" d="M548 126 745 143 783 169 835 185 885 193 923 206 980 209 911 218 1034 242 946 245 1082 272H548Zm735 51-78 33-65 10 54 7-89 13 94 4-65 28h149Z"/>
+    <rect width="1280" height="272" fill="url(#shade)"/>
+    <g font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+      <text x="58" y="152" font-size="78" font-weight="700" letter-spacing="-3.5" fill="#f9fdff">HDR Image Viewer</text>
+      <rect x="64" y="190" width="89" height="8" rx="2" fill="url(#scale)"/>
+      <text x="175" y="202" font-size="22" font-weight="600" fill="#d3ebf1" letter-spacing="3.5">WINDOWS 11  ·  x64</text>
+    </g>
+  </g>
+</svg>
