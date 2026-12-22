@@ -1,0 +1,9 @@
+<svg width="161" height="44" viewBox="0 0 161 44" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title">
+  <title id="title">Windows x64 · Portable ZIP</title>
+  <rect x=".5" y=".5" width="160" height="43" rx="4.5" fill="#074e60" stroke="#329ca1"/>
+  <path d="M24 10v16m-7-7 7 7 7-7m-18 8v4a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2v-4" fill="none" stroke="#7bf2dc" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.4"/>
+  <g fill="white" font-family="Segoe UI, Arial, sans-serif">
+    <text x="46" y="16" font-size="11.5">Windows x64</text>
+    <text x="45.5" y="34" font-size="17" font-weight="600">Portable ZIP</text>
+  </g>
+</svg>
