@@ -69,7 +69,9 @@ pub struct ElementVtbl {
     base: IInspectable_Vtbl,
     before_root: [usize; 103],
     root: Get<Ptr>,
-    before_focus: [usize; 116],
+    before_update_layout: [usize; 110],
+    update_layout: unsafe extern "system" fn(Ptr) -> HRESULT,
+    before_focus: [usize; 5],
     focus: unsafe extern "system" fn(Ptr, i32, *mut bool) -> HRESULT,
 }
 
@@ -349,11 +351,7 @@ imp::define_winrt_interface!(
     CommandsVtbl,
     0xb7ca8ee3_a07a_5f69_8ab8_be4e3e4cf0c8
 );
-imp::define_winrt_interface!(
-    Item,
-    IInspectable_Vtbl,
-    0xf8eb20b4_373e_5327_9942_66a1ea21f5f9
-);
+imp::define_winrt_interface!(Item, ItemVtbl, 0xf8eb20b4_373e_5327_9942_66a1ea21f5f9);
 #[repr(C)]
 pub struct BarVtbl {
     base: IInspectable_Vtbl,
@@ -365,6 +363,14 @@ pub struct CommandsVtbl {
     base: IInspectable_Vtbl,
     primary: Get<Ptr>,
     secondary: Get<Ptr>,
+    before_set_label: [usize; 4],
+    set_label_position: unsafe extern "system" fn(Ptr, i32) -> HRESULT,
+}
+#[repr(C)]
+pub struct ItemVtbl {
+    base: IInspectable_Vtbl,
+    before_in_overflow: [usize; 2],
+    in_overflow: Get<bool>,
 }
 
 // SAFETY: the caller must pair each getter with its owning ABI interface
@@ -739,25 +745,30 @@ impl Subscription {
         self.has_open_popups()
     }
 
+    fn focused_element(&self) -> Option<IInspectable> {
+        let root = self.root()?;
+        let manager = factory::<Focus, Focus>().ok()?;
+        // SAFETY: GetFocusedElement(XamlRoot) returns an optional IInspectable.
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            (manager.vtable().get_focused_with_root)(manager.as_raw(), root.as_raw(), &mut raw)
+                .ok()
+                .ok()?;
+            imp::from_abi::<IInspectable>(raw).ok()
+        }
+    }
+
+    pub fn focused_id(&self) -> Option<HSTRING> {
+        let node = self.focused_element()?.cast::<Dependency>().ok()?;
+        Self::automation_id(&factory::<Automation, Automation>().ok()?, &node)
+    }
+
     /// True if the currently focused WinUI element is a TextBlock with active text selection.
     pub fn focused_has_selected_text(&self) -> bool {
-        let Some(root) = self.root() else {
-            return false;
-        };
-        let Ok(manager) = factory::<Focus, Focus>() else {
+        let Some(obj) = self.focused_element() else {
             return false;
         };
         unsafe {
-            let mut raw = std::ptr::null_mut();
-            if (manager.vtable().get_focused_with_root)(manager.as_raw(), root.as_raw(), &mut raw)
-                .is_err()
-                || raw.is_null()
-            {
-                return false;
-            }
-            let Ok(obj) = imp::from_abi::<IInspectable>(raw) else {
-                return false;
-            };
             let Ok(tb) = obj.cast::<TextBlockNative>() else {
                 return false;
             };
@@ -769,29 +780,9 @@ impl Subscription {
     /// True if the currently focused WinUI element is a Space-consuming interactive control
     /// (Button/ToggleButton/ToggleSwitch/CheckBox/ComboBox/Slider/SelectorBarItem/TextBox/NumberBox).
     pub fn focused_consumes_space(&self) -> bool {
-        let Some(root) = self.root() else {
-            return false;
-        };
-        let Ok(manager) = factory::<Focus, Focus>() else {
-            return false;
-        };
-        unsafe {
-            let mut raw = std::ptr::null_mut();
-            if (manager.vtable().get_focused_with_root)(manager.as_raw(), root.as_raw(), &mut raw)
-                .is_err()
-                || raw.is_null()
-            {
-                return false;
-            }
-            let Ok(obj) = imp::from_abi::<IInspectable>(raw) else {
-                return false;
-            };
-            let Ok(name) = obj.GetRuntimeClassName() else {
-                return false;
-            };
-            let class = name.to_string_lossy();
-            class_consumes_space(&class)
-        }
+        self.focused_element()
+            .and_then(|obj| obj.GetRuntimeClassName().ok())
+            .is_some_and(|name| class_consumes_space(&name.to_string_lossy()))
     }
 
     /// Scroll the Inspector ScrollViewer back to top (used by Alt+Enter / File Info).
@@ -1019,10 +1010,21 @@ impl Subscription {
         // SAFETY: SecondaryCommands is an IObservableVector<ICommandBarElement>.
         // WinUI Focus returns false for a disabled or non-focusable item.
         unsafe {
-            for source in [commands.vtable().primary, commands.vtable().secondary] {
+            for (primary, source) in [
+                (true, commands.vtable().primary),
+                (false, commands.vtable().secondary),
+            ] {
                 let items: IObservableVector<Item> = read(&commands, source)?;
                 for index in 0..items.Size()? {
-                    let item = items.GetAt(index)?.cast::<Element>()?;
+                    let item = items.GetAt(index)?;
+                    if primary {
+                        let mut in_overflow = false;
+                        (item.vtable().in_overflow)(item.as_raw(), &mut in_overflow).ok()?;
+                        if !in_overflow {
+                            continue;
+                        }
+                    }
+                    let item = item.cast::<Element>()?;
                     if !crate::display::host_has_focus(self.window) {
                         return Ok(());
                     }
@@ -1046,8 +1048,6 @@ impl Subscription {
     }
 }
 
-// The 48 DIP CommandBar has room for the ellipsis only. WinUI moves its
-// primary group to the front of More and supplies the group separator.
 // Reactor 0.101 knows AppBarButton but not AppBarToggleButton. Keep the
 // primary vector entirely native and the secondary vector entirely Reactor
 // managed so neither side changes the other's indices during a resize.
@@ -1134,15 +1134,52 @@ impl Button {
 }
 
 impl Subscription {
-    pub fn set_primary(&self, commands: impl IntoIterator<Item = Button>) -> Result<()> {
+    pub fn focus_command(&self, id: &str) -> bool {
+        // ReplaceAll schedules a layout pass. Resolve focus only after the
+        // new buttons are attached and overflow has been calculated.
+        if let Some(bar) = self.bar().and_then(|bar| bar.cast::<Element>().ok()) {
+            // SAFETY: UIElement.UpdateLayout on this window's command bar.
+            unsafe {
+                let _ = (bar.vtable().update_layout)(bar.as_raw());
+            }
+        }
+        let Some(item) = self
+            .find::<Element>(id)
+            .or_else(|| self.find::<Element>("MoreButton"))
+        else {
+            return false;
+        };
+        let mut focused = false;
+        // SAFETY: UIElement.Focus(FocusState.Programmatic) on a live command.
+        unsafe { (item.vtable().focus)(item.as_raw(), 3, &mut focused).is_ok() && focused }
+    }
+
+    pub fn set_primary(
+        &self,
+        commands: impl IntoIterator<Item = Button>,
+        labels: bool,
+    ) -> Result<()> {
         let bar = self
             .bar()
             .ok_or_else(windows_core::Error::empty)?
             .cast::<Commands>()?;
-        let parts = commands
-            .into_iter()
-            .map(|button| button.build().map(Some))
-            .collect::<Result<Vec<_>>>()?;
+        let mut parts = Vec::new();
+        for button in commands {
+            if button.checked.is_some() {
+                let separator = load_xaml(
+                    r#"<AppBarSeparator xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"/>"#,
+                )?;
+                parts.push(Some(separator.cast::<Item>()?));
+            }
+            parts.push(Some(button.build()?));
+        }
+        // SAFETY: ICommandBar.DefaultLabelPosition takes CommandBarDefaultLabelPosition.
+        const RIGHT: i32 = 1;
+        const COLLAPSED: i32 = 2;
+        unsafe {
+            (bar.vtable().set_label_position)(bar.as_raw(), if labels { RIGHT } else { COLLAPSED })
+                .ok()?;
+        }
         // SAFETY: PrimaryCommands is an IObservableVector<ICommandBarElement>.
         let items: IObservableVector<Item> = unsafe { read(&bar, bar.vtable().primary)? };
         items.ReplaceAll(&parts)

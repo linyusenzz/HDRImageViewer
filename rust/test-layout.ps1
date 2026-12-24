@@ -54,6 +54,10 @@ try {
     $env:HDRIV_METADATA_CACHE_DIR = Join-Path $root.FullName 'metadata'
     $env:HDR_VIEWER_SETTINGS_DIR = Join-Path $root.FullName 'prefs'
     foreach ($build in 'official','rust') {
+        if ($build -eq 'rust') {
+            $commands.TopCropButton = '裁剪'
+            $commands.TopInspectorToggleButton = '切换侧栏'
+        }
         $exe = if ($build -eq 'official') { $reference.FullName } else { (Get-Item -LiteralPath $Viewer).FullName }
         Start-TestViewer $picture.FullName
         Start-Sleep -Milliseconds 1650
@@ -114,15 +118,20 @@ try {
                 $key = "$width-$id"
                 if ($build -eq 'official') { $positions[$key] = $entry; continue }
                 $expected = $positions[$key]
-                if (!$expected -or $expected.Name -cne $entry.Name) { throw "Unexpected control $key" }
-                # At minimum width the release's trimmed filename bounds
-                # vary with the text. Report the exact difference even when
-                # it fits within one rounded DIP. Buttons use physical pixels.
+                if (!$expected -or ($id -notin 'TopCropButton','TopInspectorToggleButton' -and $expected.Name -cne $entry.Name)) { throw "Unexpected control $key" }
+                # The filename can reclaim the spare drag space but must not
+                # overlap More or enter the native 144 DIP caption button area.
+                if ($id -eq 'ViewerFileName') {
+                    $more = $controls.MoreButton
+                    if ($element.x -lt $more.x + $more.width -or
+                        $entry.X + $entry.Width -gt $outer.width - (144 * $dpi / 96)) {
+                        throw "Filename overlaps title controls at $width"
+                    }
+                    continue
+                }
                 foreach ($property in 'X','Y','Width','Height') {
                     $delta = [Math]::Abs($expected.$property - $entry.$property)
-                    $limit = if ($id -eq 'ViewerFileName' -and $property -eq 'Width' -and $width -le 420) {
-                        [Math]::Ceiling($dpi / 96)
-                    } else { 1 }
+                    $limit = 1
                     if ($delta) { Write-Output "$key $property - official $($expected.$property) px, Rust $($entry.$property) px" }
                     if ($delta -gt $limit) {
                         throw "$key $property differs by $delta pixels. See $geometry"
@@ -143,11 +152,11 @@ try {
         Set-LayoutSize $width 255
         Invoke-ViewerInput click MoreButton
         Assert-ViewerText 'MoreButton Button "减少应用栏"'
-        Assert-ViewerText 'Button "裁切"'
+        Assert-ViewerText 'Button "裁剪"'
         Invoke-ViewerInput click TopCropButton --type Button
         Assert-ViewerText 'CropTopLeftThumb'
         Assert-ViewerText 'CropBottomRightThumb'
-        Assert-ViewerText 'ApplyCropButton Button "完成"'
+        Assert-ViewerText 'ApplyCropButton Button "保存选区"'
         Invoke-ViewerInput click CancelCropButton
         Assert-ViewerText 'CropFrame' -Absent
         Start-Sleep -Milliseconds 650

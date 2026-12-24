@@ -92,7 +92,7 @@ try {
         $env:HDRIV_METADATA_CACHE_DIR = Join-Path $dir 'metadata'
         $env:HDR_VIEWER_SETTINGS_DIR = Join-Path $dir 'prefs'
         $exe = if ($build -eq 'Official') { $reference.FullName } else { $preview.FullName }
-        $back = if ($build -eq 'Official') { 'PART_BackButton' } else { 'SettingsBackButton' }
+        $back = 'PART_BackButton'
         $photo = Join-Path $dir 'crop.png'
         $index = 0
         Copy-Item -LiteralPath $images[$index] -Destination $photo

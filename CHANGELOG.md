@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.3.0 - 2026-12-24
+
+- Keep the crop selection on the same source pixels when resizing the window or changing display scale. **Save selection** saves the crop, while **Export full image** exports the entire photo.
+- Press **I** to toggle the sidebar or **Alt+Enter** to open file details. In narrow windows, **Esc** dismisses the floating sidebar without changing the pinned layout in wider windows.
+- Keep the end of long filenames and their extensions visible in the title bar. Improve keyboard navigation in the toolbar and scrolling through export options in small windows.
+- When opening multiple files, skip unreadable items until a photo opens and report how many were skipped. If opening fails, the viewer shows the filename, error details and an option to open another image.
+- Zoom back in steps when Fit or Fill places an image outside the manual zoom range, instead of jumping straight to the limit.
+
+**Portable installation:** Extract `HdrImageViewer-2.0.3-win-x64-portable.zip` to a new folder and run `HdrImageViewer.exe`. Requires Windows 11 24H2 or later and Windows App Runtime 2.x (x64, 2.6.4 or later).
+
 ## 2.0.2.0 - 2026-12-21
 
 - Start decoding the first photo while the window and GPU initialize. When browsing folders, the filmstrip now prefers embedded HEIF and JPEG XL previews and skips unnecessary gain-map decoding.

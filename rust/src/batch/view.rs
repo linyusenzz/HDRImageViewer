@@ -164,9 +164,9 @@ impl Batch {
                     .background(self.ink(if selected { 24 } else { 0 }))
                     .border_thickness(Thickness::new(3., 0., 0., 0.))
                     .border_brush(if selected {
-                        Color::argb(255, 35, 145, 219)
+                        Brush::from(ThemeBrush::Accent)
                     } else {
-                        self.ink(0)
+                        self.ink(0).into()
                     })
                     .content(grid),
             )
@@ -341,11 +341,7 @@ impl Batch {
                 .content(
                     TextBlock::new()
                         .text(tr!(BatchExportHelpButton_Content))
-                        .foreground(if self.light() {
-                            Color::argb(255, 0, 92, 157)
-                        } else {
-                            Color::argb(255, 141, 220, 252)
-                        }),
+                        .foreground(ThemeBrush::AccentText),
                 )
                 .automation_id("BatchExportHelpButton")
                 .automation_name(tr!(BatchExportHelpButton_Content))

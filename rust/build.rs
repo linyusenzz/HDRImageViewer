@@ -59,6 +59,16 @@ fn main() {
                     .replace("5 nm", "1 nm")
                     .replace("5 нм", "1 нм")
                     .replace("5-nm", "1-nm")
+            } else if *tag == "zh-CN" {
+                match key.as_str() {
+                    "TopToolbarToggleInspector" => "切换侧栏".into(),
+                    "InspectorToggleShow" => "显示侧栏 (I)".into(),
+                    "InspectorToggleHide" => "隐藏侧栏 (I)".into(),
+                    "ViewerCloseInspector" => "关闭侧栏".into(),
+                    "ZoomModeFit" => "适应".into(),
+                    "ZoomModeFill" => "填充".into(),
+                    _ => value.replace("裁切", "裁剪"),
+                }
             } else {
                 value.to_owned()
             });

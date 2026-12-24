@@ -115,7 +115,7 @@ impl FileActions {
     fn weight(&self) -> Option<f32> {
         self.manual_weight.then_some(self.weight_percent)
     }
-    fn notify(&mut self, ctx: &ComponentContext<Viewer>, text: &str) {
+    pub(super) fn notify(&mut self, ctx: &ComponentContext<Viewer>, text: &str) {
         self.notice = Some(text.into());
         self.timer =
             Some(ctx.set_timeout(Duration::from_secs(2), Message::File(Update::ClearNotice)));
@@ -455,7 +455,8 @@ impl Viewer {
                 ))
             }));
         if !crop {
-            selector = selector.min_width(320.);
+            // Reserve four DIPs on either side for the keyboard focus ring.
+            selector = selector.min_width(312.);
         }
         let combo = |field: ComboBox| -> View {
             if crop {
@@ -583,6 +584,7 @@ impl Viewer {
             _ => {}
         }
         StackPanel::new()
+            .margin(if crop { 0. } else { 4. })
             .spacing(if crop { 6. } else { 12. })
             .children(fields)
             .into()
@@ -634,7 +636,16 @@ impl Viewer {
                 })
                 .primary_button_text(tr!(SaveAsDialogContinue))
                 .default_button(ContentDialogButton::Primary)
-                .content(self.output_selector(ctx, Target::Whole))
+                .content(
+                    // Leave the dialog title and actions fixed. The native
+                    // ContentScrollViewer measures a tall StackPanel unbounded.
+                    ScrollViewer::new()
+                        .automation_id("ExportOptionsScroll")
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                        .max_height((self.chrome.height - 240.).clamp(72., 520.))
+                        .content(self.output_selector(ctx, Target::Whole)),
+                )
         }
     }
 
@@ -682,15 +693,18 @@ impl Viewer {
                 self.file_actions.modal_guard.set(true);
             }
             Command::Info => {
-                // File Info (including Alt+Enter) flips only the saved setting.
-                // The I key separately requests the overlay on narrow windows.
-                // Keep that request across Info toggles and fullscreen changes.
-                let visible = self.inspector_visible();
-                self.controls.prefs.inspector = !self.controls.prefs.inspector;
-                if self.controls.prefs.inspector {
+                // Keep the saved toggle behavior while an exclusive view
+                // occupies the sidebar. Otherwise File Info is idempotent.
+                if self.crop.is_some() || self.chrome.fullscreen() {
+                    self.controls.prefs.inspector = !self.controls.prefs.inspector;
+                } else {
+                    self.controls.prefs.inspector = true;
+                    if !self.chrome.wide() {
+                        self.chrome.narrow_inspector_requested = true;
+                    }
+                    self.tab = 0;
+                    self.detail_expanded.insert("FileExpander", true);
                     _ = ctx.run_window(|_| Message::ScrollInspectorTop);
-                } else if visible {
-                    _ = self.canvas.request_focus();
                 }
                 self.save_preferences(ctx, self.controls.prefs)?;
             }

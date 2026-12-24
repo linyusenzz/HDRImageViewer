@@ -1,6 +1,6 @@
 #Requires -Version 7.3
-# Run on an unobscured zh-CN desktop. Alt+Enter toggles the saved preference.
-# I can also request the narrow overlay. Observe the two states independently.
+# The reference toggles its preference. In Rust, File Info shows details
+# while Escape dismisses a narrow overlay without unpinning the wide sidebar.
 param(
     [Parameter(Mandatory)][string]$Official,
     [Parameter(Mandatory)][string]$Integration,
@@ -121,6 +121,20 @@ try {
             Measure-InfoState fullscreen-i 0 $false $true
             Send-ViewerKey 'ESC'
             Measure-InfoState restored-again 1320 $true $true
+        } elseif ($build -eq 'Rust') {
+            Measure-InfoState narrow 420 $false $true -Resize
+            Send-ViewerKey 'ALT+ENTER'
+            Measure-InfoState narrow-info 420 $true $true
+            Send-ViewerKey 'ALT+ENTER'
+            Measure-InfoState narrow-repeat 420 $true $true
+            if (!(Get-VisibleControl FileExpander)) { throw 'File Info did not show Details' }
+            Send-ViewerKey 'ESC'
+            Measure-InfoState narrow-dismissed 420 $false $true
+            Measure-InfoState wide-on 1320 $true $true -Resize
+            Send-ViewerKey 'vk=0x49'
+            Measure-InfoState wide-off 1320 $false $false
+            Send-ViewerKey 'ALT+ENTER'
+            Measure-InfoState wide-info 1320 $true $true
         } else {
             Measure-InfoState narrow 420 $false $true -Resize
             Send-ViewerKey 'ALT+ENTER'

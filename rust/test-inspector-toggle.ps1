@@ -98,9 +98,10 @@ function Test-InspectorState([string]$Step, [bool]$Visible, [switch]$Overflow, [
     } | Export-Csv -LiteralPath $log -Append
     Write-Output "$build $Step panel=$Visible state=$state help=$help"
     $expected = if ($Visible) { 'On' } else { 'Off' }
-    $tip = if ($Visible) { '隐藏详情栏 (I)' } else { '显示详情栏 (I)' }
-    if ($state -cne $expected -or $name -cne '切换详情栏' -or $item.Current.ControlType -ne [Windows.Automation.ControlType]::Button) {
-        throw "$build expected 切换详情栏 [$expected] at $Step, got $name [$state]"
+    $panelName = if ($build -eq 'Rust') { '侧栏' } else { '详情栏' }
+    $tip = if ($Visible) { "隐藏$panelName (I)" } else { "显示$panelName (I)" }
+    if ($state -cne $expected -or $name -cne "切换$panelName" -or $item.Current.ControlType -ne [Windows.Automation.ControlType]::Button) {
+        throw "$build expected 切换$panelName [$expected] at $Step, got $name [$state]"
     }
     # The release leaves UIA HelpText empty. Preserve the preview's existing
     # state-specific instructions in the overflow menu.

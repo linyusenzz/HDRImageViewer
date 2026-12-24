@@ -43,21 +43,18 @@ try {
         Write-Output "Verified $id disabled before opening a file."
     }
     Invoke-ViewerInput invoke ViewerToolsButton
-    Assert-ViewerText 'HistogramEmptyText Text "打开图片后刷新分析"'
-    Invoke-ViewerInput invoke RefreshAnalysisButton
-    Assert-ViewerText 'HistogramEmptyText'
+    Assert-ViewerText 'HistogramEmptyText Text "打开图片后可查看亮度和色域"'
+    Assert-ViewerText 'AnalysisOpenButton'
+    Assert-ViewerText 'ComparisonToggle' -Absent
+    Assert-ViewerText 'RefreshAnalysisButton' -Absent
     Invoke-ViewerInput invoke InspectorGamutTab
-    Assert-ViewerText 'GamutSummaryText Text "画面尚未准备好，请重试。"'
-    Assert-ViewerText 'ChromaticityCanvas'
-    Assert-ViewerText '可实现色度' -Absent
-    Invoke-ViewerInput invoke P3BoundaryToggle
-    Assert-ViewerText '显示 Display P3 色域边界" [off]'
-    Invoke-ViewerInput invoke RefreshGamutButton
-    Assert-ViewerText 'GamutSummaryText Text "画面尚未准备好，请重试。"'
+    Assert-ViewerText 'GamutSummaryText Text "打开图片后可查看亮度和色域"'
+    Assert-ViewerText 'AnalysisOpenButton'
+    Assert-ViewerText 'RefreshGamutButton' -Absent
     Invoke-ViewerInput invoke CloseInspectorButton
     Assert-ViewerText 'InspectorSectionSelector' -Absent
     Invoke-ViewerInput invoke TopInspectorToggleButton
-    Assert-ViewerText 'ChromaticityCanvas'
+    Assert-ViewerText 'GamutSummaryText'
     Invoke-ViewerInput invoke InspectorDetailsTab
     Assert-ViewerText 'FileExpander'
     Close-TestViewer
@@ -65,11 +62,20 @@ try {
     # A failed command-line open must also leave a usable empty window.
     [IO.File]::WriteAllBytes($badPath, [byte[]](1,2,3))
     Start-TestViewer $badPath
-    Assert-ViewerText '未打开图片'
+    Assert-ViewerText 'OpenFailureTitle Text "无法打开“bad.png”"'
+    Assert-ViewerText 'ReopenImageButton'
+    Assert-ViewerText 'OpenFailureDetails Button "错误详情" [collapsed]'
+    Assert-ViewerText '就绪' -Absent
     Assert-ViewerText 'ZoomLevelText Text "—"'
     Assert-ViewerText 'FolderPositionText Text "0 / 0"'
     Invoke-ViewerInput invoke InspectorAnalysisTab
     Assert-ViewerText 'HistogramEmptyText'
+    Close-TestViewer
+    Start-TestViewer $badPath $pq $gain
+    Assert-ViewerText 'FolderPositionText Text "2 / 3"'
+    Assert-ViewerText 'ViewerFileName Text "b.png"'
+    Invoke-ViewerInput invoke NextImageButton
+    Assert-ViewerText 'FolderPositionText Text "3 / 3"'
     Close-TestViewer
     Remove-Item -LiteralPath $badPath
 
@@ -85,8 +91,9 @@ try {
     Assert-ViewerText '16 bit · PQ'
     Assert-ViewerText 'ImageFilmstrip'
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
+    Invoke-ViewerInput invoke InspectorAnalysisTab
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'ALT+ENTER'
-    Assert-ViewerText 'InspectorSectionSelector' -Absent
+    Assert-ViewerText 'FileExpander'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'ALT+ENTER'
     Assert-ViewerText 'FileExpander'
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'SHIFT+LEFT'
@@ -155,13 +162,13 @@ try {
     Invoke-ViewerInput drag CropTopLeftThumb CropFrame
     Assert-ViewerText 'CropSize Text "460 × 230 px"' -Absent
     Assert-ViewerText 'CropHdrTransferSelector' -Absent
-    Assert-ViewerText 'CropExportModeSelector ComboBox "裁切导出模式"'
-    Assert-ViewerText 'ApplyCropButton Button "完成"'
+    Assert-ViewerText 'CropExportModeSelector ComboBox "裁剪导出模式"'
+    Assert-ViewerText 'ApplyCropButton Button "保存选区"'
     Assert-ViewerText 'FolderPositionText Text "3 / 3"'
     Invoke-ViewerInput invoke CropExportModeSelector
     Start-Sleep -Milliseconds 300
     Invoke-ViewerInput invoke '单层 HDR 转换' --type ListItem
-    Assert-ViewerText 'CropHdrTransferSelector ComboBox "裁切 HDR 曲线"'
+    Assert-ViewerText 'CropHdrTransferSelector ComboBox "裁剪 HDR 曲线"'
     Assert-ViewerText 'CropHlgPeakBox' -Absent
     Invoke-ViewerInput invoke CropHdrTransferSelector
     Start-Sleep -Milliseconds 250
@@ -255,7 +262,7 @@ try {
     Assert-ViewerText '按住鼠标右键或 Ctrl'
     Invoke-ViewerInput invoke MouseWheelBehaviorSelector
     Invoke-ViewerInput invoke '放大缩小' --type ListItem
-    Invoke-ViewerInput invoke SettingsBackButton
+    Invoke-ViewerInput invoke PART_BackButton
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'CTRL+1'
     Assert-ViewerText '缩放: 100%'
     Invoke-ViewerInput touch '图片查看区' --gesture stretch --distance 180 --duration-ms 450
@@ -291,7 +298,7 @@ try {
     foreach ($setting in @('theme=light','pinch=false','preload=false','radius=2','skip_cloud=true')) {
         if ($setting -notin $prefs) { throw "Missing setting $setting" }
     }
-    Invoke-ViewerInput invoke SettingsBackButton
+    Invoke-ViewerInput invoke PART_BackButton
     Assert-ViewerText '缩放: 325%'
     Invoke-ViewerInput touch '图片查看区' --gesture stretch --distance 180 --duration-ms 450
     Assert-ViewerText '缩放: 325%'
@@ -327,7 +334,7 @@ try {
     Invoke-ViewerInput invoke FilmstripItem2
     Assert-ViewerText 'FolderPositionText Text "2 / 2"'
     Assert-ViewerText 'Alternate Image'
-    Assert-ViewerText '关闭信息面板'
+    Assert-ViewerText '关闭侧栏'
     Invoke-ViewerInput invoke HdrPreviewModeSelector
     Invoke-ViewerInput invoke 'Adaptive' --type ListItem
     Assert-ViewerText 'Adaptive'
@@ -408,20 +415,20 @@ try {
     Assert-ViewerText 'ZoomOutButton' -Absent
     Invoke-ViewerInput invoke MoreButton
     Assert-ViewerText 'Button "批量导出"'
-    Assert-ViewerText 'Button "裁切"'
+    Assert-ViewerText 'Button "裁剪"'
     Invoke-ViewerInput invoke TopCropButton --type Button
     Assert-ViewerText 'ApplyCropButton'
     Assert-ViewerText 'CropExportModeSelector'
     Invoke-ViewerInput scroll-into-view CropExportModeSelector
     Invoke-ViewerInput invoke CropExportModeSelector
     Start-Sleep -Milliseconds 300
-    Invoke-ViewerInput invoke 'Gain-map 保真裁切' --type ListItem
+    Invoke-ViewerInput invoke 'Gain-map 保真裁剪' --type ListItem
     Assert-ViewerText '保留原映射参数和色彩配置'
     Assert-ViewerText 'ExportGainWeightBox' -Absent
     Invoke-ViewerInput invoke CancelCropButton
     Assert-ViewerText 'CropFrame' -Absent
     Invoke-ViewerInput click MoreButton
-    Assert-ViewerText 'Button "切换详情栏"'
+    Assert-ViewerText 'Button "切换侧栏"'
     Invoke-ViewerInput click TopInspectorToggleButton --type Button
     Assert-ViewerText 'InspectorSectionSelector'
     Invoke-ViewerInput invoke ExifExpander
@@ -431,7 +438,7 @@ try {
     Assert-ViewerText 'Button "设置"'
     Invoke-ViewerInput invoke SettingsNavigationItem --type Button
     Assert-ViewerText 'PreloadAdjacentImagesToggle Button "预加载相邻图片" [off]'
-    Invoke-ViewerInput invoke SettingsBackButton
+    Invoke-ViewerInput invoke PART_BackButton
     Assert-ViewerText 'MoreButton Button "更多选项"'
     Invoke-ViewerInput invoke MoreButton
     Assert-ViewerText 'Button "关于"'

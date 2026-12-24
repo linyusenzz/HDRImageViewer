@@ -209,12 +209,51 @@ struct TitleCommand {
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(super) struct CommandState {
-    first: usize,
+    labels: bool,
     active: bool,
     loaded: bool,
     crop: bool,
     hdr: bool,
     exporting: bool,
+}
+
+// Conservative advances for the 14 DIP title. Reserve the final digits and
+// extension before shortening the stem. Keep the actual file name for UIA.
+fn title_advance(ch: char) -> f64 {
+    match ch {
+        'i' | 'l' | ' ' | '.' => 4.,
+        'W' | 'M' | 'w' | 'm' | '\u{2e80}'.. => 14.,
+        'A'..='Z' => 10.,
+        _ => 8.5,
+    }
+}
+
+pub(super) fn filename_width(name: &str) -> f64 {
+    name.chars().map(title_advance).sum()
+}
+
+fn fit_filename(name: &str, width: f64) -> String {
+    if filename_width(name) <= width {
+        return name.into();
+    }
+    let mut remaining = width - 16.;
+    let mut tail = name.len();
+    for (i, ch) in name.char_indices().rev() {
+        if remaining < title_advance(ch) || remaining < width * 0.36 {
+            break;
+        }
+        remaining -= title_advance(ch);
+        tail = i;
+    }
+    let mut head = 0;
+    for ch in name[..tail].chars() {
+        remaining -= title_advance(ch);
+        if remaining < 0. {
+            break;
+        }
+        head += ch.len_utf8();
+    }
+    format!("{}…{}", &name[..head], &name[tail..])
 }
 
 pub(super) struct Status {
@@ -237,6 +276,13 @@ impl Viewer {
     fn title_commands(&self) -> ([TitleCommand; 5], TitleLayout) {
         let loaded = self.current.is_some();
         let cropping = self.crop.is_some();
+        let export = if cropping {
+            tr!(ExportWhole)
+        } else if loaded && self.hdr {
+            tr!(ToolbarSingleLayerSaveAs)
+        } else {
+            tr!(ExportImage)
+        };
         let commands = [
             TitleCommand {
                 id: "OpenImageButton",
@@ -250,9 +296,13 @@ impl Viewer {
             },
             TitleCommand {
                 id: "TopCropButton",
-                name: tr!(TopToolbarCrop),
+                name: if cropping {
+                    tr!(ExitCrop)
+                } else {
+                    tr!(TopToolbarCrop)
+                },
                 label: if cropping {
-                    tr!(CropExit)
+                    tr!(ExitCrop)
                 } else {
                     tr!(ViewerCommandCrop)
                 },
@@ -263,28 +313,32 @@ impl Viewer {
                     tr!(ViewerCommandCrop)
                 },
                 action: Action::Crop,
-                active: cropping,
+                active: false,
                 enabled: loaded,
             },
             TitleCommand {
                 id: "SingleLayerHdrSaveAsButton",
-                label: tr!(ViewerCommandExport),
-                name: tr!(ToolbarSingleLayerSaveAs),
-                glyph: "\u{e74e}",
-                tip: if self.hdr {
-                    tr!(ToolbarSingleLayerSaveAs)
+                label: if cropping {
+                    export
                 } else {
                     tr!(ViewerCommandExport)
                 },
+                name: export,
+                glyph: "\u{e74e}",
+                tip: export,
                 action: Action::File(actions::Command::Export),
                 active: false,
                 enabled: loaded,
             },
             TitleCommand {
                 id: "TopInspectorToggleButton",
-                label: tr!(ViewerCommandInfo),
+                label: tr!(ViewerSidebar),
                 name: tr!(TopToolbarToggleInspector),
-                glyph: "\u{e946}",
+                glyph: if self.inspector_visible() {
+                    "\u{e89f}"
+                } else {
+                    "\u{e8a0}"
+                },
                 tip: if self.inspector_visible() {
                     tr!(InspectorToggleHide)
                 } else {
@@ -318,9 +372,8 @@ impl Viewer {
             return;
         }
         let state = if self.page == Page::Image {
-            let (_, layout) = self.title_commands();
-            (layout.visible < 4).then_some(CommandState {
-                first: layout.visible,
+            Some(CommandState {
+                labels: self.chrome.width >= 640.,
                 active: self.inspector_visible(),
                 loaded: self.current.is_some(),
                 crop: self.crop.is_some(),
@@ -340,14 +393,26 @@ impl Viewer {
         let Some(bar) = &self.overflow else {
             return;
         };
-        if self.command_state.is_none() && !self.native_commands {
+        let Some(state) = self.command_state else {
+            self.native_commands = false;
+            self.focus_inspector_command = false;
+            return;
+        };
+        if !bar.has_root() {
             return;
         }
         let (commands, _) = self.title_commands();
-        let first = self
-            .command_state
-            .map_or(commands.len(), |state| state.first);
-        let group = commands[first..].iter().map(|cmd| {
+        let restore = if std::mem::take(&mut self.focus_inspector_command) {
+            Some("TopInspectorToggleButton")
+        } else {
+            bar.focused_id().and_then(|id| {
+                commands
+                    .iter()
+                    .find(|c| id == c.id && c.enabled)
+                    .map(|c| c.id)
+            })
+        };
+        let group = commands.iter().map(|cmd| {
             let action = cmd.action;
             let sender = ctx.completion();
             crate::overflow::Button {
@@ -365,14 +430,19 @@ impl Viewer {
         });
         // Leave the ordinary secondary commands in place until the native
         // primary group is ready, including on systems without XamlReader.
-        let installed = bar.set_primary(group);
+        let installed = bar.set_primary(group, state.labels);
         if installed.is_err() && self.native_commands {
-            _ = bar.set_primary([]);
+            _ = bar.set_primary([], state.labels);
         }
-        self.native_commands = installed.is_ok() && self.command_state.is_some();
+        self.native_commands = installed.is_ok();
+        if let Some(id) = restore
+            && !bar.focus_command(id)
+        {
+            _ = self.canvas.request_focus();
+        }
     }
 
-    pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> TitleBar {
+    pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> View {
         let loaded = self.current.is_some();
         let (commands, layout) = self.title_commands();
         let commands = component::<TitleCommands>(
@@ -393,16 +463,26 @@ impl Viewer {
             .map(|n| n.to_string_lossy())
             .unwrap_or_else(|| tr!(RustTitle).into());
         let window = self.window;
+        // WinUI's TitleBar content presenter reserves extra space on the
+        // right. Overlay the caption in the same row, outside that presenter,
+        // between the maximum command width and the system caption buttons.
+        let command_limit =
+            TitleLayout::MORE + TitleLayout::SEPARATOR + layout.widths.iter().sum::<f64>();
+        let left = 26. + TitleLayout::available(layout.content).min(command_limit);
+        let right = 164.;
         let name = TextBlock::new()
-            .text(&filename)
+            .text(fit_filename(
+                &filename,
+                self.chrome.width - left - right - 4.,
+            ))
+            .automation_name(&*filename)
             .automation_id("ViewerFileName")
-            .margin(Thickness::new(0., 0., 12., 0.))
             .vertical_alignment(VerticalAlignment::Center)
             .text_alignment(TextAlignment::Center)
             .text_trimming(TextTrimming::CharacterEllipsis)
             .tooltip(&*filename);
         let name = Border::new()
-            .grid_column(1)
+            .margin(Thickness::new(left, 0., right, 0.))
             .background(Color::argb(0, 0, 0, 0))
             // The filename is a non-interactive title-bar area. Forward a
             // left press to the native caption handler so the window can be
@@ -424,7 +504,7 @@ impl Viewer {
             }))
             .content(name);
         let full = self.chrome.fullscreen();
-        TitleBar::new()
+        let bar = TitleBar::new()
             .automation_id("AppTitleBar")
             .automation_name(&*filename)
             .preferred_height(if full {
@@ -433,21 +513,24 @@ impl Viewer {
                 WindowTitleBarHeight::Tall
             })
             .height(if full { 0. } else { 48. })
-            // Use the TitleBar content host, like the C# viewer. It stretches
-            // across the caption area so WinUI can recompute a real drag
-            // region around the command buttons and filename.
             .content(
                 Grid::new()
-                    // TitleBar.Content adds its own 21 DIP leading inset.
-                    // Offset that host padding so commands retain the
-                    // original C# positions while the content host supplies
-                    // the draggable caption region.
-                    .margin(Thickness::new(-2., 0., 0., 0.))
+                    // The native CommandBar handles its own leading inset.
+                    // Only the fallback row needs the host padding offset.
+                    .margin(Thickness::new(
+                        if self.native_commands { 0. } else { -2. },
+                        0.,
+                        0.,
+                        0.,
+                    ))
                     .width(layout.content)
-                    .column_spacing(12.)
                     .columns([GridLength::Auto, GridLength::STAR])
-                    .children((commands, name)),
-            )
+                    .children([self.shortcut_scope(FocusKind::Tabs, commands).into()]),
+            );
+        Grid::new()
+            .height(if full { 0. } else { 48. })
+            .children((bar, name))
+            .into()
     }
 
     fn cached_status(&self) -> Option<std::cell::Ref<'_, Status>> {
@@ -542,7 +625,11 @@ impl Viewer {
             .grid_column_span(2)
             .vertical_alignment(VerticalAlignment::Bottom)
             .min_height(44.)
-            .background(self.layer_fill())
+            .background(if self.chrome.fullscreen() {
+                Brush::from(ThemeBrush::SolidBackground)
+            } else {
+                self.layer_fill().into()
+            })
             .border_brush(self.ink(if self.light() { 0x0f } else { 0x15 }))
             .border_thickness(Thickness::new(0., 1., 0., 0.))
             .padding(Thickness::xy(12., 4.))
@@ -568,7 +655,7 @@ struct CommandInput {
     commands: [TitleCommand; 5],
     layout: TitleLayout,
     native: bool,
-    inspector_toggle: ElementRef<Button>,
+    inspector_toggle: ElementRef<ToggleButton>,
     action: Callback<Action>,
 }
 impl Component for TitleCommands {
@@ -606,10 +693,10 @@ impl Component for TitleCommands {
             }
         };
         for (i, cmd) in commands.iter().copied().enumerate() {
+            if input.native {
+                break;
+            }
             if i >= layout.visible {
-                if input.native {
-                    continue;
-                }
                 overflow.push(item(
                     cmd.id,
                     cmd.label,
@@ -621,12 +708,12 @@ impl Component for TitleCommands {
                 continue;
             }
             if i == 3 {
-                // Preserve the original command spacing without drawing a
-                // separator line through the title-bar material.
                 primary.push(
                     Border::new()
-                        .width(TitleLayout::SEPARATOR)
-                        .height(30.)
+                        .width(1.)
+                        .margin(Thickness::xy((TitleLayout::SEPARATOR - 1.) / 2., 0.))
+                        .height(32.)
+                        .background(ThemeBrush::CardStroke)
                         .into(),
                 );
             }
@@ -638,36 +725,36 @@ impl Component for TitleCommands {
                 .orientation(Orientation::Horizontal)
                 .spacing(8.)
                 .children(content);
+            let inset = Thickness::xy(2., 6.);
             if matches!(cmd.action, Action::Inspector) {
+                let action = input.action.clone();
                 primary.push(
-                    Button::new()
-                        .style(if cmd.active {
-                            ButtonStyle::Accent
-                        } else {
-                            ButtonStyle::Subtle
-                        })
+                    ToggleButton::new()
                         .element_ref(&input.inspector_toggle)
-                        .width(layout.widths[i])
+                        .width(layout.widths[i] - 4.)
                         .min_width(32.)
-                        .height(TitleLayout::BUTTON)
+                        .height(TitleLayout::BUTTON - 12.)
+                        .margin(inset)
                         .content(content.margin(Thickness::xy(-8., 0.)))
                         .automation_id(cmd.id)
                         .automation_name(cmd.name)
                         .is_enabled(cmd.enabled)
-                        .on_click(click(&input.action, Action::Inspector))
+                        .is_checked(cmd.active)
+                        .on_is_checked_changed(Callback::new(move |v: Option<bool>| {
+                            if v.is_some_and(|v| v != cmd.active) {
+                                action.call(Action::Inspector);
+                            }
+                        }))
                         .tooltip(cmd.tip),
                 );
                 continue;
             }
             primary.push(
                 Button::new()
-                    .style(if cmd.active {
-                        ButtonStyle::Accent
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .width(layout.widths[i])
-                    .height(TitleLayout::BUTTON)
+                    .style(ButtonStyle::Subtle)
+                    .width(layout.widths[i] - 4.)
+                    .height(TitleLayout::BUTTON - 12.)
+                    .margin(inset)
                     .padding(0.)
                     .content(content)
                     .automation_id(cmd.id)
@@ -717,19 +804,30 @@ impl Component for TitleCommands {
                 true,
             ),
         ]);
-        // Use the same native overflow as TopActionBar. The primary buttons
-        // retain their responsive labels and checked inspector state.
-        let more: View = CommandBar::new()
+        // Keep the same CommandBar mounted when the XamlRoot becomes
+        // available. Changing its position would discard PrimaryCommands.
+        let fallback = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .children(primary);
+        let bar = CommandBar::new()
             .automation_id("ViewerCommandBar")
-            .width(TitleLayout::BUTTON)
+            .max_width(if input.native {
+                TitleLayout::available(layout.content)
+            } else {
+                TitleLayout::BUTTON
+            })
             .height(TitleLayout::BUTTON)
-            .keyed_secondary_commands(overflow)
-            .into();
-        primary.push(more);
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .keyed_secondary_commands(overflow);
         StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .margin(Thickness::new(layout.inset, 0., 0., 0.))
-            .children(primary)
+            .margin(Thickness::new(
+                if input.native { 0. } else { layout.inset },
+                0.,
+                0.,
+                0.,
+            ))
+            .children((fallback, bar))
             .vertical_alignment(VerticalAlignment::Center)
             .into()
     }
@@ -889,7 +987,7 @@ mod tests {
 
     #[test]
     fn overflow_keeps_its_full_width_before_adding_the_left_inset() {
-        let labels = ["打开", "裁剪", "导出", "信息", "分析"];
+        let labels = ["打开", "裁剪", "导出", "侧栏", "分析"];
         for (width, inset) in [(405., 0.), (455., 4.), (515., 4.), (1305., 4.)] {
             let layout = TitleLayout::new(width, width == 405., labels);
             assert_eq!(layout.inset, inset);
@@ -905,6 +1003,16 @@ mod tests {
         }
         let partial = TitleLayout::new(410., true, labels);
         assert!((partial.inset - 2.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn long_caption_retains_both_ends_and_the_extension() {
+        let name = "20261224_海边的日落_第09次调色_修改版.png";
+        let small = fit_filename(name, 136.);
+        assert!(small.starts_with("2026"));
+        assert!(small.contains('…'));
+        assert!(small.ends_with("修改版.png"));
+        assert_eq!(fit_filename(name, 900.), name);
     }
 
     #[test]
@@ -946,7 +1054,7 @@ mod tests {
                 "Öffnen",
                 "Zuschneiden",
                 "Exportieren",
-                "Info",
+                "Seitenleiste",
                 "Analysieren",
             ],
         ] {

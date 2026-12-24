@@ -167,7 +167,7 @@ try {
     Assert-ViewerText 'CropExportModeSelector'
     Invoke-ViewerInput invoke CropExportModeSelector
     Start-Sleep -Milliseconds 300
-    Invoke-ViewerInput invoke 'Gain-map 保真裁切' --type ListItem
+    Invoke-ViewerInput invoke 'Gain-map 保真裁剪' --type ListItem
     Assert-ViewerText '保留原映射参数和色彩配置'
     Save-TestImage ApplyCropButton '裁剪.jpg' '样片.原图-crop-gainmap-preserve.jpg'
     Assert-ViewerText 'CropSize' -Absent

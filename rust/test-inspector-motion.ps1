@@ -31,7 +31,8 @@ function Get-InspectorLayout([string]$Stage,[bool]$Visible) {
             $tree | Set-Content -LiteralPath (Join-Path $dir "$Stage.txt")
             if ($Stage.StartsWith('wide')) {
                 $state = if ($Visible) { 'on' } else { 'off' }
-                if (!$text.Contains('TopInspectorToggleButton Button "切换详情栏" ['+$state+']')) {
+                $toggle = if ($build -eq 'rust') { '切换侧栏' } else { '切换详情栏' }
+                if (!$text.Contains('TopInspectorToggleButton Button "'+$toggle+'" ['+$state+']')) {
                     throw "$build did not expose the $state state of the inspector at $Stage"
                 }
             }

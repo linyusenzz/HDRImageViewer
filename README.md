@@ -64,7 +64,8 @@
 | --- | --- |
 | 打开一张或多张图片 | <kbd>Ctrl</kbd> + <kbd>O</kbd> |
 | 实际像素 / 适应窗口 | <kbd>Ctrl</kbd> + <kbd>1</kbd> / <kbd>Ctrl</kbd> + <kbd>0</kbd> |
-| 显示或隐藏信息栏 | <kbd>I</kbd> |
+| 显示或隐藏侧栏 | <kbd>I</kbd> |
+| 打开文件详情 | <kbd>Alt</kbd> + <kbd>Enter</kbd> |
 | 全屏 / 退出全屏 | <kbd>F11</kbd> / <kbd>Esc</kbd> |
 | 另存为 | <kbd>Ctrl</kbd> + <kbd>S</kbd> |
 
@@ -83,7 +84,7 @@
 | 单层 HDR（PQ 或 HLG） | PNG、JPEG XL、AVIF、HEIC |
 | 线性浮点图像 | TIFF、OpenEXR、JPEG XR |
 
-**裁剪与批量导出**　裁剪后按「完成」另存选区。想一次转换整个文件夹，打开「更多选项」→「批量导出」，拖入文件夹即可。同名文件自动编号，取消后可以重试未完成的项目。
+**裁剪与批量导出**　按「保存选区」另存裁剪结果，按顶部「导出整图」可导出完整画面。想一次转换整个文件夹，打开「更多选项」→「批量导出」，拖入文件夹即可。同名文件自动编号，取消后可以重试未完成的项目。
 
 <details>
 <summary><strong>批量格式限制、增益图和元数据</strong></summary>

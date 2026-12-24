@@ -122,7 +122,7 @@ try {
         }
         # Return before closing. A settings tooltip can otherwise be mistaken
         # for the main window when Close-TestViewer refreshes the process.
-        $back = if ($build -eq 'official') { 'PART_BackButton' } else { 'SettingsBackButton' }
+        $back = 'PART_BackButton'
         Invoke-ViewerInput invoke $back
         Start-Sleep -Milliseconds 600
         $tree = winapp ui inspect -a $process.Id --depth 12 | Out-String -Width 900

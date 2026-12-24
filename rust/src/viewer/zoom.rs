@@ -58,14 +58,23 @@ impl Zoom {
         }
     }
 
-    fn adjusted(self, before: f32, factor: f32) -> Self {
-        let next = (before * factor).clamp(MIN_SCALE, MAX_SCALE);
-        // Fit and fill may lie outside the manual range. Never move backwards
-        // or turn a blocked gesture into a different mode on the next resize.
-        if (factor > 1. && next > before) || (factor < 1. && next < before) {
-            Self::Pixels(next)
+    fn at_scale(scale: f32, fit: f32) -> Self {
+        if (MIN_SCALE..=MAX_SCALE).contains(&scale) {
+            Self::Pixels(scale)
         } else {
+            Self::Relative(scale / fit)
+        }
+    }
+
+    fn adjusted(self, scales: (f32, f32), factor: f32) -> Self {
+        let before = self.scale(scales);
+        // Allow the trip back from an automatic scale one gesture at a
+        // time. A gesture in the other direction must preserve Fit/Fill.
+        let next = (before * factor).clamp(MIN_SCALE.min(before), MAX_SCALE.max(before));
+        if next == before {
             self
+        } else {
+            Self::at_scale(next, scales.0)
         }
     }
 }
@@ -169,7 +178,7 @@ impl Viewer {
     // A pinch or drag takes over from the image actually under the fingers.
     pub(super) fn interrupt_zoom(&mut self) {
         if let Some(motion) = self.zoom_motion.take() {
-            self.magnification = Zoom::Pixels(motion.displayed);
+            self.magnification = Zoom::at_scale(motion.displayed, self.scales().0);
         }
     }
 
@@ -193,7 +202,7 @@ impl Viewer {
         self.draw()
     }
 
-    fn set_zoom_target(
+    pub(super) fn set_zoom_target(
         &mut self,
         animate: bool,
         next: Zoom,
@@ -269,9 +278,10 @@ impl Viewer {
         if self.current.is_none() {
             return Ok(());
         }
-        let before = self.magnification.scale(self.scales());
         let next = match action {
-            Action::Zoom(delta) => self.magnification.adjusted(before, 1.25f32.powi(delta)),
+            Action::Zoom(delta) => self
+                .magnification
+                .adjusted(self.scales(), 1.25f32.powi(delta)),
             Action::Scale(mode) => mode,
             _ => return Ok(()),
         };
@@ -282,10 +292,9 @@ impl Viewer {
     }
 
     pub(super) fn wheel_zoom(&mut self, delta: i32, point: (f64, f64)) -> Result<(), String> {
-        let before = self.magnification.scale(self.scales());
         let next = self
             .magnification
-            .adjusted(before, 1.06f32.powf(delta as f32 / 120.));
+            .adjusted(self.scales(), 1.06f32.powf(delta as f32 / 120.));
         if next == self.magnification {
             return Ok(());
         }
@@ -304,7 +313,7 @@ impl Viewer {
     ) -> Result<(), String> {
         let scales = self.scales();
         let before = self.magnification.scale(scales);
-        let next = self.magnification.adjusted(before, factor);
+        let next = self.magnification.adjusted(scales, factor);
         // A pinch can still translate the image at either scale limit.
         if next == self.magnification && from == to {
             return Ok(());
@@ -350,21 +359,24 @@ impl Viewer {
         } else {
             zoom_label(percentage, decimal_separator())
         };
+        let choice = |key: &'static str, name: &'static str, mode| {
+            if loaded && self.magnification == mode {
+                MenuItem::item(key, format!("✓  {name}"))
+            } else {
+                MenuItem::item(key, name)
+            }
+        };
         let menu = Menu::new(
             [
-                MenuItem::item("fit", tr!(FitShortcut)),
-                MenuItem::item("actual", tr!(ActualShortcut)),
-                if self.magnification == Zoom::Fill {
-                    MenuItem::disabled("fill", tr!(FillCanvas))
-                } else {
-                    MenuItem::item("fill", tr!(FillCanvas))
-                },
+                choice("fit", tr!(FitShortcut), Zoom::Fit),
+                choice("actual", tr!(ActualShortcut), Zoom::Pixels(1.)),
+                choice("fill", tr!(FillCanvas), Zoom::Fill),
                 MenuItem::separator("sep"),
-                MenuItem::item("25", "25%"),
-                MenuItem::item("50", "50%"),
-                MenuItem::item("200", "200%"),
-                MenuItem::item("400", "400%"),
-                MenuItem::item("800", "800%"),
+                choice("25", "25%", Zoom::Pixels(0.25)),
+                choice("50", "50%", Zoom::Pixels(0.50)),
+                choice("200", "200%", Zoom::Pixels(2.00)),
+                choice("400", "400%", Zoom::Pixels(4.00)),
+                choice("800", "800%", Zoom::Pixels(8.00)),
             ],
             ctx.callback(|key: windows_reactor::Key| {
                 let mode = match key.as_str().unwrap_or_default() {
@@ -391,6 +403,28 @@ impl Viewer {
                 Zoom::Pixels(_) | Zoom::Relative(_) => tr!(ViewerZoom),
             }
         };
+        let show_mode = loaded
+            && matches!(self.magnification, Zoom::Fit | Zoom::Fill)
+            && self.chrome.width >= 560.;
+        let mut readout = Vec::<View>::new();
+        if show_mode {
+            readout.push(
+                TextBlock::new()
+                    .automation_id("ZoomModeText")
+                    .text(zoom_tip)
+                    .font_size(12.)
+                    .max_width(68.)
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .into(),
+            );
+        }
+        readout.push(
+            TextBlock::new()
+                .automation_id("ZoomLevelText")
+                .text(&label)
+                .font_size(12.)
+                .into(),
+        );
         let mut tools = vec![
             button(
                 "\u{e9a6}",
@@ -401,15 +435,15 @@ impl Viewer {
             ),
             DropDownButton::new()
                 .is_enabled(loaded)
-                .width(104.)
+                .min_width(104.)
                 .height(32.)
-                .automation_name(format!("{}: {label}", tr!(ViewerZoom)))
+                .automation_name(format!("{zoom_tip}: {label}"))
                 .automation_id("ZoomMenuButton")
                 .content(
-                    TextBlock::new()
-                        .automation_id("ZoomLevelText")
-                        .text(label)
-                        .font_size(12.),
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.)
+                        .children(readout),
                 )
                 .menu(menu)
                 .tooltip(zoom_tip),
@@ -430,12 +464,12 @@ impl Viewer {
                     ctx,
                     Message::ZoomSliderStep,
                     Slider::new()
-                        .is_enabled(loaded)
+                        .is_enabled(loaded && (1.0..=800.).contains(&percentage))
                         .width(140.)
-                        .minimum(1.)
-                        .maximum(800.)
+                        .minimum(1_f64.min(percentage))
+                        .maximum(800_f64.max(percentage))
                         .step_frequency(1.)
-                        .value(percentage.clamp(1., 800.))
+                        .value(percentage)
                         .vertical_alignment(VerticalAlignment::Center)
                         .automation_id("ZoomSlider")
                         .automation_name(tr!(ZoomPercent))
@@ -537,17 +571,28 @@ mod tests {
     #[test]
     fn fit_and_fill_outside_manual_limits_never_reverse_zoom() {
         for mode in [Zoom::Fit, Zoom::Fill] {
+            let high = (60., 60.);
+            let low = (0.005, 0.005);
             for factor in [1.25, 1.06, 1.01] {
-                assert_eq!(mode.adjusted(12., factor), mode);
-                assert_eq!(mode.adjusted(0.005, 1. / factor), mode);
-                assert_eq!(mode.adjusted(12., 1. / factor), Zoom::Pixels(8.));
-                assert_eq!(mode.adjusted(0.005, factor), Zoom::Pixels(0.01));
+                assert_eq!(mode.adjusted(high, factor), mode);
+                assert_eq!(mode.adjusted(low, 1. / factor), mode);
+                assert!(
+                    (mode.adjusted(high, 1. / factor).scale(high) - 60. / factor).abs() < 0.00001
+                );
+                assert!((mode.adjusted(low, factor).scale(low) - 0.005 * factor).abs() < 0.00001);
             }
-            assert_eq!(mode.adjusted(12., 1.), mode);
-            assert_eq!(mode.adjusted(0.005, 1.), mode);
+            assert_eq!(mode.adjusted(high, 1.), mode);
+            assert_eq!(mode.adjusted(low, 1.), mode);
+            let mut zoom = mode;
+            for _ in 0..10 {
+                let next = zoom.adjusted(high, 0.8);
+                assert!((next.scale(high) - zoom.scale(high) * 0.8).abs() < 0.00001);
+                zoom = next;
+            }
+            assert!(matches!(zoom, Zoom::Pixels(_)));
         }
-        assert_eq!(Zoom::Fit.adjusted(1., 1.25), Zoom::Pixels(1.25));
-        assert_eq!(Zoom::Pixels(7.).adjusted(7., 1.25), Zoom::Pixels(8.));
+        assert_eq!(Zoom::Fit.adjusted((1., 1.), 1.25), Zoom::Pixels(1.25));
+        assert_eq!(Zoom::Pixels(7.).adjusted((1., 1.), 1.25), Zoom::Pixels(8.));
     }
 
     #[test]

@@ -161,7 +161,8 @@ pub struct Viewer {
     renderer: Option<Renderer>,
     panel: ElementRef<SwapChainPanel>,
     canvas: ElementRef<Border>,
-    inspector_toggle: ElementRef<Button>,
+    inspector_toggle: ElementRef<ToggleButton>,
+    focus_inspector_command: bool,
     settings_switches: pages::Switches,
     binding: Option<SurfaceBinding>,
     pending_binding: Option<SurfaceBinding>,
@@ -182,6 +183,10 @@ pub struct Viewer {
     strip: filmstrip::Strip,
     explicit: Option<Arc<[PathBuf]>>,
     active_explicit: Option<Arc<[PathBuf]>>,
+    // Only an explicit open can advance through the initial selection.
+    // Never infer this from a zero step (also used for reloads and clicks).
+    opening_file: Option<PathBuf>,
+    failed_file: Option<PathBuf>,
     drop_task: Option<ComponentTask>,
     drop_count: Option<usize>,
     reload: bool,
@@ -730,6 +735,7 @@ impl Viewer {
         // An explicit open can target the current image again.
         // Reload it and reset zoom even when its file key matches.
         self.reload = true;
+        self.opening_file = Some(path.clone());
         self.explicit = (paths.len() > 1).then(|| Arc::from(paths));
         self.steps = 0;
         self.skipped.clear();
@@ -764,6 +770,14 @@ impl Viewer {
         }
     }
 
+    fn next_selected_file(&mut self) -> Option<PathBuf> {
+        let failed = self.opening_file.as_ref()?;
+        let next = self.explicit.as_ref()?.get(self.skipped.len() + 1)?.clone();
+        self.skipped.push(failed.clone());
+        self.opening_file = Some(next.clone());
+        Some(next)
+    }
+
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
         self.loading = true;
         self.settle_jump = None;
@@ -774,6 +788,10 @@ impl Viewer {
             job.cancel();
         }
         self.direction = if steps < 0 { -1 } else { 1 };
+        self.failed_file = None;
+        if steps != 0 {
+            self.opening_file = None;
+        }
         self.retry = files::retry_direction(steps);
         if let Some(first) = self.predecode.take()
             && steps == 0
@@ -934,6 +952,7 @@ impl Viewer {
         texture: Texture,
     ) -> Result<(), String> {
         self.loading = false;
+        self.opening_file = None;
         self.live.reset();
         self.moves.split.take();
         self.moves.crop.take();
@@ -944,6 +963,7 @@ impl Viewer {
             job.cancel();
         }
         self.exif = None;
+        self.detail_expanded.remove("FileName");
         self.last_export_status = None;
         self.kind = texture.kind;
         let (label, decoder) = self.kind.description(&key.path);
@@ -1007,12 +1027,9 @@ impl Viewer {
             self.kind,
             self.controls.prefs.loading.skip_cloud,
         );
-        if let Some(last) = self.skipped.last() {
-            self.error = Some(tr!(
-                SkippedImages,
-                self.skipped.len(),
-                last.file_name().unwrap_or_default().to_string_lossy()
-            ));
+        if !self.skipped.is_empty() {
+            self.file_actions
+                .notify(ctx, &tr!(SkippedImages, self.skipped.len()));
         }
         self.skipped.clear();
         Ok(())
@@ -1219,6 +1236,12 @@ impl Viewer {
             }
             Message::Live(generation, update) => self.update_live(ctx, generation, update)?,
             Message::Crop(update) => {
+                if matches!(update, crop::Update::Reset)
+                    && self.crop.as_ref().is_some_and(|c| c.pixels().is_none())
+                {
+                    // Restore enough visible image for a usable frame even at 1% zoom.
+                    self.set_zoom_target(false, Zoom::Fit, (0., 0.))?;
+                }
                 if let Some(crop) = &mut self.crop {
                     crop.change(update);
                 }
@@ -1502,6 +1525,12 @@ impl Viewer {
             }
             Message::Surface(event) => self.surface(event, ctx)?,
             Message::Attached(result) => {
+                // FocusManager can publish XamlRoot before the title template
+                // exists. Retry once after the first surface attaches, even
+                // if opening without a file won't change the command state.
+                if self.page == Page::Image && !self.native_commands {
+                    _ = ctx.run_window(|_| Message::SyncCommands);
+                }
                 if let Some(path) = self.finish_attached(result)? {
                     self.start(ctx, path, 0);
                 } else {
@@ -1511,6 +1540,18 @@ impl Viewer {
             Message::Action(Action::PlayMotion) => self.toggle_live(ctx)?,
             Message::Action(Action::Escape) if self.live.active() && !self.chrome.fullscreen() => {
                 self.stop_live()?
+            }
+            Message::Action(Action::Escape)
+                if self.inspector_visible()
+                    && !self.chrome.wide()
+                    && !self.file_actions.modal() =>
+            {
+                // Dismiss only this overlay. Keep the pinned desktop preference.
+                self.chrome.narrow_inspector_requested = false;
+                self.focus_inspector_command = self.native_commands;
+                if !self.native_commands {
+                    _ = self.canvas.request_focus();
+                }
             }
             Message::Action(Action::Batch) => self.batch.open(ctx)?,
             Message::Action(Action::Open) => {
@@ -1594,6 +1635,12 @@ impl Viewer {
                         .and_then(Option::as_ref)
                         .map(|k| &k.path),
                 ) {
+                    return Ok(());
+                }
+                if result.is_err()
+                    && let Some(next) = self.next_selected_file()
+                {
+                    self.start(ctx, next, 0);
                     return Ok(());
                 }
                 self.skipped.extend(skipped);
@@ -1813,6 +1860,12 @@ impl Viewer {
                         return Ok(());
                     }
                     self.loading = false;
+                    if result.is_err()
+                        && let Some(next) = self.next_selected_file()
+                    {
+                        self.start(ctx, next, 0);
+                        return Ok(());
+                    }
                     if result.is_err() && self.retry != 0 && !self.skipped.contains(&key.path) {
                         self.skipped.push(key.path.clone());
                         self.start(ctx, key.path, self.retry);
@@ -1893,9 +1946,16 @@ impl Viewer {
                             self.tab = 1;
                         }
                         self.chrome.set_inspector(&mut self.controls.prefs, show);
-                        if !show
+                        if matches!(action, Action::CloseInspector) && self.native_commands {
+                            self.focus_inspector_command = true;
+                        } else if !show
                             && !(matches!(action, Action::CloseInspector)
                                 && self.inspector_toggle.request_focus())
+                            && !self
+                                .overflow
+                                .as_ref()
+                                .and_then(|bar| bar.focused_id())
+                                .is_some_and(|id| id == "TopInspectorToggleButton")
                         {
                             _ = self.canvas.request_focus();
                         }
@@ -2118,6 +2178,26 @@ fn preview_shortcuts_respect_editing_and_page_focus() {
     assert!(!Tabs.allows(Action::PlayMotion, true));
     assert!(!Text.allows(Action::PlayMotion, true));
     assert!(Text.allows(Action::Escape, false));
+}
+
+#[test]
+fn failed_open_only_advances_within_a_new_explicit_selection() {
+    let mut viewer = Viewer::default();
+    let paths = ["bad.png", "gone.jpg", "last.avif"].map(PathBuf::from);
+    assert_eq!(
+        viewer.apply_open_files(paths.to_vec(), false, |_| Ok(())),
+        None
+    );
+    assert_eq!(viewer.next_selected_file(), Some(paths[1].clone()));
+    assert_eq!(viewer.next_selected_file(), Some(paths[2].clone()));
+    assert_eq!(viewer.next_selected_file(), None);
+    assert_eq!(viewer.skipped, paths[..2]);
+    assert_eq!(viewer.opening_file.as_ref(), Some(&paths[2]));
+    viewer.opening_file = None;
+    viewer.skipped.clear();
+    assert_eq!(viewer.next_selected_file(), None);
+    viewer.apply_open_files(vec![paths[0].clone()], false, |_| Ok(()));
+    assert_eq!(viewer.next_selected_file(), None);
 }
 
 #[test]
@@ -2488,6 +2568,7 @@ impl Component for Viewer {
             _observation: Some(observation),
             predecode: first.take(),
             pending: path.first().cloned(),
+            opening_file: path.first().cloned(),
             opening_at_launch: !path.is_empty(),
             explicit: (path.len() > 1).then(|| Arc::from(path.clone())),
             ..Self::default()
@@ -2501,6 +2582,7 @@ impl Component for Viewer {
             && !self.recover_device_lost(ctx)
         {
             if !self.loading {
+                self.failed_file = self.opening_file.take();
                 self.explicit = self.active_explicit.clone();
                 self.reload = false;
                 self.skipped.clear();
@@ -2570,25 +2652,70 @@ impl Component for Viewer {
         let loaded = self.current.is_some();
         let mut surface = vec![View::from(SwapChainPanel::new().element_ref(&self.panel))];
         if viewing && !loaded && !self.loading && !self.opening_at_launch {
-            let intro = StackPanel::new()
-                .spacing(8.0)
-                .max_width(420.)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .vertical_alignment(VerticalAlignment::Center)
-                .children((
-                    FontIcon::new().glyph("\u{eb9f}").font_size(40.0),
-                    TextBlock::new()
-                        .text(tr!(WorkspaceNoImage))
-                        .font_size(20.0)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .horizontal_alignment(HorizontalAlignment::Center),
-                    TextBlock::new()
-                        .text(tr!(WorkspaceReady))
-                        .text_wrapping(TextWrapping::WrapWholeWords)
-                        .text_alignment(TextAlignment::Center)
-                        .horizontal_alignment(HorizontalAlignment::Center),
-                ));
-            surface.push(intro.into());
+            if let (Some(path), Some(error)) = (&self.failed_file, &self.error) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                surface.push(
+                    ScrollViewer::new()
+                        .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .content(
+                            StackPanel::new()
+                                .max_width(420.)
+                                .margin(16.)
+                                .spacing(10.)
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .children((
+                                    TextBlock::new()
+                                        .automation_id("OpenFailureTitle")
+                                        .text(tr!(OpenImageFailed, name))
+                                        .font_size(18.)
+                                        .font_weight(FontWeight::SEMI_BOLD)
+                                        .text_alignment(TextAlignment::Center)
+                                        .text_wrapping(TextWrapping::Wrap)
+                                        .max_lines(2)
+                                        .text_trimming(TextTrimming::CharacterEllipsis)
+                                        .tooltip(path.to_string_lossy()),
+                                    Button::new()
+                                        .automation_id("ReopenImageButton")
+                                        .horizontal_alignment(HorizontalAlignment::Center)
+                                        .content(tr!(ReopenImage))
+                                        .on_click(action(Action::Open)),
+                                    Expander::new()
+                                        .automation_id("OpenFailureDetails")
+                                        .header(tr!(FailureDetails))
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .content(
+                                            TextBlock::new()
+                                                .text(format!("{}\n{error}", path.display()))
+                                                .is_text_selection_enabled(true)
+                                                .text_wrapping(TextWrapping::Wrap),
+                                        ),
+                                )),
+                        )
+                        .into(),
+                );
+            } else {
+                let intro = StackPanel::new()
+                    .spacing(8.0)
+                    .max_width(420.)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children((
+                        FontIcon::new().glyph("\u{eb9f}").font_size(40.0),
+                        TextBlock::new()
+                            .text(tr!(WorkspaceNoImage))
+                            .font_size(20.0)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                        TextBlock::new()
+                            .text(tr!(WorkspaceReady))
+                            .text_wrapping(TextWrapping::WrapWholeWords)
+                            .text_alignment(TextAlignment::Center)
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                    ));
+                surface.push(intro.into());
+            }
         }
         if (self.loading && (!loaded || self.requested.is_some()))
             || (self.restore.task.is_some()
@@ -2597,8 +2724,8 @@ impl Component for Viewer {
                         .renderer
                         .as_ref()
                         .is_some_and(|r| r.fit_exact(self.zoom()))))
-            || self.error.is_some()
-            || self.file_actions.notice.is_some()
+            || (self.error.is_some() && (loaded || self.failed_file.is_none()))
+            || (self.error.is_none() && self.file_actions.notice.is_some())
         {
             let status = self
                 .error
@@ -2799,7 +2926,7 @@ impl Component for Viewer {
                         if viewing {
                             self.title_bar(ctx)
                         } else {
-                            self.page_title(ctx)
+                            self.page_title(ctx).into()
                         },
                         Border::new()
                             .grid_row(1)

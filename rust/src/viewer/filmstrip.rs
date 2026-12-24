@@ -62,18 +62,11 @@ fn tile_tooltip(name: &str, has_load_error: bool, is_cloud: bool) -> String {
     }
 }
 
-fn tile_colors(light: bool, selected: bool) -> (Color, Color) {
-    match (light, selected) {
-        (true, true) => (Color::argb(46, 0, 103, 192), Color::argb(255, 0, 103, 192)),
-        (true, false) => (Color::argb(140, 255, 255, 255), Color::argb(24, 0, 0, 0)),
-        (false, true) => (
-            Color::argb(42, 94, 205, 255),
-            Color::argb(255, 103, 205, 255),
-        ),
-        (false, false) => (
-            Color::argb(18, 255, 255, 255),
-            Color::argb(24, 255, 255, 255),
-        ),
+fn tile_border(selected: bool) -> ThemeBrush {
+    if selected {
+        ThemeBrush::Accent
+    } else {
+        ThemeBrush::CardStroke
     }
 }
 
@@ -506,7 +499,6 @@ impl Component for Thumbnail {
                     .into(),
             );
         }
-        let (bg, border) = tile_colors(light, selected);
         let target = path.clone();
         let jump = input.jump.clone();
         Button::new()
@@ -522,9 +514,9 @@ impl Component for Thumbnail {
                     .width(size - 8.)
                     .height(56.)
                     .corner_radius(7.)
-                    .background(bg)
+                    .background(ThemeBrush::CardBackground)
                     .border_thickness(if selected { 2. } else { 1. })
-                    .border_brush(border)
+                    .border_brush(tile_border(selected))
                     .content(Grid::new().children(layers)),
             )
             .tooltip(tile_tooltip(&name, has_load_error, is_cloud))
@@ -603,10 +595,8 @@ mod tests {
             tile_tooltip("photo.heic", false, true),
             tr!(FilmstripCloudPlaceholderFormat, "photo.heic")
         );
-        let (light_bg, light_border) = tile_colors(true, false);
-        let (dark_bg, dark_border) = tile_colors(false, false);
-        assert_ne!(light_bg, dark_bg);
-        assert_ne!(light_border, dark_border);
+        assert_eq!(tile_border(true), ThemeBrush::Accent);
+        assert_eq!(tile_border(false), ThemeBrush::CardStroke);
 
         let mut strip = Strip::default();
         strip.album.paths = vec![

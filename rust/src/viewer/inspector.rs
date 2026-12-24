@@ -249,9 +249,13 @@ impl Viewer {
             .width(self.inspector_width())
             .margin(Thickness::new(8., 8., 12., 8.))
             .padding(16.)
-            .background(self.inspector_fill())
+            .background(if self.chrome.wide() {
+                Brush::from(self.inspector_fill())
+            } else {
+                ThemeBrush::SolidBackground.into()
+            })
             .corner_radius(8.)
-            .border_brush(Color::argb(0x66, 117, 117, 117))
+            .border_brush(ThemeBrush::CardStroke)
             .border_thickness(1.)
             .content(
                 Grid::new()
@@ -391,9 +395,9 @@ impl Viewer {
         let kind = if !loaded {
             tr!(WorkspaceNone)
         } else if self.has_gain {
-            "GainMap"
+            tr!(GainMapName)
         } else if self.hdr {
-            "SingleLayerHdr"
+            tr!(SingleLayerKind)
         } else {
             "SDR"
         };
@@ -424,10 +428,10 @@ impl Viewer {
             .unwrap_or_else(|| tr!(WorkspaceUnknown).into());
         let summary = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
-            .min_height(47.)
+            .column_spacing(8.)
             .children((
                 TextBlock::new()
-                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .text(format)
                     .opacity(0.8)
                     .text_trimming(TextTrimming::CharacterEllipsis),
@@ -435,11 +439,7 @@ impl Viewer {
                     .text(kind)
                     .vertical_alignment(VerticalAlignment::Center)
                     .grid_column(1)
-                    .foreground(if self.light() {
-                        Color::argb(255, 0, 62, 146)
-                    } else {
-                        Color::argb(255, 145, 231, 255)
-                    }),
+                    .foreground(ThemeBrush::AccentText),
             ));
         // The release hides the details panel when changing tabs. We rebuild
         // it, so restore each group's state by its stable, untranslated ID.
@@ -450,16 +450,7 @@ impl Viewer {
                     .automation_id(id)
                     .automation_name(label)
                     .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .horizontal_content_alignment(
-                        if matches!(
-                            id,
-                            "FileExpander" | "HdrInfoExpander" | "DisplayModeExpander"
-                        ) {
-                            HorizontalAlignment::Center
-                        } else {
-                            HorizontalAlignment::Stretch
-                        },
-                    )
+                    .horizontal_content_alignment(HorizontalAlignment::Stretch)
                     .is_expanded(self.detail_expanded.get(id).copied().unwrap_or(true))
                     .on_is_expanded_changed(
                         ctx.callback(move |open| Message::DetailExpanded(id, open)),
@@ -472,25 +463,60 @@ impl Viewer {
             )
         };
         let mut details = vec![
-            View::from(summary),
             group(
                 tr!(InspectorSectionFile_Header),
                 "FileExpander",
                 vec![
                     {
+                        let long = chrome::filename_width(&filename) > 294.;
+                        let expanded = self
+                            .detail_expanded
+                            .get("FileName")
+                            .copied()
+                            .unwrap_or(false);
                         let title = self
                             .selectable_text(
                                 TextBlock::new()
                                     .text(&filename)
+                                    .automation_id("InspectorFileName")
+                                    .max_lines(if long && !expanded { 2 } else { 0 })
+                                    .text_trimming(TextTrimming::CharacterEllipsis)
                                     .font_size(20.)
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .text_wrapping(TextWrapping::WrapWholeWords),
                             )
                             .margin(Thickness::new(0., 0., 0., 4.));
-                        if let Some(path) = path {
+                        let title = if let Some(path) = path {
                             title.tooltip(path.to_string_lossy())
                         } else {
                             title.into()
+                        };
+                        if long {
+                            let label = if expanded {
+                                tr!(CollapseName)
+                            } else {
+                                tr!(ExpandName)
+                            };
+                            Grid::new()
+                                .columns([GridLength::STAR, GridLength::Auto])
+                                .column_spacing(4.)
+                                .children((
+                                    title,
+                                    chrome::icon(
+                                        if expanded { "\u{e70e}" } else { "\u{e70d}" },
+                                        label,
+                                        "ExpandFileNameButton",
+                                    )
+                                    .grid_column(1)
+                                    .vertical_alignment(VerticalAlignment::Top)
+                                    .on_click(ctx.callback(move |()| {
+                                        Message::DetailExpanded("FileName", !expanded)
+                                    }))
+                                    .tooltip(label),
+                                ))
+                                .into()
+                        } else {
+                            title
                         }
                     },
                     self.field(tr!(InspectorLabelFormat_Text), format),
@@ -517,6 +543,9 @@ impl Viewer {
                 ],
             ),
         ];
+        if loaded {
+            details.insert(0, summary.into());
+        }
         if loaded && let Some(clip) = &self.live.clip {
             let mut info = vec![self.selectable_text(caption(clip.source_label())).into()];
             if let Some(v) = &clip.video {

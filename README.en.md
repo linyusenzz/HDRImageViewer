@@ -64,7 +64,8 @@ The ZIP is unsigned and does not register file associations. Version 2.x stores 
 | --- | --- |
 | Open one or more files | <kbd>Ctrl</kbd> + <kbd>O</kbd> |
 | Actual pixels / fit to window | <kbd>Ctrl</kbd> + <kbd>1</kbd> / <kbd>Ctrl</kbd> + <kbd>0</kbd> |
-| Toggle the information panel | <kbd>I</kbd> |
+| Show or hide the sidebar | <kbd>I</kbd> |
+| Open file details | <kbd>Alt</kbd> + <kbd>Enter</kbd> |
 | Full screen / exit full screen | <kbd>F11</kbd> / <kbd>Esc</kbd> |
 | Save as | <kbd>Ctrl</kbd> + <kbd>S</kbd> |
 
@@ -83,7 +84,7 @@ Open JPEG (including Ultra HDR), HEIF / HEIC, AVIF, JPEG XL, PNG, TIFF, JPEG XR,
 | Single-layer HDR (PQ or HLG) | PNG, JPEG XL, AVIF, HEIC |
 | Linear floating point | TIFF, OpenEXR, JPEG XR |
 
-**Crops and batches.** Finish a crop to save the selected area. To convert a whole folder, open **More options → Batch export** and drag the folder in. Duplicate filenames get a number. If you cancel, you can retry unfinished items.
+**Crops and batches.** Choose **Save selection** to save the crop, or **Export full image** in the toolbar to export the entire photo. To convert a whole folder, open **More options → Batch export** and drag the folder in. Duplicate filenames get a number. If you cancel, you can retry unfinished items.
 
 <details>
 <summary><strong>Batch formats, gain maps and metadata</strong></summary>

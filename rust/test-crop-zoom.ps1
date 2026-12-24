@@ -56,7 +56,8 @@ function Read-CropState([string]$Stage, [switch]$Crop, [switch]$Full, [double]$Z
                 if ($text -notmatch ('\b' + $id + ' (?:Thumb|Group) "[^"]+" \((-?\d+,-?\d+ \d+x\d+)\)')) { $ok = $false }
                 else { $Matches[1] }
             }
-            foreach ($id in 'CropPanelTitle','CropExportModeSelector','CancelCropButton','ApplyCropButton Button "完成"') {
+            $apply = if ($build -eq 'rust') { 'ApplyCropButton Button "保存选区"' } else { 'ApplyCropButton Button "完成"' }
+            foreach ($id in 'CropPanelTitle','CropExportModeSelector','CancelCropButton',$apply) {
                 if (!$text.Contains($id)) { $ok = $false }
             }
         }

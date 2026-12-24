@@ -32,6 +32,10 @@ function Read-Translation([string]$Tag) {
     [xml]$file = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "../Strings/$Tag/Resources.resw")
     $labels = @{}
     foreach ($node in $file.root.data) { $labels[$node.name] = $node.value }
+    if ($Tag -eq 'zh-CN') {
+        $labels.TopToolbarCrop = '裁剪'
+        $labels.TopToolbarToggleInspector = '切换侧栏'
+    }
     return $labels
 }
 function Confirm-Labels([string[]]$Labels) {
@@ -178,7 +182,7 @@ try {
         if ($tag -in 'zh-CN','fr-FR') {
             Invoke-ViewerInput invoke AboutNavigationItem --type Button
             Confirm-Labels @('WeiboProfileLink',$t['AboutPageTitle.Text'],$t['AboutAppName.Text'],($t['AboutVersionFormat'] -f 'Rust Preview'))
-            Invoke-ViewerInput invoke SettingsBackButton
+            Invoke-ViewerInput invoke PART_BackButton
             Confirm-Labels @('MoreButton Button')
             if ($tag -eq 'zh-CN') {
                 # A narrow inspector survives page navigation. Closing it also

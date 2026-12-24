@@ -144,8 +144,8 @@ impl Viewer {
         }
     }
     // WinUI's LayerFillColorDefault and LayerOnMicaBaseAltFillColorDefault
-    // are not exposed by Reactor's ThemeBrush. Keep the theme alpha too:
-    // a narrow inspector and the immersive toolbar sit above the photo.
+    // are not exposed by Reactor. Use these only over window material.
+    // Panels over a photo need an opaque theme background.
     pub(super) fn layer_fill(&self) -> Color {
         if self.light() {
             Color::argb(0x80, 255, 255, 255)

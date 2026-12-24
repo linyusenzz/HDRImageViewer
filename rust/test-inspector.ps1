@@ -127,6 +127,13 @@ function Compare-EmptyAnalysis {
     Start-TestViewer
     Confirm-Details @('未打开图片','InspectorSectionSelector')
     Invoke-ViewerInput invoke InspectorAnalysisTab
+    if ($build -eq 'rust') {
+        Confirm-Details @('HistogramEmptyText','打开图片后可查看亮度和色域','AnalysisOpenButton') @('ComparisonToggle','RefreshAnalysisButton')
+        Invoke-ViewerInput invoke InspectorGamutTab
+        Confirm-Details @('GamutSummaryText','AnalysisOpenButton') @('RefreshGamutButton','ChromaticityCanvas')
+        Close-TestViewer
+        return
+    }
     Confirm-Details @('ViewerToolsPanel','LuminanceHistogram','HistogramEmptyText','+2','+4',
         'AnalysisSummary Text "画面尚未准备好，请重试。"','PixelSampleText Text "刷新后，将指针移到图片上"') @('已分析')
     Invoke-ViewerInput invoke ComparisonToggle

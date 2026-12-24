@@ -356,12 +356,11 @@ impl Viewer {
                 t.hidden_split = None;
                 self.draw()?;
             }
+            Update::Compare(true) | Update::Heat(true) | Update::Refresh
+                if self.current.is_none() => {}
             Update::Heat(v) if t.heatmap != v => {
                 t.heatmap = v;
                 self.draw_preserving_analysis()?;
-            }
-            Update::Compare(true) if self.current.is_none() => {
-                t.error = Some(tr!(AnalysisSdrNotSupported).into());
             }
             Update::Compare(v) if v != t.split.is_some() => {
                 self.moves.split.take();
@@ -697,19 +696,9 @@ impl Viewer {
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .automation_name(tr!(GamutNonPhysicalLabel_Text))
                 .content(
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::STAR])
-                        .column_spacing(8.)
-                        .children((
-                            FontIcon::new()
-                                .glyph("\u{e711}")
-                                .font_size(12.)
-                                .foreground(ThemeBrush::SystemCritical),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(tr!(GamutNonPhysicalLabel_Text))
-                                .text_wrapping(TextWrapping::Wrap),
-                        )),
+                    TextBlock::new()
+                        .text(tr!(GamutNonPhysicalLabel_Text))
+                        .text_wrapping(TextWrapping::Wrap),
                 )
                 .is_checked(layers.non_physical)
                 .on_is_checked_changed(ctx.callback(move |v: Option<bool>| {
@@ -838,7 +827,25 @@ impl Viewer {
             })
         }
         .unwrap_or_else(|| (t.empty_gamut.clone(), self.analysis_status().into()));
-        items.push(self.xy_plot(bitmap, t.comparing));
+        // Keep the marker next to the data it describes and the controls
+        // below the plot at stable indices when the layer is toggled.
+        let mut plot = vec![self.xy_plot(bitmap, t.comparing)];
+        if layers.non_physical {
+            plot.push(
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::STAR])
+                    .column_spacing(8.)
+                    .children((
+                        FontIcon::new()
+                            .glyph("\u{e711}")
+                            .font_size(12.)
+                            .foreground(ThemeBrush::SystemCritical),
+                        caption(tr!(GamutNonPhysicalSample)).grid_column(1),
+                    ))
+                    .into(),
+            );
+        }
+        items.push(StackPanel::new().spacing(4.).children(plot).into());
         // Show the legend as soon as comparison is selected, including while
         // the two captures are in flight. Inserting it only after readback
         // would replace the following positional controls and their flyouts.
@@ -903,6 +910,31 @@ impl Viewer {
     pub(super) fn analysis_panel(&self, ctx: &ViewContext<Self>) -> Vec<View> {
         let t = &self.tools;
         let gamut = self.tab == 2;
+        if self.current.is_none() {
+            return vec![
+                StackPanel::new()
+                    .margin(Thickness::xy(8., 24.))
+                    .spacing(16.)
+                    .children((
+                        TextBlock::new()
+                            .automation_id(if gamut {
+                                "GamutSummaryText"
+                            } else {
+                                "HistogramEmptyText"
+                            })
+                            .text(tr!(AnalysisPrompt))
+                            .text_wrapping(TextWrapping::Wrap)
+                            .text_alignment(TextAlignment::Center)
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                        Button::new()
+                            .automation_id("AnalysisOpenButton")
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .content(tr!(ToolbarOpenImage))
+                            .on_click(ctx.callback(|()| Message::Action(Action::Open))),
+                    ))
+                    .into(),
+            ];
+        }
         let title = if gamut {
             tr!(GamutDistributionTitle_Text)
         } else {

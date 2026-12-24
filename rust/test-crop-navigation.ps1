@@ -24,7 +24,7 @@ function Assert-CropNavigation([string]$Stage, [int]$Index, [switch]$Browsing, [
     )
     if (!$Browsing) {
         $expected += 'CropPanelTitle','CropTopLeftThumb','CropTopRightThumb','CropBottomLeftThumb',
-            'CropBottomRightThumb','CropExportModeSelector','ApplyCropButton Button "完成"','CancelCropButton'
+            'CropBottomRightThumb','CropExportModeSelector',$(if ($build -eq 'rust') { 'ApplyCropButton Button "保存选区"' } else { 'ApplyCropButton Button "完成"' }),'CancelCropButton'
     }
     # The C# page has no Rust canvas label. Require all controls in the same
     # PID-specific inspection, including the correct end-of-folder button state.
@@ -118,6 +118,18 @@ function Test-TinyCrop {
     $tree = winapp ui inspect -a $process.Id --depth 15 | Out-String -Width 900
     if ($LASTEXITCODE -or $tree -notmatch 'ZoomLevelText Text "1%"') {
         throw "$build failed to reach 1% before the invalid crop check"
+    }
+    if ($build -eq 'rust') {
+        $tree | Set-Content -LiteralPath (Join-Path $dir 'invalid.txt')
+        if ($tree -notmatch 'CropBoundsWarning Text "裁剪框没有覆盖有效图片区域' -or
+            $tree -notmatch 'CropReset Button' -or
+            $tree -notmatch 'ApplyCropButton Button "保存选区" \([^)]+\)\s*\[disabled\]') {
+            throw 'Expected an inline warning, Reset and a disabled Apply button'
+        }
+        Invoke-ViewerInput invoke CropReset
+        Assert-CropNavigation 'after-invalid' 2
+        Write-Output 'Verified Rust inline warning and reset from 1% zoom'
+        return
     }
     Invoke-ViewerInput invoke ApplyCropButton
     $deadline = [datetime]::UtcNow.AddSeconds(6)

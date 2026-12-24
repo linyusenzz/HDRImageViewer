@@ -48,6 +48,9 @@ pub(super) struct Crop {
     view: (f64, f64),
     scale: (f32, f32),
     frame: Frame,
+    // Preserve source pixels across layout passes, including fractional DPI.
+    // Re-rounding the arranged frame after each resize loses small selections.
+    layout_pixels: Option<[u32; 4]>,
     // The swap chain can still have its pre-crop size on the first draw.
     awaiting_layout: bool,
     drag: Option<Drag>,
@@ -108,12 +111,14 @@ impl Crop {
             view: (0., 0.),
             scale: (1., 1.),
             frame: Frame::default(),
+            layout_pixels: None,
             drag: None,
         }
     }
 
     pub(super) fn change_source(&mut self, source: (u32, u32)) {
         self.source = source;
+        self.layout_pixels = None;
         self.drag = None;
         self.awaiting_layout = false;
     }
@@ -121,15 +126,36 @@ impl Crop {
     pub(super) fn present(&mut self, [w, h, x, y]: [f32; 4], view: (f64, f64), scale: (f32, f32)) {
         let initial = self.view == (0., 0.);
         let resized = self.view != view || self.scale != scale;
-        self.view = view;
-        self.scale = scale;
-        self.image = Frame {
+        let image = Frame {
             x: f64::from(x) * view.0,
             y: f64::from(y) * view.1,
             w: f64::from(w) * view.0,
             h: f64::from(h) * view.1,
         };
-        if initial || (self.awaiting_layout && resized) {
+        if !resized && self.image == image {
+            return;
+        }
+        let preserve = resized && !initial && !self.awaiting_layout;
+        let selection = if preserve {
+            self.layout_pixels.or_else(|| self.pixels())
+        } else {
+            None
+        };
+        self.layout_pixels = None;
+        self.view = view;
+        self.scale = scale;
+        self.image = image;
+        if let Some([x, y, width, height]) = selection {
+            let sx = image.w / f64::from(self.source.0);
+            let sy = image.h / f64::from(self.source.1);
+            self.frame = Frame {
+                x: image.x + f64::from(x) * sx,
+                y: image.y + f64::from(y) * sy,
+                w: f64::from(width) * sx,
+                h: f64::from(height) * sy,
+            };
+            self.layout_pixels = selection;
+        } else if initial || (self.awaiting_layout && resized) {
             self.reset();
         }
         if !initial && resized {
@@ -139,6 +165,7 @@ impl Crop {
     }
 
     fn reset(&mut self) {
+        self.layout_pixels = None;
         let visible = self.image.clipped(self.view);
         let w = (visible.w * 0.72).max(160.).min(visible.w);
         let h = (visible.h * 0.72).max(120.).min(visible.h);
@@ -154,6 +181,9 @@ impl Crop {
     /// Intersect with the complete rendered surface. As in ViewerViewportMath,
     /// round each edge independently, keeping at least one source pixel.
     pub(super) fn pixels(&self) -> Option<[u32; 4]> {
+        if let Some(pixels) = self.layout_pixels {
+            return (self.frame.w >= 2. && self.frame.h >= 2.).then_some(pixels);
+        }
         // A subpixel pan at low magnification must not trim a whole source
         // column when the user explicitly selected the entire image.
         if self.frame == self.image && self.image.w >= 2. && self.image.h >= 2. {
@@ -195,6 +225,7 @@ impl Crop {
             Update::Reset => self.reset(),
             Update::All => {
                 // Select All includes off-screen pixels even at 100% on a panorama.
+                self.layout_pixels = None;
                 self.frame = self.image;
                 self.drag = None;
             }
@@ -257,6 +288,7 @@ impl Crop {
                     d.edges.1,
                     72.,
                 );
+                self.layout_pixels = None;
                 self.frame = Frame { x, y, w, h };
             }
         }
@@ -417,45 +449,58 @@ impl Crop {
     pub fn panel(&self, ctx: &ViewContext<Viewer>, viewer: &Viewer) -> View {
         let wide = viewer.chrome.wide();
         let pixels = self.pixels();
-        let [x, y, w, h] = pixels.unwrap_or_default();
-        let info = StackPanel::new().spacing(12.).children((
-            TextBlock::new()
-                .text(tr!(ViewerCommandCrop))
-                .automation_id("CropPanelTitle")
-                .font_size(20.)
-                .font_weight(FontWeight::SEMI_BOLD),
-            caption(tr!(ViewerCropHint)).automation_id("CropPanelHint"),
-            TextBlock::new()
-                .automation_id("CropOutputLabel")
-                .text(tr!(ViewerCropOutput))
-                .font_weight(FontWeight::SEMI_BOLD),
-            viewer.crop_output(ctx),
-            TextBlock::new()
-                .automation_id("CropSize")
-                .text(format!("{w} × {h} px"))
-                .font_weight(FontWeight::SEMI_BOLD),
-            caption(if pixels.is_some() {
-                tr!(CropOrigin, x, y)
-            } else {
-                tr!(ErrorCropBoundsInvalid).into()
-            }),
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(8.)
-                .children((
-                    Button::new()
-                        .content(tr!(InspectorReset_Content))
-                        .automation_id("CropReset")
-                        .on_click(ctx.callback(|()| Message::Crop(Update::Reset))),
-                    Button::new()
-                        .content(tr!(SelectAll))
-                        .automation_id("CropAll")
-                        .on_click(ctx.callback(|()| Message::Crop(Update::All))),
-                )),
-        ));
-        let actions =
+        let reset = Button::new()
+            .content(tr!(InspectorReset_Content))
+            .automation_id("CropReset")
+            .on_click(ctx.callback(|()| Message::Crop(Update::Reset)));
+        let info: View = if let Some([x, y, _, _]) = pixels {
+            let content = StackPanel::new().spacing(12.).children((
+                TextBlock::new()
+                    .text(tr!(ViewerCommandCrop))
+                    .automation_id("CropPanelTitle")
+                    .font_size(20.)
+                    .font_weight(FontWeight::SEMI_BOLD),
+                caption(tr!(ViewerCropHint)).automation_id("CropPanelHint"),
+                TextBlock::new()
+                    .automation_id("CropOutputLabel")
+                    .text(tr!(ViewerCropOutput))
+                    .font_weight(FontWeight::SEMI_BOLD),
+                viewer.crop_output(ctx),
+                caption(tr!(CropOrigin, x, y)),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.)
+                    .children((
+                        reset,
+                        Button::new()
+                            .content(tr!(SelectAll))
+                            .automation_id("CropAll")
+                            .on_click(ctx.callback(|()| Message::Crop(Update::All))),
+                    )),
+            ));
+            ScrollViewer::new()
+                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                .content(content)
+                .into()
+        } else {
             Grid::new()
-                .grid_row(1)
+                .column_spacing(8.)
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((
+                    TextBlock::new()
+                        .automation_id("CropBoundsWarning")
+                        .text(tr!(ErrorCropBoundsInvalid))
+                        .font_size(12.)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .foreground(ThemeBrush::SystemCritical),
+                    reset.grid_column(1),
+                ))
+                .into()
+        };
+        let buttons =
+            Grid::new()
                 .margin(Thickness::new(0., 8., 0., 0.))
                 .columns([GridLength::STAR; 2])
                 .children((
@@ -470,12 +515,33 @@ impl Crop {
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .margin(Thickness::new(4., 0., 0., 0.))
                         .style(ButtonStyle::Accent)
-                        .content(tr!(CropApply))
+                        .content(
+                            TextBlock::new()
+                                .text(tr!(SaveSelection))
+                                .text_alignment(TextAlignment::Center)
+                                .text_wrapping(TextWrapping::Wrap),
+                        )
+                        .automation_name(tr!(SaveSelection))
                         .automation_id("ApplyCropButton")
+                        .is_enabled(pixels.is_some())
                         .on_click(ctx.callback(|()| {
                             Message::Action(Action::File(actions::Command::ApplyCrop))
                         })),
                 ));
+        let mut footer = Vec::<View>::new();
+        if let Some([_, _, w, h]) = pixels {
+            footer.push(
+                TextBlock::new()
+                    .automation_id("CropSize")
+                    .text(format!("{w} × {h} px"))
+                    .margin(Thickness::new(0., 6., 0., 0.))
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .into(),
+            );
+        }
+        footer.push(buttons.into());
+        let actions = StackPanel::new().grid_row(1).children(footer);
         let panel = Border::new()
             .automation_id("CropToolsPanel")
             .margin(Thickness::new(
@@ -492,13 +558,7 @@ impl Crop {
             .content(
                 Grid::new()
                     .rows([GridLength::STAR, GridLength::Auto])
-                    .children((
-                        ScrollViewer::new()
-                            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                            .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                            .content(info),
-                        actions,
-                    )),
+                    .children((info, actions)),
             );
         let panel = viewer.panels.crop.apply(panel, 16.);
         if wide {
@@ -605,6 +665,38 @@ mod tests {
         assert_eq!(c.pixels(), None);
         c.change(Update::Reset);
         assert!(c.pixels().is_some());
+    }
+
+    #[test]
+    fn resize_keeps_source_edges_across_breakpoints_and_dpi() {
+        let mut c = Crop::new((640, 320), false);
+        let wide = [1., 0.75, 0., 0.125];
+        c.present(wide, (960., 640.), (1.5, 1.5));
+        c.change(Update::Start((0, 0), (0., 0.)));
+        c.change(Update::Move((35., 15.)));
+        let selection = c.pixels().unwrap();
+        for _ in 0..5 {
+            for (layout, view, scale) in [
+                ([1., 0.9, 0., 0.05], (720., 400.), (1.5, 1.5)),
+                ([0.32, 1., 0.34, 0.], (420., 67.2), (1., 1.)),
+                (wide, (960., 640.), (1.5, 1.5)),
+            ] {
+                c.present(layout, view, scale);
+                c.present(layout, view, scale);
+                c.change(Update::Move((50., 80.)));
+                let f = c.frame;
+                assert!(f.x >= 0. && f.y >= 0.);
+                assert!(f.x + f.w <= view.0 && f.y + f.h <= view.1);
+                assert_eq!(c.pixels(), Some(selection));
+            }
+        }
+        c.present([2., 1.5, -0.5, -0.25], c.view, c.scale);
+        assert_ne!(c.pixels(), Some(selection));
+        c.change(Update::All);
+        c.present(wide, (480., 320.), (2., 2.));
+        assert_eq!(c.pixels(), Some([0, 0, 640, 320]));
+        c.change(Update::Reset);
+        assert_ne!(c.pixels(), Some([0, 0, 640, 320]));
     }
 
     #[test]
