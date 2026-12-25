@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.4.0 - 2026-12-25
+
+- **F11** now uses Windows' native fullscreen mode so the taskbar no longer covers the image and the canvas fills the display without a one-pixel gap at the top.
+- Press **Esc** or **F11** to return to the previous window layout with the title bar and toolbar restored.
+
+**Portable installation:** Extract `HdrImageViewer-2.0.4-win-x64-portable.zip` to a new folder and run `HdrImageViewer.exe`. Requires Windows 11 24H2 or later and Windows App Runtime 2.x (x64, 2.6.4 or later).
+
 ## 2.0.3.0 - 2026-12-24
 
 - Keep the crop selection on the same source pixels when resizing the window or changing display scale. **Save selection** saves the crop, while **Export full image** exports the entire photo.

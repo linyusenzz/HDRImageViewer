@@ -995,9 +995,7 @@ impl Viewer {
             self.reload = true;
             self.start(ctx, path, 0);
         } else if self.chrome.fullscreen() {
-            self.chrome.toggle(self.window).map_err(|e| e.to_string())?;
-            self.navigation.set_top(48.);
-            self.navigation.immersive = false;
+            self.request_fullscreen(ctx, false)?;
         }
         Ok(())
     }

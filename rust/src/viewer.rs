@@ -106,6 +106,7 @@ pub enum Message {
     Restart,
     Scheme(ColorScheme),
     Window(isize),
+    ApplyFullscreen,
     SyncCommands,
     SyncContextMenu,
     StyleDeleteDialog,
@@ -1574,32 +1575,13 @@ impl Viewer {
                 self.open_files(ctx, paths);
             }
             Message::Action(Action::Fullscreen | Action::Escape)
-                if self.current.is_some()
-                    && (self.chrome.fullscreen()
-                        || matches!(message, Message::Action(Action::Fullscreen))) =>
+                if self.chrome.target_fullscreen()
+                    || (self.current.is_some()
+                        && matches!(message, Message::Action(Action::Fullscreen))) =>
             {
-                self.chrome
-                    .toggle(self.window)
-                    .map_err(|e| format!("{} · {e}", tr!(ToolbarFullScreen)))?;
-                if self.crop.is_some() && matches!(self.magnification, Zoom::Pixels(_)) {
-                    self.finish_zoom();
-                    self.magnification = Zoom::Relative(self.zoom());
-                }
-                self.navigation.immersive = self.chrome.fullscreen();
-                self.navigation.hover = false;
-                self.navigation.focused = false;
-                self.navigation
-                    .set_top(if self.chrome.fullscreen() { 0. } else { 48. });
-                self.navigation.show(ctx);
-                if self.strip_visible() {
-                    let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
-                    self.strip.select(self.strip.album.clone(), preview, true);
-                    self.load_strip(ctx);
-                } else {
-                    self.strip.hide();
-                }
-                _ = self.canvas.request_focus();
+                self.request_fullscreen(ctx, !self.chrome.target_fullscreen())?;
             }
+            Message::ApplyFullscreen => self.apply_fullscreen(ctx)?,
             Message::Action(Action::Reload) => {
                 if !self.loading
                     && let Some(path) = self.current.as_ref().map(|k| k.path.clone())

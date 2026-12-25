@@ -1,10 +1,14 @@
 //! The window title, photo toolbar and immersive mode share the same
 //! breakpoints as the desktop viewer. Coordinates are in DIPs here.
+mod presenter;
+
 use super::*;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
-    Graphics::Gdi::*,
-    UI::{Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*},
+    UI::{
+        Input::KeyboardAndMouse::ReleaseCapture,
+        WindowsAndMessaging::{HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN},
+    },
 };
 
 pub(super) const INSPECTOR_WIDTH: f64 = 352.;
@@ -16,7 +20,8 @@ pub(super) struct Chrome {
     pub(super) compact_title: bool,
     pub(super) narrow_inspector_requested: bool,
     pub(super) restart_dismissed: bool,
-    pub(super) restored: Option<(WINDOWPLACEMENT, isize)>,
+    pub(super) fullscreen: bool,
+    pub(super) pending_fullscreen: Option<bool>,
 }
 
 impl Chrome {
@@ -46,62 +51,11 @@ impl Chrome {
         prefs.inspector = show;
     }
     pub fn fullscreen(&self) -> bool {
-        self.restored.is_some()
+        self.fullscreen
     }
 
-    // Use the HWND supplied by the running Reactor window on its UI thread.
-    // Keep WINDOWPLACEMENT rather than restoring to the current monitor's
-    // work area so a maximized or secondary-monitor window survives F11.
-    pub fn toggle(&mut self, window: isize) -> windows::core::Result<()> {
-        let hwnd = HWND(window as *mut _);
-        unsafe {
-            if let Some((placement, style)) = &self.restored {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, *style);
-                SetWindowPlacement(hwnd, placement)?;
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                )?;
-                self.restored = None;
-                return Ok(());
-            }
-            let mut placement = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            GetWindowPlacement(hwnd, &mut placement)?;
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            GetMonitorInfoW(
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            )
-            .ok()?;
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let rect = monitor.rcMonitor;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
-            if let Err(error) = SetWindowPos(
-                hwnd,
-                None,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            ) {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-                return Err(error);
-            }
-            self.restored = Some((placement, style));
-            Ok(())
-        }
+    pub(super) fn target_fullscreen(&self) -> bool {
+        self.pending_fullscreen.unwrap_or(self.fullscreen)
     }
 }
 
@@ -265,6 +219,54 @@ pub(super) struct Status {
 }
 
 impl Viewer {
+    pub(super) fn request_fullscreen(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        fullscreen: bool,
+    ) -> Result<(), String> {
+        // WinUI reserves a physical pixel for the extended title bar when
+        // sizing the XAML island. Let Reactor detach/restore the bar before
+        // SetPresenter resizes the window, including on exit from fullscreen.
+        if self.chrome.pending_fullscreen.is_none() && !ctx.run_window(|_| Message::ApplyFullscreen)
+        {
+            return Err(tr!(ToolbarFullScreen).into());
+        }
+        self.chrome.pending_fullscreen = Some(fullscreen);
+        Ok(())
+    }
+
+    pub(super) fn apply_fullscreen(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        let Some(fullscreen) = self.chrome.pending_fullscreen.take() else {
+            return Ok(());
+        };
+        if fullscreen == self.chrome.fullscreen()
+            || (fullscreen && (self.page != Page::Image || self.current.is_none()))
+        {
+            return Ok(());
+        }
+        presenter::set_fullscreen(self.window, fullscreen)
+            .map_err(|e| format!("{} · {e}", tr!(ToolbarFullScreen)))?;
+        self.chrome.fullscreen = fullscreen;
+        if self.crop.is_some() && matches!(self.magnification, Zoom::Pixels(_)) {
+            self.finish_zoom();
+            self.magnification = Zoom::Relative(self.zoom());
+        }
+        self.navigation.immersive = fullscreen;
+        self.navigation.hover = false;
+        self.navigation.focused = false;
+        self.navigation.set_top(if fullscreen { 0. } else { 48. });
+        self.navigation.show(ctx);
+        if self.strip_visible() {
+            let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
+            self.strip.select(self.strip.album.clone(), preview, true);
+            self.load_strip(ctx);
+        } else {
+            self.strip.hide();
+        }
+        _ = self.canvas.request_focus();
+        Ok(())
+    }
+
     pub(super) fn inspector_visible(&self) -> bool {
         self.page == Page::Image
             && self.crop.is_none()
@@ -371,7 +373,7 @@ impl Viewer {
         if self.overflow.is_none() {
             return;
         }
-        let state = if self.page == Page::Image {
+        let state = if self.page == Page::Image && !self.chrome.target_fullscreen() {
             Some(CommandState {
                 labels: self.chrome.width >= 640.,
                 active: self.inspector_visible(),
@@ -443,6 +445,10 @@ impl Viewer {
     }
 
     pub(super) fn title_bar(&self, ctx: &ViewContext<Self>) -> View {
+        // Detach the custom non-client area, keeping the canvas in its row.
+        if self.chrome.target_fullscreen() {
+            return Grid::new().height(0.).into();
+        }
         let loaded = self.current.is_some();
         let (commands, layout) = self.title_commands();
         let commands = component::<TitleCommands>(
@@ -503,16 +509,11 @@ impl Viewer {
                 false
             }))
             .content(name);
-        let full = self.chrome.fullscreen();
         let bar = TitleBar::new()
             .automation_id("AppTitleBar")
             .automation_name(&*filename)
-            .preferred_height(if full {
-                WindowTitleBarHeight::Collapsed
-            } else {
-                WindowTitleBarHeight::Tall
-            })
-            .height(if full { 0. } else { 48. })
+            .preferred_height(WindowTitleBarHeight::Tall)
+            .height(48.)
             .content(
                 Grid::new()
                     // The native CommandBar handles its own leading inset.
@@ -527,10 +528,7 @@ impl Viewer {
                     .columns([GridLength::Auto, GridLength::STAR])
                     .children([self.shortcut_scope(FocusKind::Tabs, commands).into()]),
             );
-        Grid::new()
-            .height(if full { 0. } else { 48. })
-            .children((bar, name))
-            .into()
+        Grid::new().height(48.).children((bar, name)).into()
     }
 
     fn cached_status(&self) -> Option<std::cell::Ref<'_, Status>> {
@@ -913,6 +911,20 @@ impl Component for NavigationButtons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_title_changes_before_the_presenter_and_recovers_on_failure() {
+        let mut chrome = Chrome::default();
+        for current in [false, true] {
+            chrome.fullscreen = current;
+            chrome.pending_fullscreen = Some(!current);
+            assert_eq!(chrome.target_fullscreen(), !current);
+            assert_eq!(chrome.fullscreen(), current);
+            // Until SetPresenter succeeds, dropping the request restores the title.
+            chrome.pending_fullscreen = None;
+            assert_eq!(chrome.target_fullscreen(), current);
+        }
+    }
 
     #[test]
     fn filmstrip_button_requires_neighbours_even_when_the_preference_is_on() {

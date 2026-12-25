@@ -1,6 +1,6 @@
 HDR 图片查看器 · Windows x64
 
-便携版 2.0.3 请完整解压到独立目录，运行 HdrImageViewer.exe，并保留旁边的 encoders 文件夹。
+便携版 2.0.4 请完整解压到独立目录，运行 HdrImageViewer.exe，并保留旁边的 encoders 文件夹。
 需要 Windows 11 24H2 或更高版本和 Windows App Runtime 2.x（2.6.4 或更高版本，x64）。打开 WebP 等图片还需要相应的系统解码器。
 
 按 Ctrl+O 打开，左右方向键翻图，按住鼠标右键或 Ctrl 滚动滚轮缩放。Ctrl+1 显示实际像素，Ctrl+0 适应窗口。按 G 切换显示模式，I 显示或隐藏侧栏，Alt+Enter 打开文件详情。F11 全屏，Esc 可收起浮动侧栏或退出全屏。

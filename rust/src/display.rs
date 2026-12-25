@@ -390,7 +390,7 @@ unsafe extern "system" fn watch_proc(
                 }
                 return LRESULT(0);
             }
-            // The viewer removes WS_THICKFRAME while in borderless full screen.
+            // Only enforce the windowed minimum on resizable frames.
             if matches!(msg, WM_GETMINMAXINFO | WM_WINDOWPOSCHANGING)
                 && l.0 != 0
                 && GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as isize != 0

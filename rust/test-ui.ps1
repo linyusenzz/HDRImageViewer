@@ -250,8 +250,10 @@ try {
     Assert-ViewerText '退出全屏 (Esc)'
     Assert-ViewerText 'InspectorSectionSelector' -Absent
     Assert-ViewerText 'FullScreenButton' -Absent
+    Assert-ViewerFullscreen $process.Id
     Invoke-ViewerInput send-keys --target '图片查看区' --via send-input 'vk=0x1b'
     Assert-ViewerText '全屏 (F11)'
+    Assert-ViewerText 'TopCropButton'
     Invoke-ViewerInput invoke InspectorDetailsTab
     Assert-ViewerText 'HDR Headroom 来源'
     Assert-ViewerText 'DisplaySettingsExpander' -Absent
