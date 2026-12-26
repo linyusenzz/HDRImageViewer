@@ -152,6 +152,29 @@ impl Grid {
         self.primary.is_empty()
     }
 
+    pub(super) fn capture_yuv(encoding: Encoding, yuv: &crate::heif::Yuv) -> Self {
+        let plane = &yuv.channels()[0];
+        let (w, h) = (plane.width, plane.height);
+        let (sx, sy) = ((w / 128).max(1), (h / 128).max(1));
+        let size = (w.div_ceil(sx) as usize, h.div_ceil(sy) as usize);
+        let lut = CodeSampling::Meter
+            .codes(encoding)
+            .expect("10-bit PQ or HLG");
+        let mut primary = Vec::with_capacity(size.0 * size.1);
+        for y in (0..h).step_by(sy as usize) {
+            for x in (0..w).step_by(sx as usize) {
+                primary.push(yuv.rgb(x as usize, y as usize).map(|v| lut[v as usize]));
+            }
+        }
+        Self {
+            size,
+            primary,
+            map: GainSamples::default(),
+            measured: RefCell::default(),
+            transparent: false,
+        }
+    }
+
     /// Safety: data describes the validated plane passed to CreateTexture2D.
     /// Read exactly three channels from each sampled pixel, respecting row padding.
     pub(super) unsafe fn capture(

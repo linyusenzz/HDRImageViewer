@@ -9,9 +9,11 @@ use std::{
 };
 
 mod encode;
+mod planar;
 mod profile;
 mod properties;
 pub use encode::{avif, heic};
+pub(crate) use planar::{Sampling, Yuv};
 
 const RGB: i32 = 1;
 const RGBA8: i32 = 11;
@@ -86,10 +88,15 @@ crate::native::native_api! {
     heif_image_handle_get_height(Handle) -> i32;
     heif_image_handle_has_alpha_channel(Handle) -> i32;
     heif_image_handle_get_luma_bits_per_pixel(Handle) -> i32;
+    heif_image_handle_get_preferred_decoding_colorspace(Handle, *mut i32, *mut i32) -> Error;
     heif_image_handle_get_nclx_color_profile(Handle, *mut *mut Nclx) -> Error;
     heif_image_handle_get_raw_color_profile_size(Handle) -> usize;
     heif_image_handle_get_raw_color_profile(Handle, *mut c_void) -> Error;
     heif_decode_image(Handle, *mut Handle, i32, i32, Handle) -> Error;
+    heif_decoding_options_alloc() -> Handle;
+    heif_decoding_options_free(Handle);
+    heif_image_get_colorspace(Handle) -> i32;
+    heif_image_get_chroma_format(Handle) -> i32;
     heif_image_release(Handle);
     heif_image_get_width(Handle, i32) -> i32;
     heif_image_get_height(Handle, i32) -> i32;
@@ -127,6 +134,8 @@ pub struct Plane {
     _image: Owned,
     handle: Owned,
     input: Option<Arc<Vec<u8>>>,
+    // Planar and interleaved storage are mutually exclusive.
+    yuv: Option<Box<Yuv>>,
     data: *const c_void,
     width: u32,
     height: u32,
@@ -152,6 +161,10 @@ pub struct Plane {
 unsafe impl Send for Plane {}
 
 impl Plane {
+    pub(crate) fn yuv(&self) -> Option<&Yuv> {
+        self.yuv.as_deref()
+    }
+
     #[cfg(test)]
     fn base_gamut(&self) -> Option<f32> {
         self.gamut
@@ -201,8 +214,25 @@ pub fn decode(path: &Path) -> Result<Image, String> {
 }
 
 pub enum Request {
+    Display(Option<u64>),
+    #[cfg(test)]
     Full(Option<u64>),
     Filmstrip,
+    Embedded,
+}
+
+/// The main decoder is already running. Probe the seekable container and
+/// accept a small, matching thumbnail only, never another primary plane.
+pub(crate) fn opening_thumbnail(path: &Path, cancelled: &dyn Fn() -> bool) -> Option<Image> {
+    read_checked(
+        path,
+        None,
+        &mut Origin::default(),
+        Request::Embedded,
+        cancelled,
+    )
+    .ok()?
+    .ready()
 }
 
 pub fn decode_for_view(
@@ -278,9 +308,13 @@ fn read_checked(
         check_cancelled(cancelled)?;
         let id = (api.heif_image_handle_get_item_id)(handle.0);
         let limit = match request {
+            Request::Display(limit) => limit,
+            #[cfg(test)]
             Request::Full(limit) => limit,
-            Request::Filmstrip => {
-                if let Some(mut thumb) = thumbnail(api, &handle, &input, cancelled)? {
+            Request::Filmstrip | Request::Embedded => {
+                let embedded = matches!(request, Request::Embedded);
+                let limit = embedded.then_some(8 * 1024 * 1024);
+                if let Some(mut thumb) = thumbnail(api, &handle, &input, limit, cancelled)? {
                     let Pixels::Heif(plane) = &mut thumb.pixels else {
                         unreachable!()
                     };
@@ -297,9 +331,33 @@ fn read_checked(
                     };
                     return Ok(Load::Ready(thumb));
                 }
+                if embedded {
+                    return Err(tr!(MissingData).into());
+                }
                 None
             }
         };
+        check_cancelled(cancelled)?;
+        // Filmstrip first tries the embedded thumbnail above. If it needs
+        // the primary, convert only the sample taps used by the small BMP.
+        if matches!(request, Request::Display(_) | Request::Filmstrip)
+            && let Some(planar) = planar::decode(api, &context, &handle, limit, cancelled)?
+        {
+            return Ok(match planar {
+                Load::Ready(decoded) => {
+                    *origin = Origin::Heif {
+                        primary: id,
+                        nclx: Some(decoded.tags),
+                        icc: false,
+                        map: None,
+                        tmap: None,
+                    };
+                    Load::Ready(decoded.finish(handle, input))
+                }
+                Load::OverBudget(bytes) => Load::OverBudget(bytes),
+                Load::Offline => Load::Offline,
+            });
+        }
         check_cancelled(cancelled)?;
         let mut primary = match decode_plane(api, handle, &input, limit)? {
             Load::Ready(image) => image,
@@ -375,6 +433,48 @@ fn handle_nclx(api: &Api, handle: &Owned) -> Option<[i32; 4]> {
     }
 }
 
+// Only trust fully declared transfers for quick album filtering. A tmap,
+// vendor auxiliary or missing transfer needs the ordinary decoder.
+pub(crate) fn album_info(path: &Path, classify: bool) -> Option<crate::decode::facts::Info> {
+    let api = Api::get().ok()?;
+    let file = CString::new(path.to_str()?).ok()?;
+    // SAFETY: the primary handle drops before the parent context, and
+    // the seekable file stays alive throughout every metadata query.
+    unsafe {
+        let context = Owned::new((api.heif_context_alloc)(), api.heif_context_free).ok()?;
+        (api.heif_context_set_maximum_image_size_limit)(context.0, 16384);
+        (api.heif_context_read_from_file)(context.0, file.as_ptr(), ptr::null_mut())
+            .check()
+            .ok()?;
+        let mut raw = ptr::null_mut();
+        (api.heif_context_get_primary_image_handle)(context.0, &mut raw)
+            .check()
+            .ok()?;
+        let primary = Owned::new(raw, api.heif_image_handle_release).ok()?;
+        let w = u32::try_from((api.heif_image_handle_get_width)(primary.0)).ok()?;
+        let h = u32::try_from((api.heif_image_handle_get_height)(primary.0)).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let hdr = if classify {
+            let tags = handle_nclx(api, &primary)?;
+            if tmap(api, &context, &primary).is_some()
+                || auxiliaries(api, &primary, false).next().is_some()
+            {
+                return None;
+            }
+            match profile::resolve(api, &primary, Some(tags), true).transfer {
+                16 | 18 | 8 => true,
+                1 | 6 | 13 | 14 | 15 => false,
+                _ => return None,
+            }
+        } else {
+            false
+        };
+        Some(crate::decode::facts::Info::new(w, h, hdr, false))
+    }
+}
+
 fn thumbnail_size([w, h]: [i32; 2], [tw, th]: [i32; 2]) -> bool {
     // Allow rounding to integral dimensions, but never a differently cropped
     // or rotated thumbnail. Preserve the primary aspect in the filmstrip.
@@ -414,6 +514,7 @@ fn thumbnail(
     api: &Api,
     primary: &Owned,
     input: &Option<Arc<Vec<u8>>>,
+    limit: Option<u64>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Image>, String> {
     // SAFETY: thumbnail handles share the live native context. Each returned
@@ -451,7 +552,9 @@ fn thumbnail(
             let Ok(thumb) = Owned::new(raw, api.heif_image_handle_release) else {
                 continue;
             };
-            if !thumbnail_size(dimensions, size(&thumb))
+            let thumbnail_dims = size(&thumb);
+            if (limit.is_some() && thumbnail_dims[0].max(thumbnail_dims[1]) > 1024)
+                || !thumbnail_size(dimensions, thumbnail_dims)
                 || (api.heif_image_handle_has_alpha_channel)(thumb.0) != alpha
             {
                 continue;
@@ -464,7 +567,7 @@ fn thumbnail(
                 continue;
             }
             check_cancelled(cancelled)?;
-            if let Ok(Load::Ready(image)) = decode_plane(api, thumb, input, None)
+            if let Ok(Load::Ready(image)) = decode_plane(api, thumb, input, limit)
                 && thumbnail_size(dimensions, [image.width as i32, image.height as i32])
                 && let Pixels::Heif(p) = &image.pixels
                 && decoded_color(expected, p.gamut, [p.pq, p.hlg, p.rec709, p.linear])
@@ -838,6 +941,7 @@ fn decode_plane(
         let resolved = profile::resolve(api, &handle, nclx, declared.is_some());
         let plane = Plane {
             _image: image,
+            yuv: None,
             // Requesting interleaved RGBA also produces an alpha byte for
             // opaque photos. Ask about the source before moving its handle.
             has_alpha: (api.heif_image_handle_has_alpha_channel)(handle.0) != 0,
@@ -1007,6 +1111,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        let embedded = opening_thumbnail(&heic, &|| false).unwrap();
+        assert_eq!((embedded.width, embedded.height), (256, 160));
+        assert!(opening_thumbnail(&heic, &|| true).is_none());
+        drop(embedded);
         let bytes = fs::read(&heic).unwrap();
         fs::remove_file(&heic).unwrap();
         let image = read(

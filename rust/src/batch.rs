@@ -1,6 +1,9 @@
 //! One batch window per viewer. The viewer owns its registration and
 //! closes the window on shutdown. Closing just the queue leaves the viewer open.
+mod analysis;
 mod queue;
+mod report;
+mod scan;
 mod view;
 
 use crate::{
@@ -52,7 +55,7 @@ impl Handle {
         }
         self.0.opening.set(true);
         let policy = WindowPolicy::new()
-            .title(tr!(BatchExportTitle))
+            .title(tr!(BatchWorkspace))
             .client_size(880., 720.)
             .minimum_client_size(710., 440.);
         if !ctx.open_window_with_policy::<Batch>(Owner(Rc::downgrade(&self.0)), policy) {
@@ -110,10 +113,19 @@ impl Drop for Run {
 
 const ROW: f64 = 76.;
 
+struct ScanJob {
+    task: ComponentTask,
+    chunks: Arc<Mutex<Vec<scan::Chunk>>>,
+}
+
 struct Batch {
     queue: Queue,
     run: Option<Run>,
-    scan: Option<ComponentTask>,
+    scan: Option<ScanJob>,
+    scan_totals: scan::Stats,
+    scan_added: usize,
+    local_only: bool,
+    saving: bool,
     directory: Option<PathBuf>,
     format: usize,
     selected: HashSet<usize>,
@@ -135,7 +147,7 @@ impl Drop for Batch {
             owner.sender.take();
         }
         if let Some(task) = self.scan.take() {
-            task.cancel();
+            task.task.cancel();
         }
     }
 }
@@ -145,9 +157,16 @@ enum Message {
     Theme(WindowTheme),
     Scheme(ColorScheme),
     Add,
+    AddFolder,
     Added(Result<Vec<PathBuf>, String>),
     Drop(Vec<PathBuf>),
-    Scanned(Vec<PathBuf>),
+    ScanProgress,
+    Scanned(Option<scan::Chunk>),
+    LocalOnly(Option<bool>),
+    Mode(bool),
+    Save(report::Kind),
+    Destination(report::Kind, Result<Option<PathBuf>, String>),
+    Saved(Result<PathBuf, String>),
     Folder,
     Picked(Result<Option<PathBuf>, String>),
     Select(usize, bool, bool),
@@ -251,10 +270,17 @@ impl Batch {
         }
     }
     fn start(&mut self, ctx: &ComponentContext<Self>) -> Result<(), String> {
-        let dir = self
-            .directory
-            .clone()
-            .ok_or(tr!(BatchExportSelectFolderPrompt))?;
+        let analyze = self.queue.analyzing;
+        let dir = if analyze {
+            None
+        } else {
+            Some(
+                self.directory
+                    .clone()
+                    .ok_or(tr!(BatchExportSelectFolderPrompt))?,
+            )
+        };
+        let local_only = self.local_only;
         let jobs = self.queue.jobs();
         if jobs.is_empty() {
             return Ok(());
@@ -269,22 +295,22 @@ impl Batch {
             .name("batch".into())
             .spawn(move || {
                 let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    queue::run(
-                        jobs,
-                        &dir,
-                        format,
-                        || stop.load(Ordering::Acquire),
-                        |change| {
-                            let first = {
-                                let mut events = pending.lock().unwrap_or_else(|e| e.into_inner());
-                                events.push(change);
-                                events.len() == 1
-                            };
-                            if first && !notify.clone().complete(Message::Progress) {
-                                stop.store(true, Ordering::Release);
-                            }
-                        },
-                    );
+                    let canceled = || stop.load(Ordering::Acquire);
+                    let report = |change| {
+                        let first = {
+                            let mut events = pending.lock().unwrap_or_else(|e| e.into_inner());
+                            events.push(change);
+                            events.len() == 1
+                        };
+                        if first && !notify.clone().complete(Message::Progress) {
+                            stop.store(true, Ordering::Release);
+                        }
+                    };
+                    if let Some(dir) = dir {
+                        queue::run(jobs, &dir, format, local_only, canceled, report);
+                    } else {
+                        analysis::run(jobs, local_only, canceled, report);
+                    }
                 }));
                 _ = notify.complete(Message::Done(status.is_ok()));
             })
@@ -297,6 +323,74 @@ impl Batch {
         self.notice = None;
         Ok(())
     }
+    fn save_report(
+        &mut self,
+        ctx: &ComponentContext<Self>,
+        kind: report::Kind,
+        dir: PathBuf,
+    ) -> Result<(), String> {
+        let rows = report::rows(&self.queue);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let notify = ctx.completion();
+        let worker = thread::Builder::new()
+            .name("batch-report".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(|| {
+                    report::save(&dir, &rows, kind, &|| stop.load(Ordering::Acquire))
+                })
+                .unwrap_or_else(|_| Err(tr!(BatchInterrupted).into()));
+                _ = notify.complete(Message::Saved(result));
+            })
+            .map_err(|e| e.to_string())?;
+        self.run = Some(Run {
+            cancel,
+            events: Default::default(),
+            thread: Some(worker),
+        });
+        self.saving = true;
+        self.notice = None;
+        Ok(())
+    }
+
+    fn start_scan(&mut self, ctx: &ComponentContext<Self>, paths: Vec<PathBuf>) {
+        self.notice = None;
+        self.scan_totals = scan::Stats::default();
+        self.scan_added = 0;
+        let local_only = self.local_only;
+        let notify = ctx.completion();
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let pending = chunks.clone();
+        let task = ctx.spawn_background(move |cancel| {
+            let tail = scan::walk(
+                paths,
+                local_only,
+                || cancel.is_cancelled(),
+                |chunk| {
+                    let first = {
+                        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+                        pending.push(chunk);
+                        pending.len() == 1
+                    };
+                    !first || notify.clone().complete(Message::ScanProgress)
+                },
+            );
+            Message::Scanned(tail)
+        });
+        self.scan = Some(ScanJob { task, chunks });
+    }
+
+    fn drain_scan(&mut self, tail: Option<scan::Chunk>) {
+        let Some(scan) = &self.scan else { return };
+        let chunks = std::mem::take(&mut *scan.chunks.lock().unwrap_or_else(|e| e.into_inner()));
+        for chunk in chunks.into_iter().chain(tail) {
+            let old = self.queue.items.len();
+            self.queue.add(chunk.paths);
+            self.scan_added += self.queue.items.len() - old;
+            self.scan_totals = chunk.totals;
+        }
+    }
+
     fn drain(&mut self) {
         if let Some(run) = &self.run {
             let batch = std::mem::take(&mut *run.events.lock().unwrap_or_else(|e| e.into_inner()));
@@ -308,6 +402,9 @@ impl Batch {
     fn handle(&mut self, msg: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
         match msg {
             Message::Close => {
+                if let Some(scan) = self.scan.take() {
+                    scan.task.cancel();
+                }
                 self.run.take();
                 _ = ctx.close_window();
             }
@@ -328,6 +425,11 @@ impl Batch {
                 }
             }
             Message::Progress => self.drain(),
+            Message::Saved(result) => {
+                self.run.take();
+                self.saving = false;
+                self.notice = Some(tr!(AnalysisHtmlSaved, result?.display()));
+            }
             Message::Done(success) => {
                 self.drain();
                 if let Some(run) = self.run.take() {
@@ -340,12 +442,17 @@ impl Batch {
             Message::Cancel => {
                 if let Some(run) = &self.run {
                     run.cancel.store(true, Ordering::Release);
+                } else if let Some(scan) = self.scan.take() {
+                    scan.task.cancel();
+                    self.notice = Some(tr!(ScanCancelled).into());
                 }
             }
-            Message::Scanned(paths) => {
-                if self.scan.take().is_some() {
-                    self.queue.add_drop(paths)?;
-                    self.notice = None;
+            Message::ScanProgress => self.drain_scan(None),
+            Message::Scanned(tail) => {
+                if self.scan.is_some() {
+                    self.drain_scan(tail);
+                    self.scan.take();
+                    self.notice = self.scan_totals.empty_notice();
                 }
             }
             _ if self.busy() => {}
@@ -355,8 +462,55 @@ impl Batch {
                 }
             }
             Message::Added(paths) => {
-                self.queue.add(paths?);
-                self.notice = None;
+                let paths = paths?;
+                if !paths.is_empty() {
+                    self.start_scan(ctx, paths);
+                }
+            }
+            Message::AddFolder => {
+                if !ctx.run_window(|window| {
+                    Message::Added(
+                        files::pick_directory_with_title(
+                            window.as_raw() as isize,
+                            tr!(BatchAddFolder),
+                        )
+                        .map(|p| p.into_iter().collect())
+                        .map_err(|e| e.to_string()),
+                    )
+                }) {
+                    return Err(tr!(PickerError).into());
+                }
+            }
+            Message::Save(kind) => {
+                if self.queue.analyzing
+                    && self.queue.counts.completed > 0
+                    && !ctx.run_window(move |window| {
+                        Message::Destination(
+                            kind,
+                            files::pick_directory(window.as_raw() as isize)
+                                .map_err(|e| e.to_string()),
+                        )
+                    })
+                {
+                    return Err(tr!(FolderError).into());
+                }
+            }
+            Message::Destination(kind, dir) => {
+                if let Some(dir) = dir?
+                    && self.queue.analyzing
+                    && self.queue.counts.completed > 0
+                {
+                    self.save_report(ctx, kind, dir)?;
+                }
+            }
+            Message::Mode(analysis) => {
+                if self.queue.analyzing != analysis {
+                    self.queue.set_analysis(analysis);
+                    self.notice = None;
+                }
+            }
+            Message::LocalOnly(value) => {
+                self.local_only = value.unwrap_or(true);
             }
             Message::Folder => {
                 if !ctx.run_window(|window| {
@@ -373,18 +527,17 @@ impl Batch {
                     self.notice = None;
                 }
             }
-            Message::Drop(paths) => {
-                self.scan = Some(ctx.spawn_background(move |cancel| {
-                    Message::Scanned(queue::collect(paths, || cancel.is_cancelled()))
-                }));
-            }
+            Message::Drop(paths) => self.start_scan(ctx, paths),
             Message::Clear | Message::Remove => {
                 if matches!(msg, Message::Clear) {
+                    let analyzing = self.queue.analyzing;
                     self.queue = Queue::default();
+                    self.queue.set_analysis(analyzing);
                 } else {
                     self.queue.remove(&self.selected);
                 }
                 self.anchor = None;
+                self.scan_totals = scan::Stats::default();
                 self.cursor = None;
                 self.selected.clear();
                 self.notice = None;
@@ -397,6 +550,11 @@ impl Batch {
             Message::Start | Message::Retry => {
                 if matches!(msg, Message::Retry) {
                     self.queue.retry();
+                } else if self.queue.analyzing
+                    && self.queue.counts.pending == 0
+                    && !self.queue.counts.retryable()
+                {
+                    self.queue.reset_analysis();
                 }
                 self.start(ctx)?;
             }
@@ -424,6 +582,10 @@ impl Component for Batch {
             queue: Queue::default(),
             run: None,
             scan: None,
+            scan_totals: scan::Stats::default(),
+            scan_added: 0,
+            local_only: true,
+            saving: false,
             directory: None,
             format: 0,
             selected: HashSet::new(),

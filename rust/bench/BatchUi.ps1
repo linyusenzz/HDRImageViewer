@@ -16,7 +16,7 @@ public static class BatchProbe {
 }
 function Get-BatchWindow {
     $windows = winapp ui list-windows -a $process.Id | Out-String -Width 500
-    $matchesFound = [regex]::Matches($windows, 'HWND (\d+): "批量导出"')
+    $matchesFound = [regex]::Matches($windows, 'HWND (\d+): "批量导出(?:与分析)?"')
     if ($matchesFound.Count -gt 1) { throw 'Duplicate batch windows' }
     if ($matchesFound.Count -eq 1) { return [long]$matchesFound[0].Groups[1].Value }
 }

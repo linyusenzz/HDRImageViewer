@@ -115,7 +115,7 @@ impl Wide {
     ) -> Option<Preview<'_>> {
         let strips = texture.strips.as_deref();
         debug_assert!(scene.export.is_none() && !texture.has_gain());
-        if scene.layout != fit_rect(scene.size, r.panel_pixels, texture.dimensions())
+        if scene.layout != fit_rect(scene.size, r.view_pixels(), texture.dimensions())
             && !linear::needs_area(texture, scene.size, scene.layout)
         {
             return None;
@@ -173,7 +173,7 @@ impl Wide {
         let (_, final_bytes) = allocation(dst, axis, 1)?;
         let mut render = |pass: Reduction<'_>| {
             let constants = Constants {
-                source_encoding: [transfer, gamut, texture.encoding.narrow_scale(), linear_srv],
+                source_encoding: [transfer, gamut, texture.storage_code(), linear_srv],
                 orientation: [1., 0., 1., 0.], // Premultiply before reducing coverage.
                 viewer_tools: [0., 1., 0., texture.encoding.multiplier()],
                 ..Default::default()
@@ -185,6 +185,9 @@ impl Wide {
                 }
                 if !active && r.linear.cached_bytes() + peak > LIMIT {
                     r.linear.clear();
+                }
+                if active {
+                    r.reserve_pair_preview(std::ptr::eq(self, &r.wide), peak);
                 }
             })
         };
@@ -347,7 +350,22 @@ impl Reduction<'_> {
                     .as_ref(),
                 _ => None,
             };
-            let view = self.reduce(r, input, extent, &mut c, direct).ok()?;
+            let compute = matches!(self, Self::Compute(_));
+            let bind_chroma = previous.is_none() && texture.chroma.is_some();
+            if bind_chroma {
+                texture.bind_chroma(&r.context, compute);
+            }
+            let reduced = self.reduce(r, input, extent, &mut c, direct);
+            if bind_chroma {
+                unsafe {
+                    if compute {
+                        r.context.CSSetShaderResources(2, Some(&[None, None]));
+                    } else {
+                        r.context.PSSetShaderResources(2, Some(&[None, None]));
+                    }
+                }
+            }
+            let view = reduced.ok()?;
             if out == dst {
                 let mut gather = [0., 0., count as f32, 0.];
                 gather[axis] = d as f32;

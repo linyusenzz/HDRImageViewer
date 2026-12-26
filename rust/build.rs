@@ -74,7 +74,15 @@ fn main() {
             });
         }
     }
-    let extra = read("strings/viewer.txt");
+    let extra = [
+        "viewer",
+        "library-extra",
+        "compare-extra",
+        "analysis-extra",
+        "batch-extra",
+    ]
+    .map(|name| read(&format!("strings/{name}.txt")))
+    .join("\n");
     for line in extra
         .lines()
         .filter(|s| !s.is_empty() && !s.starts_with('#'))

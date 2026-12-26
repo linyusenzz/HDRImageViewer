@@ -208,6 +208,7 @@ impl Viewer {
         next: Zoom,
         anchor: (f32, f32),
     ) -> Result<(), String> {
+        self.locked_anchor = None;
         let scales = self.scales();
         let now = self.frame_now();
         let Some(renderer) = &self.renderer else {
@@ -234,7 +235,8 @@ impl Viewer {
         }
         // Intermediate scales of a compacted image would require another
         // decode. Keep its two exact cached views available even on a locked file.
-        let immediate = renderer.has_fit_frame() || self.loading || self.live.active();
+        let immediate =
+            renderer.has_fit_frame() || self.loading || self.live.active() || self.comparing();
         self.magnification = next;
         self.error = None;
         if animate && from != to && !immediate && self.animations_enabled {
@@ -298,6 +300,9 @@ impl Viewer {
         if next == self.magnification {
             return Ok(());
         }
+        if self.comparing() {
+            return self.pair_zoom(next, point, point, point.0 < self.viewport.0 / 2.);
+        }
         let anchor = (
             (point.0 / self.viewport.0) as f32 - 0.5,
             (point.1 / self.viewport.1) as f32 - 0.5,
@@ -310,6 +315,7 @@ impl Viewer {
         factor: f32,
         from: (f64, f64),
         to: (f64, f64),
+        left: bool,
     ) -> Result<(), String> {
         let scales = self.scales();
         let before = self.magnification.scale(scales);
@@ -318,6 +324,10 @@ impl Viewer {
         if next == self.magnification && from == to {
             return Ok(());
         }
+        if self.comparing() {
+            return self.pair_zoom(next, from, to, left);
+        }
+        self.locked_anchor = None;
         self.magnification = next;
         let ratio = next.scale(scales) / before;
         if let Some(renderer) = &mut self.renderer {

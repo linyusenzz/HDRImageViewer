@@ -158,7 +158,7 @@ float4 ExportPSMain(VertexOutput input) : SV_TARGET
     uint width, height;
     PrimaryTexture.GetDimensions(width, height);
     float2 uv = ComputeRawImageUv(input.TexCoord);
-    float4 rawTexel = SanitizeFinite4(PrimaryTexture.Load(int3(uv * float2(width, height), 0)));
+    float4 rawTexel = ReadSourceTexel(int2(uv * float2(width, height)));
     float3 color = 0.0f;
     float alpha = 1.0f;
     [branch] if (GainMapControl.x > 0.5f)

@@ -34,6 +34,10 @@ The gamut plot above shows how the colors of the Shanghai skyline fall within th
 
 With reference white set to 80 nits, this view averages **5.7 nits** and peaks at **1,029.7 nits**. The viewer calculates these values from the visible preview pixels. They vary with zoom and display settings and do not measure the panel itself.
 
+Choose **Measure a source region** and drag over a detail to see its mean, peak and estimated P99 luminance. **Highlight zebras** marks highlights above a threshold you set for the preview. The gamut panel shows how many eligible pixels fall within sRGB, P3 and BT.2020. These ranges overlap.
+
+To find the brightest spot anywhere in the photo, open **Analysis**, turn on **Analyze full-resolution image**, then choose **Find brightest pixel**. The panel shows the percentage of pixels at or above 203, 400, 1,000 and 2,000 nits. **Export analysis report** saves the statistics, histogram, waveform and chromaticity plot in a single HTML file you can read offline.
+
 ## Installation
 
 Requires **Windows 11 24H2 or later (x64)**. For HDR output, turn on HDR in Windows on an HDR-capable display.
@@ -53,7 +57,12 @@ The ZIP is unsigned and does not register file associations. Version 2.x stores 
 
 ## Viewing photos
 
-- **Browse a folder.** Drop in a photo, use <kbd>←</kbd> and <kbd>→</kbd> to browse, and press <kbd>B</kbd> to toggle the filmstrip. Hold <kbd>Ctrl</kbd> and scroll to zoom around the pointer.
+- **Browse a folder.** Drop in a photo, use <kbd>←</kbd> and <kbd>→</kbd> to browse, and press <kbd>B</kbd> to toggle the filmstrip. The filmstrip reuses recent thumbnails as you scroll. A temporary SDR preview may appear while a large image loads. Wait for the full image before judging brightness or color.
+- **Check the same detail across photos.** Hold <kbd>Ctrl</kbd> and scroll to zoom around the pointer. Press <kbd>L</kbd> to keep the zoom and position as you browse with the arrow keys. Press it again to unlock.
+- **Compare two photos.** Press <kbd>C</kbd> to pin the left photo. Browse or open another file to change the right photo. Zoom and pan either side to move both. Choose **EXIF** to compare camera settings. Save, export and delete apply to the right photo. Press <kbd>C</kbd> again to exit.
+- **Inspect differences.** Drag the divider in **Wipe** or hold the backslash key to see A. **Probe** reads both previews at corresponding points. In **Difference**, blue means A is brighter, orange means B is brighter, and gray means equal luminance.
+- **Organize photos.** Press 1–5 to rate a photo. Open **More options → Organize and filter** to mark favorites or rejects, sort by date taken, resolution, size or rating, or filter by HDR, SDR, gain maps and flags. Ratings and flags stay on this PC. Marking a reject leaves the file intact. Drop a folder or open it from this panel to resume browsing. Opening a specific file takes priority.
+- **Clean view.** Press Ctrl+Enter and let the pointer rest to hide the controls. Press Esc to exit.
 - **Inspect gain maps.** Press <kbd>G</kbd> to cycle display modes. For photos with a gain map, you can view the map itself or overlay SDR and HDR distributions on the gamut plot.
 - **Play motion photos.** Press <kbd>Space</kbd> to start or stop a supported Live Photo or Motion Photo. Video playback requires the corresponding Windows media codecs.
 
@@ -69,7 +78,7 @@ The ZIP is unsigned and does not register file associations. Version 2.x stores 
 | Full screen / exit full screen | <kbd>F11</kbd> / <kbd>Esc</kbd> |
 | Save as | <kbd>Ctrl</kbd> + <kbd>S</kbd> |
 
-The viewer supports 12 interface languages. You can change the language in Settings.
+These are the default bindings. Open **Settings → Keyboard shortcuts** to customize shortcuts for comparison, browsing, analysis, cropping and other commands. Settings also lets you choose from 12 interface languages.
 
 </details>
 
@@ -84,7 +93,9 @@ Open JPEG (including Ultra HDR), HEIF / HEIC, AVIF, JPEG XL, PNG, TIFF, JPEG XR,
 | Single-layer HDR (PQ or HLG) | PNG, JPEG XL, AVIF, HEIC |
 | Linear floating point | TIFF, OpenEXR, JPEG XR |
 
-**Crops and batches.** Choose **Save selection** to save the crop, or **Export full image** in the toolbar to export the entire photo. To convert a whole folder, open **More options → Batch export** and drag the folder in. Duplicate filenames get a number. If you cancel, you can retry unfinished items.
+**Analyze a batch.** Under **Batch export and analysis → Luminance analysis**, add files or a folder. Scanning shows progress and skip reasons, supports cancellation and skips cloud-only files by default. Run the analysis to compare full-resolution mean, peak, estimated P99 and the share of pixels at or above 1,000 nits. Save the table as CSV or HTML.
+
+**Crops and batches.** Choose **Save selection** to save the crop, or **Export full image** in the toolbar to export the entire photo. To convert a whole folder, open **More options → Batch export and analysis** and drag the folder in. Duplicate filenames get a number. If you cancel, you can retry unfinished items.
 
 <details>
 <summary><strong>Batch formats, gain maps and metadata</strong></summary>

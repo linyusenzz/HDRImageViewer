@@ -43,7 +43,7 @@ float4 AreaSample(float2 uv, float2 dimensions, float2 footprint)
             int ix;
             float wx = AreaWeight(start.x, end.x, base.x, stepSize.x, x, ix);
             int2 texel = int2(ix, iy);
-            float4 sample = LinearStorage(SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0))));
+            float4 sample = LinearStorage(ReadSourceTexel(texel));
             accum += float4(sample.rgb, 1.0f) * (sample.a * wx * wy);
         }
     }
@@ -57,7 +57,7 @@ float4 AreaSample(float2 uv, float2 dimensions, float2 footprint)
 // while straight-alpha/nonlinear magnification is linearized per tap in Heif.hlsl.
 float4 ReadLinearTexel(int2 texel)
 {
-    return LinearStorage(SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0))));
+    return LinearStorage(ReadSourceTexel(texel));
 }
 
 float4 MagnifyLinear(float2 uv, float2 dimensions, float texelsPerPixel)

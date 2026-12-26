@@ -11,6 +11,192 @@ use std::{
 struct Sandbox(PathBuf);
 
 #[test]
+fn over_budget_stage_falls_back_and_changed_file_is_never_uploaded() {
+    let temp = Sandbox::new();
+    let file = temp.0.join("input.png");
+    let mut encoder = png::Encoder::new(fs::File::create(&file).unwrap(), 512, 256);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[128; 3].repeat(512 * 256))
+        .unwrap();
+    let key = Key::read(file.clone()).unwrap();
+    let mut encoder = Encoder::default();
+    let scratch = decode::Scratch::default();
+    let limited = key.decode(&scratch, Some(65536), &|| false).unwrap();
+    let (renderer, staged) = encoder
+        .prepare(&key, None, Some((limited, 65536)), &|| false)
+        .unwrap();
+    assert!(!staged);
+    assert_eq!(renderer.image_size(), Some((512, 256)));
+    renderer.clear();
+    let decoded = key.decode(&scratch, Some(1 << 20), &|| false).unwrap();
+    let (renderer, staged) = encoder
+        .prepare(&key, None, Some((decoded, 1 << 20)), &|| false)
+        .unwrap();
+    assert!(staged);
+    renderer.clear();
+    let decoded = key.decode(&scratch, Some(1 << 20), &|| false).unwrap();
+    fs::write(&file, b"replaced").unwrap();
+    assert!(
+        encoder
+            .prepare(&key, None, Some((decoded, 1 << 20)), &|| false)
+            .is_err()
+    );
+}
+
+#[test]
+fn pipeline_survives_a_bad_middle_frame_and_stops_on_cancellation() {
+    use super::super::analysis;
+    let temp = Sandbox::new();
+    let mut files = vec![];
+    for width in [12, 16, 24, 36] {
+        let path = temp.0.join(format!("{width}.png"));
+        let mut encoder = png::Encoder::new(fs::File::create(&path).unwrap(), width, 8);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[128; 3].repeat(width as usize * 8))
+            .unwrap();
+        files.push(path);
+    }
+    fs::write(&files[1], b"invalid PNG").unwrap();
+    let run = |cancel_after_first| {
+        let canceled = AtomicBool::new(false);
+        let events = std::cell::RefCell::new(Vec::new());
+        analysis::run(
+            files.iter().cloned().enumerate().collect(),
+            true,
+            || canceled.load(Ordering::Acquire),
+            |event| {
+                if event.state != State::Running {
+                    events
+                        .borrow_mut()
+                        .push((event.index, event.measurement.map(|m| m.pixels)));
+                    canceled.store(cancel_after_first, Ordering::Release);
+                }
+            },
+        );
+        events.into_inner()
+    };
+    assert_eq!(run(true), vec![(0, Some(12 * 8))]);
+    assert_eq!(
+        run(false),
+        vec![
+            (0, Some(12 * 8)),
+            (1, None),
+            (2, Some(24 * 8)),
+            (3, Some(36 * 8))
+        ]
+    );
+}
+
+#[test]
+fn scanner_reports_intermediate_batches_and_cancellation_keeps_visible_items() {
+    use super::super::scan;
+    let temp = Sandbox::new();
+    let path = temp.put("picture.png", b"existing");
+    let stop = Cell::new(false);
+    let mut visible = Queue::default();
+    let tail = scan::walk(
+        vec![path.clone(); 513],
+        true,
+        || stop.get(),
+        |chunk| {
+            if !chunk.paths.is_empty() {
+                assert!(chunk.paths.len() <= 256);
+                visible.add(chunk.paths);
+                stop.set(true);
+            }
+            true
+        },
+    );
+    assert!(tail.is_none());
+    assert_eq!(visible.jobs(), vec![(0, path.clone())]);
+    let existing = visible.items.len();
+    let unsupported = temp.put("ignore.txt", b"text");
+    let missing = temp.0.join("missing.png");
+    let tail = scan::walk(
+        vec![path.clone(), unsupported, missing],
+        true,
+        || false,
+        |chunk| {
+            visible.add(chunk.paths);
+            true
+        },
+    )
+    .unwrap();
+    visible.add(tail.paths);
+    assert_eq!(tail.totals.checked, 3);
+    assert_eq!(tail.totals.skipped(visible.items.len() - existing), 3);
+    assert_eq!(visible.jobs(), vec![(0, path)]);
+}
+
+#[test]
+fn analysis_keeps_exports_separate_and_retries_only_canceled_and_failed_images() {
+    use super::super::analysis;
+    let temp = Sandbox::new();
+    let file = temp.0.join("source.png");
+    let mut encoder = png::Encoder::new(fs::File::create(&file).unwrap(), 4, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[255; 12])
+        .unwrap();
+    let invalid = temp.put("broken.png", b"not a PNG");
+    let mut queue = Queue::default();
+    queue.add(vec![file.clone(), invalid.clone()]);
+    temp.execute(&mut queue, None);
+    assert_eq!(queue.counts.completed, 2);
+    let export_path = queue.items[0].detail.clone();
+    queue.set_analysis(true);
+    assert_eq!(queue.counts.pending, 2);
+    let analyze = |queue: &mut Queue, cancel: bool| {
+        let events = std::cell::RefCell::new(Vec::new());
+        let canceled = AtomicBool::new(false);
+        analysis::run(
+            queue.jobs(),
+            true,
+            || canceled.load(Ordering::Acquire),
+            |change| {
+                if cancel && change.state == State::Running {
+                    canceled.store(true, Ordering::Release);
+                }
+                events.borrow_mut().push(change);
+            },
+        );
+        for change in events.into_inner() {
+            queue.change(change);
+        }
+        queue.finish(canceled.load(Ordering::Acquire));
+    };
+    analyze(&mut queue, true);
+    assert_eq!(queue.counts.canceled, 2);
+    queue.retry();
+    analyze(&mut queue, false);
+    assert_eq!((queue.counts.completed, queue.counts.failed), (1, 1));
+    let metrics = queue.items[0].measurement.unwrap();
+    assert_eq!((metrics.pixels, metrics.highlights), (4, 0));
+    assert!(metrics.mean > 0. && (metrics.mean - f64::from(metrics.peak)).abs() < 0.01);
+    assert!((metrics.p99 - metrics.peak).abs() < 2.);
+    queue.set_analysis(false);
+    assert!(queue.jobs().is_empty());
+    assert_eq!(queue.items[0].detail, export_path);
+    assert_eq!(queue.counts.completed, 2);
+    queue.set_analysis(true);
+    queue.retry();
+    assert_eq!(queue.jobs(), vec![(1, invalid)]);
+    assert_eq!(queue.items[0].measurement, Some(metrics));
+    queue.reset_analysis();
+    assert!(queue.items.iter().all(|row| row.measurement.is_none()));
+    assert_eq!(queue.counts.pending, 2);
+    assert_eq!(temp.files(), 2);
+}
+
+#[test]
 fn duplicate_tracking_survives_removal_and_readdition() {
     let temp = Sandbox::new();
     let first = temp.put("École.png", b"first");
@@ -113,6 +299,7 @@ impl Sandbox {
             queue.jobs(),
             &self.out(),
             format,
+            true,
             || false,
             |change| events.lock().unwrap().push(change),
         );
@@ -303,6 +490,7 @@ fn cancel_running_and_waiting_jobs() {
         queue.jobs(),
         &temp.out(),
         None,
+        true,
         || stop.load(Ordering::Acquire),
         |change| {
             stop.store(true, Ordering::Release);

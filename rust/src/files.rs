@@ -2,6 +2,9 @@ pub mod actions;
 mod exif;
 pub mod index;
 pub use exif::summary as exif;
+pub fn date_taken(path: &Path) -> Option<String> {
+    exif::date_taken(path)
+}
 pub use index::{Album, Catalog, retry_direction};
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -37,6 +40,13 @@ pub fn pick(owner: isize) -> Result<Vec<PathBuf>, String> {
 }
 
 pub fn pick_directory(owner: isize) -> windows::core::Result<Option<PathBuf>> {
+    pick_directory_with_title(owner, tr!(OutputFolder))
+}
+
+pub fn pick_directory_with_title(
+    owner: isize,
+    title: &str,
+) -> windows::core::Result<Option<PathBuf>> {
     use windows::Win32::UI::Shell::{FOS_PATHMUSTEXIST, FOS_PICKFOLDERS};
     unsafe {
         let dialog: IFileOpenDialog =
@@ -48,7 +58,7 @@ pub fn pick_directory(owner: isize) -> windows::core::Result<Option<PathBuf>> {
                 | FOS_PATHMUSTEXIST
                 | FOS_NOCHANGEDIR,
         )?;
-        dialog.SetTitle(&HSTRING::from(tr!(OutputFolder)))?;
+        dialog.SetTitle(&HSTRING::from(title))?;
         if let Err(error) = dialog.Show(Some(HWND(owner as _))) {
             return if error.code() == ERROR_CANCELLED.to_hresult() {
                 Ok(None)

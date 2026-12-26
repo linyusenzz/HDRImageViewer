@@ -2,6 +2,8 @@
 //! with the WinUI viewer. Linear scRGB 1.0 is 80 nits on this path.
 
 pub mod analysis;
+mod compare;
+pub(crate) use compare::{CompareScale, CompareView};
 #[cfg(test)]
 mod container_tests;
 mod diagnostics;
@@ -10,6 +12,7 @@ mod fit;
 #[cfg(all(test, feature = "reference-tests"))]
 mod gain_bench;
 mod linear;
+mod memory;
 pub mod output;
 #[cfg(test)]
 mod png_range;
@@ -19,6 +22,7 @@ pub mod thumbnail;
 mod tone;
 mod video;
 mod wide;
+mod yuv;
 use crate::{
     decode::{Image, Pixels},
     settings::Controls,
@@ -176,6 +180,7 @@ pub struct Texture {
     pub kind: crate::decode::Container,
     origin: crate::decode::Origin,
     view: ID3D11ShaderResourceView,
+    chroma: Option<yuv::Chroma>,
     // A fit frame stores display pixels. Never sample it as source data.
     fit: fit::State,
     strips: Option<Box<strips::Strips>>,
@@ -213,7 +218,7 @@ impl Texture {
             1.0
         };
         let mut constants = Constants {
-            source_encoding: [transfer, gamut, narrow, 0.0],
+            source_encoding: [transfer, gamut, self.storage_code(), 0.0],
             orientation: [1.0, linear, 0.0, 0.0],
             display_mapping: [1.0, 0.0, 0.0, 0.0],
             image_layout,
@@ -579,6 +584,7 @@ pub struct Renderer {
     back: std::cell::OnceCell<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     pending_present: bool,
     analysis_target: std::cell::RefCell<Option<analysis::CaptureTarget>>,
+    histogram: std::cell::RefCell<Option<analysis::gpu::Pipeline>>,
     linear: linear::Linear,
     wide: wide::Wide,
     base_shader: ID3D11PixelShader,
@@ -588,6 +594,7 @@ pub struct Renderer {
     pub controls: Controls,
     pub split: Option<f32>,
     pub heatmap: bool,
+    pub highlight: Option<f32>,
     pub(crate) cropping: bool,
     heat: std::cell::RefCell<Option<analysis::Heatmap>>,
     probe: std::cell::RefCell<Option<analysis::ProbeTarget>>,
@@ -595,6 +602,7 @@ pub struct Renderer {
     panel_pixels: (f64, f64),
     pan: (f32, f32),
     texture: Option<Texture>,
+    pair: Option<Box<compare::Pair>>,
     video: Option<video::Frame>,
 }
 
@@ -774,6 +782,7 @@ impl Renderer {
                 back: Default::default(),
                 pending_present: false,
                 analysis_target: Default::default(),
+                histogram: Default::default(),
                 linear: Default::default(),
                 wide: Default::default(),
                 base_shader,
@@ -782,6 +791,7 @@ impl Renderer {
                 batch_targets: None,
                 split: None,
                 heatmap: false,
+                highlight: None,
                 cropping: false,
                 heat: Default::default(),
                 probe: Default::default(),
@@ -790,6 +800,7 @@ impl Renderer {
                 panel_pixels: (width as f64, height as f64),
                 pan: (0.0, 0.0),
                 texture: None,
+                pair: None,
                 video: None,
             })
         }
@@ -888,6 +899,20 @@ impl Renderer {
     }
 
     pub fn select(&mut self, texture: Texture) -> Option<Texture> {
+        let previous = self.select_shared_reference(texture);
+        if let Some(pair) = &mut self.pair
+            && pair.reference.is_none()
+        {
+            // Until the first switch both panes use the same immutable texture.
+            // Transfer its ownership once, without copying or re-decoding A.
+            pair.reference = previous;
+            None
+        } else {
+            previous
+        }
+    }
+
+    pub(crate) fn select_shared_reference(&mut self, texture: Texture) -> Option<Texture> {
         self.clear_previews();
         self.heatmap_failed.set(false);
         self.center();
@@ -920,6 +945,11 @@ impl Uploader {
     }
 
     pub fn prepare(&self, image: &Image) -> Result<Prepared, String> {
+        if let Pixels::Heif(p) = &image.pixels
+            && let Some(yuv) = p.yuv()
+        {
+            return self.prepare_yuv(p, yuv);
+        }
         if let Pixels::Gain(pair) = &image.pixels
             && self.controls.prefs.filmstrip
         {
@@ -1232,6 +1262,7 @@ impl Uploader {
             kind: Default::default(),
             origin: Default::default(),
             view,
+            chroma: None,
             fit: fit::State::Source,
             strips: None,
             width: width as f32,
@@ -1252,12 +1283,15 @@ impl Renderer {
 
     pub fn fit_scale(&self) -> Option<f64> {
         let t = self.still()?;
+        if self.pair.is_some() {
+            return self.scales().map(|s| f64::from(s.0));
+        }
         Some((self.panel_pixels.0 / t.width as f64).min(self.panel_pixels.1 / t.height as f64))
     }
 
     pub fn scales(&self) -> Option<(f32, f32)> {
         let texture = self.texture.as_ref()?;
-        let x = self.size.0 as f32 / texture.width;
+        let x = self.view_size().0 as f32 / texture.width;
         let y = self.size.1 as f32 / texture.height;
         Some((x.min(y), x.max(y)))
     }
@@ -1295,7 +1329,9 @@ impl Renderer {
         if let Some(available) = crate::display::hdr_available() {
             self.hdr_available = available;
         }
-        if let Some(texture) = &self.texture {
+        if self.pair.is_some() {
+            self.clamp_pair_pan(zoom);
+        } else if let Some(texture) = &self.texture {
             let (w, h) = self.extents(texture, zoom);
             // Discard overscroll so reversing the mouse moves the image immediately.
             self.pan.0 = clamp_pan(w, self.pan.0);
@@ -1343,6 +1379,9 @@ impl Renderer {
             }
         }
         let (buffer, target) = self.back.get().unwrap();
+        if let (Some(pair), Some(current)) = (&self.pair, &self.texture) {
+            return self.draw_pair(pair, current, target, zoom);
+        }
         let covers = self.video.is_none()
             && self.texture.as_ref().is_some_and(|t| {
                 let [w, h, x, y] = self.layout(t, zoom);
@@ -1446,6 +1485,9 @@ impl Renderer {
     // Include the off-screen part of a zoomed image. Mapping a crop back to
     // source pixels needs the same uncut quad as the drawing pass.
     pub(crate) fn image_layout(&self, zoom: f32) -> Option<[f32; 4]> {
+        if self.pair.is_some() {
+            return self.current_pane_layout(zoom);
+        }
         Some(self.layout(self.still()?, zoom))
     }
 
@@ -1534,10 +1576,17 @@ impl Renderer {
             .map(|position| ComparisonRect::from_layout(scene.layout).divider(position));
         // Neighbour compaction is transient. Keep the active preview unless
         // the allocation in prepare would exceed the shared preview budget.
-        let active = self
-            .texture
-            .as_ref()
-            .is_some_and(|t| std::ptr::eq(t, texture));
+        let reference = self.pair.as_ref().filter(|p| {
+            p.reference
+                .as_ref()
+                .is_some_and(|t| std::ptr::eq(t, texture))
+        });
+        let (mip, area) = reference.map_or((&self.linear, &self.wide), |p| (&p.linear, &p.wide));
+        let active = reference.is_some()
+            || self
+                .texture
+                .as_ref()
+                .is_some_and(|t| std::ptr::eq(t, texture));
         let video_frame = self
             .video
             .as_ref()
@@ -1547,14 +1596,14 @@ impl Renderer {
         } else if texture.strips.is_some() || linear::needs_area(texture, scene.size, scene.layout)
         {
             if active {
-                self.linear.clear();
+                mip.clear();
             }
-            (self.wide.prepare(self, texture, &scene, active), None)
+            (area.prepare(self, texture, &scene, active), None)
         } else {
             if active {
-                self.wide.clear();
+                area.clear();
             }
-            (None, self.linear.prepare(self, texture, &scene, active))
+            (None, mip.prepare(self, texture, &scene, active))
         };
         let shader = if let Some(p) = &wide {
             p.shader
@@ -1661,6 +1710,9 @@ impl Renderer {
                     bottom: bounds.bottom - top,
                 }]));
             }
+            if wide.is_none() && linear.is_none() {
+                texture.bind_chroma(&self.context, false);
+            }
             let present = |base: strips::Patch, gain: Option<strips::Patch>| {
                 self.context.PSSetShaderResources(
                     0,
@@ -1685,7 +1737,8 @@ impl Renderer {
             if target_origin.is_some() {
                 self.context.RSSetState(None);
             }
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            self.context
+                .PSSetShaderResources(0, Some(&[None, None, None, None]));
             self.context.OMSetRenderTargets(None, None);
         }
         error.into_inner().map_or(Ok(()), Err)

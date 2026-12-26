@@ -1,6 +1,8 @@
 //! Use the same clean, display-mapped scRGB pass for the heatmap and
 //! measurements. Ordinary viewing never allocates analysis render targets.
 pub mod gamut;
+pub(super) mod gpu;
+mod levels;
 use super::*;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
@@ -27,6 +29,7 @@ struct HeatmapSurface {
 pub(super) struct Heatmap {
     surface: Option<HeatmapSurface>,
     shader: ID3D11PixelShader,
+    highlight: Option<ID3D11PixelShader>,
     constants: ID3D11Buffer,
 }
 
@@ -123,6 +126,31 @@ impl Region {
         Self::visible(self.canvas, self.layout, self.image, self.orientation)
     }
 
+    // A full image may have one dimension exceeding D3D11's texture limit.
+    // Split wide images into horizontal tiles with a common band height.
+    fn tile(self, first: u32, column: u32) -> WinResult<Self> {
+        let side = crate::decode::TEXTURE_SIDE;
+        let width = self.size.0.min(side);
+        if first >= self.size.1 || column >= self.size.0 || width == 0 {
+            return Err(E_INVALIDARG.into());
+        }
+        Ok(Self {
+            origin: (column, first),
+            size: (
+                (self.size.0 - column).min(width),
+                (self.size.1 - first).min(side).min(BAND_PIXELS / width),
+            ),
+            ..self
+        })
+    }
+
+    fn whole_index(self, index: u32) -> u32 {
+        let whole = self.whole();
+        let x = self.origin.0 - whole.origin.0 + index % self.size.0;
+        let y = self.origin.1 - whole.origin.1 + index / self.size.0;
+        y * whole.size.0 + x
+    }
+
     fn rows(self, first: u32, limit: u32) -> WinResult<Self> {
         if first == 0 && self.size.1 == 0 {
             return Ok(self);
@@ -189,20 +217,39 @@ impl CaptureTarget {
 }
 
 pub struct Pending {
+    gpu: Option<gpu::Readback>,
     staging: Arc<ID3D11Texture2D>,
     region: Region,
     white: f32,
 }
 
 pub struct Frame {
+    gpu: Option<Box<gpu::Summary>>,
     pixels: Vec<[u16; 4]>,
     region: Region,
     white: f32,
 }
 
+#[derive(Clone, Copy)]
+pub enum Reduction {
+    Histogram,
+    /// Queue analysis needs only scalar values and quantiles, not charts.
+    Metrics,
+    WithGamut,
+    GamutOnly,
+    Cpu,
+}
+
+impl Pending {
+    pub fn reduced(&self) -> bool {
+        self.gpu.is_some()
+    }
+}
+
 impl Renderer {
     pub(crate) fn release_analysis(&self) {
         self.analysis_target.borrow_mut().take();
+        self.histogram.borrow_mut().take();
         // The same layout and controls may be used for the next document.
         if let Some(heat) = self.heat.borrow_mut().as_mut()
             && let Some(surface) = heat.surface.as_mut()
@@ -248,6 +295,7 @@ impl Renderer {
                 };
                 *cache = Some(Heatmap {
                     surface: None,
+                    highlight: None,
                     shader: created(|out| {
                         self.device.CreatePixelShader(
                             include_bytes!("../../../Rendering/Shaders/Heatmap.PS.cso"),
@@ -290,9 +338,24 @@ impl Renderer {
             for (row, &[r, g, b, lower]) in params[1..].iter_mut().zip(bands) {
                 *row = [r * white, g * white, b * white, lower];
             }
+            let shader = if let Some(threshold) = self.highlight {
+                if heat.highlight.is_none() {
+                    heat.highlight = Some(created(|out| {
+                        self.device.CreatePixelShader(
+                            include_bytes!("../../shaders/Highlight.PS.cso"),
+                            None,
+                            Some(out),
+                        )
+                    })?);
+                }
+                params[1] = [white, white * 0.03, white * 0.2, threshold];
+                heat.highlight.as_ref().unwrap()
+            } else {
+                &heat.shader
+            };
             let c = &self.context;
             c.UpdateSubresource(&heat.constants, 0, None, params.as_ptr().cast(), 0, 0);
-            c.PSSetShader(&heat.shader, None);
+            c.PSSetShader(shader, None);
             c.PSSetConstantBuffers(1, Some(&[Some(heat.constants.clone())]));
             c.OMSetRenderTargets(Some(&[Some(output)]), None);
             c.PSSetShaderResources(0, Some(&[Some(surface.source.clone())]));
@@ -357,6 +420,34 @@ impl Renderer {
         scale: (f32, f32),
     ) -> WinResult<Option<Pending>> {
         let (texture, region, scene) = self.analysis_scene(zoom, None, true)?;
+        self.probe_pixel(texture, region, scene, point, scale)
+    }
+
+    pub(super) fn capture_pane_pixel(
+        &self,
+        texture: &Texture,
+        scene: Scene,
+        point: (f64, f64),
+    ) -> WinResult<Option<Pending>> {
+        let orientation = match texture.origin {
+            crate::decode::Origin::Wic {
+                orientation: Some(tag),
+                ..
+            } if texture.has_gain() => tag,
+            _ => 1,
+        };
+        let region = Region::visible(scene.size, scene.layout, texture.dimensions(), orientation);
+        self.probe_pixel(texture, region, scene, point, (1., 1.))
+    }
+
+    fn probe_pixel(
+        &self,
+        texture: &Texture,
+        region: Region,
+        scene: Scene,
+        point: (f64, f64),
+        scale: (f32, f32),
+    ) -> WinResult<Option<Pending>> {
         let Some(origin) = region.point(point, scale) else {
             return Ok(None);
         };
@@ -390,12 +481,118 @@ impl Renderer {
             self.context.Flush();
         }
         Ok(Some(Pending {
+            gpu: None,
             staging: target.staging.clone(),
             region: pixel,
             white: self.controls.display.white,
         }))
     }
 
+    pub fn capture_analyzed(
+        &self,
+        zoom: f32,
+        comparison: Option<crate::settings::Mode>,
+        full: bool,
+        reduction: Reduction,
+        partial: Option<&Accumulator>,
+    ) -> WinResult<Pending> {
+        self.capture_area(zoom, comparison, full, reduction, partial, None)
+    }
+
+    // An optional original-image selection uses oriented source coordinates
+    // [left, top, right, bottom], with exclusive right and bottom edges.
+    pub fn capture_area(
+        &self,
+        zoom: f32,
+        comparison: Option<crate::settings::Mode>,
+        full: bool,
+        reduction: Reduction,
+        partial: Option<&Accumulator>,
+        area: Option<[u32; 4]>,
+    ) -> WinResult<Pending> {
+        let (first, column) = partial.map_or((0, 0), |a| (a.rows, a.column));
+        if !full {
+            let (texture, visible, scene) = self.analysis_scene(zoom, comparison, false)?;
+            return self.capture_group(
+                texture,
+                visible.rows(first, BAND_PIXELS)?,
+                false,
+                comparison.is_none(),
+                reduction,
+                |_| {
+                    Ok(Scene {
+                        export: None,
+                        ..scene
+                    })
+                },
+            );
+        }
+        // Keep the entire oriented source coordinate space for measurements
+        // and callbacks. Only the render pass sees the compact tile projection.
+        let texture = self.source_texture()?;
+        let size = texture.dimensions();
+        let orientation = match texture.origin {
+            crate::decode::Origin::Wic {
+                orientation: Some(tag),
+                ..
+            } if texture.has_gain() => tag,
+            _ => 1,
+        };
+        let [left, top, right, bottom] = area.unwrap_or([0, 0, size.0, size.1]);
+        if right > size.0 || bottom > size.1 || right <= left || bottom <= top {
+            return Err(E_INVALIDARG.into());
+        }
+        let extent = (right - left, bottom - top);
+        let projection = |x: u32, y: u32, (width, height): (u32, u32)| {
+            [
+                size.0 as f32 / width as f32,
+                size.1 as f32 / height as f32,
+                -(x as f32) / width as f32,
+                -(y as f32) / height as f32,
+            ]
+        };
+        let region = Region::visible(extent, projection(left, top, extent), size, orientation)
+            .tile(first, column)?;
+        let mut controls = Controls::default();
+        controls.prefs.mode = crate::settings::Mode::Alternate;
+        self.capture_group(texture, region, true, false, reduction, |tile| {
+            Ok(Scene {
+                size: tile.size,
+                layout: projection(left + tile.origin.0, top + tile.origin.1, tile.size),
+                controls,
+                split: None,
+                clean: true,
+                export: Some(self.source_analysis_pass()?),
+            })
+        })
+    }
+
+    // Submit consecutive tiles into one GPU reduction. The context serializes
+    // render / dispatch pairs, so they can reuse the same 32 MiB surface.
+    // On any failure discard the whole in-progress reduction. The CPU resumes
+    // from the original tile, never from a partial set of GPU counters.
+    fn capture_group(
+        &self,
+        texture: &Texture,
+        first: Region,
+        full: bool,
+        allow_heat: bool,
+        reduction: Reduction,
+        scene: impl Fn(Region) -> WinResult<Scene>,
+    ) -> WinResult<Pending> {
+        for work in gpu::plan(first, full, reduction) {
+            let tile = work.tile;
+            let last = work.last;
+            match self.capture_region(texture, tile, scene(tile)?, allow_heat, Some(work)) {
+                Ok(request) if last || !request.reduced() => return Ok(request),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        self.capture_region(texture, first, scene(first)?, allow_heat, None)
+    }
+
+    #[cfg(test)]
     pub fn capture(
         &self,
         zoom: f32,
@@ -404,6 +601,7 @@ impl Renderer {
         self.capture_rows(zoom, comparison, false, 0, BAND_PIXELS)
     }
 
+    #[cfg(test)]
     pub fn capture_next(
         &self,
         zoom: f32,
@@ -413,6 +611,7 @@ impl Renderer {
         self.capture_rows(zoom, comparison, false, partial.rows, BAND_PIXELS)
     }
 
+    #[cfg(test)]
     fn capture_rows(
         &self,
         zoom: f32,
@@ -422,41 +621,60 @@ impl Renderer {
         limit: u32,
     ) -> WinResult<Pending> {
         let (texture, visible, scene) = self.analysis_scene(zoom, comparison, include_split)?;
-        let region = visible.rows(first, limit)?;
+        self.capture_region(
+            texture,
+            visible.rows(first, limit)?,
+            scene,
+            comparison.is_none(),
+            None,
+        )
+    }
+
+    fn capture_region(
+        &self,
+        texture: &Texture,
+        region: Region,
+        scene: Scene,
+        allow_heat: bool,
+        work: Option<gpu::Work>,
+    ) -> WinResult<Pending> {
         let (w, h) = region.size;
         let size = (w.max(1), h.max(1));
+        let white = scene.controls.display.white;
+        let full = scene.export.is_some();
         let mut pool = self.analysis_target.borrow_mut();
-        if pool.as_ref().is_none_or(|p| p.size.0 < w || p.size.1 < h) {
+        if pool.is_none() {
+            // The reduction shader reads from the render target directly.
+            // Allocate a large readback texture only when actually needed.
+            let initial = if work.is_some() { (1, 1) } else { size };
             *pool = Some(CaptureTarget {
-                size,
+                size: initial,
                 render: None,
-                staging: Arc::new(self.scene_buffer(size, true)?),
+                staging: Arc::new(self.scene_buffer(initial, true)?),
             });
         }
         let target = pool.as_mut().unwrap();
-        if Arc::strong_count(&target.staging) != 1 {
-            // D3D orders reuse of the RTV, but another Pending may still
-            // need to map the previous staging texture after this copy.
-            target.staging = Arc::new(self.scene_buffer(target.size, true)?);
-        }
         let heat = self.heat.borrow();
         let cached = heat.as_ref().and_then(|h| h.surface.as_ref()).filter(|s| {
             self.heatmap
                 && self.split.is_none()
-                && comparison.is_none()
+                && allow_heat
                 && s.clean_frame == Some((scene.layout, scene.controls))
         });
-        let staging = target.staging.clone();
         unsafe {
             if w > 0 && h > 0 {
                 let (buffer, (left, top)) = if let Some(surface) = cached {
                     (&surface.buffer, region.origin)
+                } else if full {
+                    let surface = target.surface(self, size)?;
+                    self.render_to(&surface.view, texture, scene)?;
+                    (&surface.buffer, (0, 0))
                 } else {
                     // Translating the viewport changes the last FP16 bit of
                     // interpolated UVs. Keep the original top/left margins on
                     // single-pass captures, scissoring to the exact region.
                     // Multi-band and very large canvases remain bounded.
-                    let compact = region.size != visible.size
+                    let compact = region.size != region.whole().size
                         || u64::from(self.size.0) * u64::from(self.size.1) > 32 * 1024 * 1024;
                     let bounds = region.bounds();
                     let (x, y) = if compact { (0, 0) } else { region.origin };
@@ -466,6 +684,25 @@ impl Renderer {
                     self.render_clipped(&surface.view, texture, scene, bounds, Some(origin))?;
                     (&surface.buffer, (x, y))
                 };
+                if let Some(work) = work {
+                    match self.reduce_histogram(buffer, (left, top), white, &work) {
+                        Ok(gpu) => {
+                            if work.last {
+                                self.context.Flush();
+                            }
+                            return Ok(Pending {
+                                gpu: Some(gpu),
+                                staging: target.staging.clone(),
+                                region: work.aggregate,
+                                white,
+                            });
+                        }
+                        // Older hardware can lack either compute shader.
+                        // Reuse the first rendered tile for a CPU fallback.
+                        Err(_) if work.first => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 let rect = D3D11_BOX {
                     left,
                     top,
@@ -474,13 +711,20 @@ impl Renderer {
                     bottom: top + h,
                     back: 1,
                 };
+                // The surface borrow ends once the COM handle is retained.
+                let buffer = buffer.clone();
+                if target.size.0 < w || target.size.1 < h || Arc::strong_count(&target.staging) != 1
+                {
+                    target.staging = Arc::new(self.scene_buffer(size, true)?);
+                    target.size = size;
+                }
                 self.context.CopySubresourceRegion(
-                    staging.as_ref(),
+                    target.staging.as_ref(),
                     0,
                     0,
                     0,
                     0,
-                    buffer,
+                    &buffer,
                     0,
                     Some(&rect),
                 );
@@ -488,13 +732,25 @@ impl Renderer {
             }
         }
         Ok(Pending {
-            staging,
+            gpu: None,
+            staging: target.staging.clone(),
             region,
-            white: self.controls.display.white,
+            white,
         })
     }
 
     pub fn poll_analysis(&self, request: &Pending) -> WinResult<Option<Frame>> {
+        self.poll_reusing(request, None)
+    }
+
+    pub fn poll_reusing(
+        &self,
+        request: &Pending,
+        partial: Option<&mut Accumulator>,
+    ) -> WinResult<Option<Frame>> {
+        if let Some(gpu) = &request.gpu {
+            return gpu.poll(self, request);
+        }
         let mapped = match MappedSubresource::read(
             &self.context,
             &request.staging,
@@ -504,7 +760,7 @@ impl Renderer {
             result => result?,
         };
         let (w, h) = request.region.size;
-        let mut pixels = Vec::new();
+        let mut pixels = partial.map_or_else(Vec::new, |a| std::mem::take(&mut a.scratch));
         pixels
             .try_reserve_exact((w * h) as usize)
             .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
@@ -515,6 +771,7 @@ impl Renderer {
             }
         }
         Ok(Some(Frame {
+            gpu: None,
             pixels,
             region: request.region,
             white: request.white,
@@ -524,13 +781,22 @@ impl Renderer {
 
 #[derive(Clone)]
 pub struct Snapshot {
+    /// Encoded source coordinates (same convention as the pixel probe).
+    pub peak_pixel: [u32; 2],
+    /// Pixel coordinates after applying orientation, used for panning.
+    pub peak_view: [u32; 2],
+    pub highlights: [u32; 4],
+    /// P90, P95, P99 and P99.9 in nits (nearest rank, bucket midpoint).
+    pub percentiles: [f32; 4],
+    pub waveform: Arc<[u8]>,
+    levels: Arc<levels::Levels>,
     pub peak: f32,
     pub mean: f64,
     pub count: u32,
     pub histogram: Arc<[u8]>,
     channels: Arc<[[u32; 256]; 3]>,
     pub gamut: Arc<[u8]>,
-    pub distribution: Arc<gamut::Distribution>,
+    pub distribution: Option<Arc<gamut::Distribution>>,
     layers: gamut::Layers,
     frame: Arc<Frame>,
 }
@@ -541,11 +807,19 @@ fn nits([r, g, b]: [f32; 3]) -> f32 {
 
 pub struct Accumulator {
     rows: u32,
-    distribution: gamut::Distribution,
+    column: u32,
+    scratch: Vec<[u16; 4]>,
+    distribution: Option<gamut::Distribution>,
     stats: Option<Box<Statistics>>,
 }
 
+pub const HIGHLIGHTS: [u32; 4] = [203, 400, 1000, 2000];
+
 struct Statistics {
+    metrics_only: bool,
+    peak_index: u32,
+    levels: levels::Levels,
+    highlights: [u32; 4],
     count: u32,
     peak: f32,
     sum: f64,
@@ -558,6 +832,10 @@ impl Statistics {
         Self {
             count: 0,
             peak: 0.,
+            peak_index: 0,
+            metrics_only: false,
+            levels: levels::Levels::new(),
+            highlights: [0; 4],
             sum: 0.,
             channels: [[0; 256]; 3],
             bins: Self::bins(white),
@@ -601,20 +879,33 @@ pub enum Measurement {
 }
 
 impl Accumulator {
-    fn new(white: f32, density_only: bool) -> Self {
+    fn new(white: f32, density_only: bool, want_gamut: bool) -> Self {
         Self {
             rows: 0,
-            distribution: gamut::Distribution::new(),
+            column: 0,
+            scratch: Vec::new(),
+            distribution: want_gamut.then(gamut::Distribution::new),
             stats: (!density_only).then(|| Box::new(Statistics::new(white))),
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        self.distribution.merge(other.distribution);
-        if let (Some(a), Some(b)) = (&mut self.stats, other.stats) {
+    fn merge_stats(&mut self, b: &Statistics) {
+        if let Some(a) = &mut self.stats {
+            if b.count != 0
+                && (a.count == 0
+                    || b.peak > a.peak
+                    || (b.peak == a.peak && b.peak_index < a.peak_index))
+            {
+                a.peak = b.peak;
+                a.peak_index = b.peak_index;
+            }
+            a.metrics_only |= b.metrics_only;
             a.count += b.count;
-            a.peak = a.peak.max(b.peak);
             a.sum += b.sum;
+            a.levels.merge(&b.levels);
+            for (dst, src) in a.highlights.iter_mut().zip(b.highlights) {
+                *dst += src;
+            }
             for (dst, src) in a
                 .channels
                 .as_flattened_mut()
@@ -626,13 +917,32 @@ impl Accumulator {
         }
     }
 
-    fn scan(&mut self, pixels: &[[u16; 4]], cancelled: &impl Fn() -> bool) -> Option<()> {
+    fn merge(&mut self, other: Self) {
+        if let (Some(a), Some(b)) = (&mut self.distribution, other.distribution) {
+            a.merge(b);
+        }
+        if let Some(b) = other.stats {
+            self.merge_stats(&b);
+        }
+    }
+
+    fn scan(
+        &mut self,
+        pixels: &[[u16; 4]],
+        region: Region,
+        start: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Option<()> {
         let lut = samples::half_table();
-        for chunk in pixels.chunks(4096) {
+        let (x_offset, width) = region.horizontal_range();
+        let mut local_peak = -1.0_f32;
+        let mut local_index = 0;
+        let old_count = self.stats.as_ref().map_or(0, |s| s.count);
+        for (group, chunk) in pixels.chunks(4096).enumerate() {
             if cancelled() {
                 return None;
             }
-            for &[r, g, b, _] in chunk {
+            for (i, &[r, g, b, _]) in chunk.iter().enumerate() {
                 // Skip non-finite pixels before updating any statistic.
                 if (r & 0x7c00) == 0x7c00 || (g & 0x7c00) == 0x7c00 || (b & 0x7c00) == 0x7c00 {
                     continue;
@@ -640,14 +950,38 @@ impl Accumulator {
                 let rgb = [r, g, b].map(|v| lut[v as usize]);
                 let value = nits(rgb);
                 if let Some(ref mut stats) = self.stats {
+                    if value > local_peak {
+                        local_peak = value;
+                        local_index = start + group * 4096 + i;
+                    }
+                    let x = (start + group * 4096 + i) as u32 % region.size.0;
+                    stats.levels.add(value, x + x_offset, width);
                     stats.count += 1;
-                    stats.peak = stats.peak.max(value);
+                    for (n, threshold) in stats.highlights.iter_mut().zip(HIGHLIGHTS) {
+                        *n += u32::from(value >= threshold as f32);
+                    }
                     stats.sum += value as f64;
                     for (channel, v) in stats.channels.iter_mut().zip([r, g, b]) {
                         channel[stats.bins[v as usize] as usize] += 1;
                     }
                 }
-                self.distribution.add(rgb, value);
+                if let Some(d) = &mut self.distribution {
+                    d.add(rgb, value);
+                }
+            }
+        }
+        // Columns of a very wide image are processed as independent tiles.
+        // Compare ties in image order even when tile order is different.
+        if let Some(stats) = &mut self.stats
+            && local_peak >= 0.
+        {
+            let index = region.whole_index(local_index as u32);
+            if old_count == 0
+                || local_peak > stats.peak
+                || (local_peak == stats.peak && index < stats.peak_index)
+            {
+                stats.peak = local_peak;
+                stats.peak_index = index;
             }
         }
         Some(())
@@ -689,18 +1023,40 @@ impl Frame {
 
     // The worker owns these totals while processing one band. Only the last
     // band can publish an image, so cancellation never exposes partial counts.
+    #[cfg(test)]
     pub fn advance(
-        mut self,
+        self,
         previous: Option<Box<Accumulator>>,
         layers: gamut::Layers,
         density_only: bool,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Option<Measurement> {
+        let want_gamut = self.gpu.as_ref().is_none_or(|s| s.gamut.is_some());
+        self.advance_scope(previous, layers, density_only, want_gamut, cancelled)
+    }
+
+    pub fn advance_scope(
+        mut self,
+        previous: Option<Box<Accumulator>>,
+        layers: gamut::Layers,
+        density_only: bool,
+        want_gamut: bool,
+        cancelled: impl Fn() -> bool + Sync,
+    ) -> Option<Measurement> {
         if cancelled() {
             return None;
         }
-        let mut totals =
-            previous.unwrap_or_else(|| Box::new(Accumulator::new(self.white, density_only)));
+        // A single GPU submission usually covers the entire selection. Move
+        // its summaries into place instead of allocating and adding them to
+        // an empty 2 MiB density map and a second luminance histogram.
+        let adopt = previous.is_none() && self.gpu.is_some();
+        let mut totals = previous.unwrap_or_else(|| {
+            Box::new(Accumulator::new(
+                self.white,
+                density_only || adopt,
+                want_gamut && !adopt,
+            ))
+        });
         let region = self.region.whole();
         debug_assert_eq!(self.region.origin.1, region.origin.1 + totals.rows);
         // Each independent distribution is ~2 MiB. Bound memory and merge
@@ -714,34 +1070,62 @@ impl Frame {
                 .min(self.pixels.len() / PARALLEL + 1)
                 .min(4)
         };
-        if workers == 1 {
-            totals.scan(&self.pixels, &cancelled)?;
+        if let Some(summary) = self.gpu.take() {
+            let gpu::Summary { mut stats, gamut } = *summary;
+            if let Some((header, cells)) = gamut {
+                let density = gamut::Distribution::from_gpu(&header, &cells);
+                if adopt {
+                    totals.distribution = Some(density);
+                } else {
+                    totals.distribution.as_mut()?.merge(density);
+                }
+            } else {
+                debug_assert!(!want_gamut && !density_only);
+            }
+            if stats.count > 0 {
+                stats.peak_index = self.region.whole_index(stats.peak_index);
+            }
+            if adopt && !density_only {
+                totals.stats = Some(Box::new(stats));
+            } else {
+                totals.merge_stats(&stats);
+            }
+        } else if workers == 1 {
+            totals.scan(&self.pixels, self.region, 0, &cancelled)?;
         } else {
             std::thread::scope(|scope| {
                 let cancelled = &cancelled;
-                let mut chunks = self.pixels.chunks(self.pixels.len().div_ceil(workers));
+                let stride = self.pixels.len().div_ceil(workers);
+                let mut chunks = self.pixels.chunks(stride);
                 let first = chunks.next().unwrap();
                 let mut jobs = Vec::with_capacity(workers - 1);
-                for chunk in chunks {
+                for (index, chunk) in chunks.enumerate() {
+                    let offset = (index + 1) * stride;
                     let scan = move || {
-                        let mut part = Accumulator::new(self.white, density_only);
-                        part.scan(chunk, cancelled)?;
+                        let mut part = Accumulator::new(self.white, density_only, want_gamut);
+                        part.scan(chunk, self.region, offset, cancelled)?;
                         Some(part)
                     };
                     match std::thread::Builder::new().spawn_scoped(scope, scan) {
                         Ok(job) => jobs.push(job),
-                        Err(_) => totals.scan(chunk, cancelled)?,
+                        Err(_) => totals.scan(chunk, self.region, offset, cancelled)?,
                     }
                 }
-                totals.scan(first, cancelled)?;
+                totals.scan(first, self.region, 0, cancelled)?;
                 for job in jobs {
                     totals.merge(job.join().unwrap()?);
                 }
                 Some(())
             })?;
         }
-        totals.rows += self.region.size.1;
+        totals.column += self.region.size.0;
+        if totals.column >= region.size.0 {
+            totals.rows += self.region.size.1;
+            totals.column = 0;
+        }
         if totals.rows < region.size.1 {
+            self.pixels.clear();
+            totals.scratch = self.pixels;
             return Some(Measurement::More(totals));
         }
         let Accumulator {
@@ -750,7 +1134,7 @@ impl Frame {
             ..
         } = *totals;
         let Some(stats) = stats else {
-            return Some(Measurement::Density(Box::new(distribution)));
+            return Some(Measurement::Density(Box::new(distribution?)));
         };
         let count = stats.count;
         if self.region.size != region.size {
@@ -759,7 +1143,24 @@ impl Frame {
             self.pixels = Vec::new();
             self.region = region;
         }
+        let stride = region.size.0.max(1);
+        let x = stats.peak_index % stride + region.origin.0;
+        let y = stats.peak_index / stride + region.origin.1;
+        let oriented = Region {
+            orientation: 1,
+            ..region
+        };
         Some(Measurement::Complete(Box::new(Snapshot {
+            peak_pixel: region.source_pixel(x, y),
+            peak_view: oriented.source_pixel(x, y),
+            highlights: stats.highlights,
+            percentiles: stats.levels.percentiles(stats.count, stats.peak),
+            waveform: if stats.metrics_only {
+                Arc::from([])
+            } else {
+                stats.levels.waveform(layers.light)
+            },
+            levels: Arc::new(stats.levels),
             mean: if count > 0 {
                 stats.sum / count as f64
             } else {
@@ -767,11 +1168,17 @@ impl Frame {
             },
             peak: stats.peak,
             count,
-            histogram: histogram_plot(&stats.channels, layers.light),
+            histogram: if stats.metrics_only {
+                Arc::from([])
+            } else {
+                histogram_plot(&stats.channels, layers.light)
+            },
             channels: Arc::new(stats.channels),
-            gamut: distribution.draw(layers),
+            gamut: distribution
+                .as_ref()
+                .map_or_else(|| Arc::from([]), |d| d.draw(layers)),
             layers,
-            distribution: Arc::new(distribution),
+            distribution: distribution.map(Arc::new),
             frame: Arc::new(self),
         })))
     }
@@ -782,16 +1189,37 @@ impl Snapshot {
         self.layers
     }
 
+    /// Source scope only. The selection uses oriented image coordinates.
+    pub fn source_area(&self) -> Option<[u32; 4]> {
+        let region = Region {
+            orientation: 1,
+            ..self.frame.region
+        };
+        if region.canvas == region.image {
+            return None;
+        }
+        let [x, y] = region.source_pixel(0, 0);
+        Some([x, y, x + region.canvas.0, y + region.canvas.1])
+    }
+
     pub fn white_nits(&self) -> f32 {
         self.frame.white * 80.
+    }
+
+    pub fn attach_gamut(&mut self, density: gamut::Distribution) {
+        self.gamut = density.draw(self.layers);
+        self.distribution = Some(Arc::new(density));
     }
 
     pub fn set_layers(&mut self, layers: gamut::Layers) {
         if layers.light != self.layers.light {
             self.histogram = histogram_plot(&self.channels, layers.light);
+            self.waveform = self.levels.waveform(layers.light);
         }
         if layers != self.layers {
-            self.gamut = self.distribution.draw(layers);
+            if let Some(d) = &self.distribution {
+                self.gamut = d.draw(layers);
+            }
             self.layers = layers;
         }
     }
@@ -1030,6 +1458,7 @@ mod tests {
             let layout = super::super::fit_rect(canvas, panel, image);
             let region = Region::visible(canvas, layout, image, orientation);
             let frame = Frame {
+                gpu: None,
                 pixels: vec![[0; 4]; (region.size.0 * region.size.1) as usize],
                 region,
                 white: 1.,
@@ -1217,6 +1646,7 @@ mod tests {
         finish(
             r,
             Pending {
+                gpu: None,
                 staging: Arc::new(staging),
                 region: Region::visible(r.size, [1., 1., 0., 0.], r.size, 1),
                 white: r.controls.display.white,
@@ -1321,7 +1751,168 @@ mod tests {
             .measure(Default::default(), || false)
             .unwrap();
         assert_eq!(snapshot.peak, 3200.);
+        assert_eq!(snapshot.peak_view, [1117, 823]);
+        assert_eq!(snapshot.peak_pixel, [1117, 823]);
+        assert_eq!(snapshot.highlights, [1; 4]);
         assert_eq!(snapshot.sample_at((965.5, 748.5), (1., 1.)), Some(expected));
+    }
+
+    #[test]
+    fn selected_rectangle_measures_only_the_clipped_original_pixels() {
+        let mut r = Renderer::new(48, 36).unwrap();
+        let mut data = vec![0x3c00; 9 * 6 * 4];
+        data[..3].fill(0x5100);
+        let end = (4 * 9 + 6) * 4;
+        data[end..end + 3].fill(0x4e40);
+        r.load(&Image {
+            width: 9,
+            height: 6,
+            has_alpha: false,
+            pixels: Pixels::Half(data, 0.),
+        })
+        .unwrap();
+        let selection = Some([3, 2, 7, 5]);
+        let run = |reduction| {
+            let req = r
+                .capture_area(3., None, true, reduction, None, selection)
+                .unwrap();
+            let Measurement::Complete(s) = finish(&r, req)
+                .advance_scope(None, Default::default(), false, false, || false)
+                .unwrap()
+            else {
+                panic!()
+            };
+            s
+        };
+        let cpu = run(Reduction::Cpu);
+        let gpu = run(Reduction::Histogram);
+        assert_eq!(cpu.count, 12);
+        assert_eq!(cpu.source_area(), selection);
+        assert_eq!(cpu.peak_pixel, [6, 4]);
+        assert_eq!(gpu.peak_pixel, [6, 4]);
+        assert_eq!(cpu.peak, 2000.);
+        assert!((gpu.mean - 240.).abs() < 0.001);
+        assert_eq!(cpu.percentiles, gpu.percentiles);
+        assert_eq!(cpu.highlights, [1; 4]);
+        assert!(cpu.waveform == gpu.waveform);
+        for invalid in [[3, 1, 3, 2], [0, 0, 10, 3], [3, 4, 2, 4]] {
+            assert!(
+                r.capture_area(1., None, true, Reduction::Cpu, None, Some(invalid))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn highlight_stripes_do_not_change_probes_or_statistics() {
+        use crate::renderer::tests::readback;
+        let mut r = Renderer::new(16, 1).unwrap();
+        r.controls.prefs.mode = crate::settings::Mode::Alternate;
+        r.controls.display.white = 1.;
+        r.load(&Image {
+            width: 16,
+            height: 1,
+            has_alpha: false,
+            pixels: Pixels::Half(vec![0x3c00; 64], 0.),
+        })
+        .unwrap();
+        r.highlight = Some(81.);
+        r.set_heatmap(true);
+        // The ordinary viewer also applies final display dithering. The
+        // overlay works on the clean pass used by the inspector.
+        let clean = readback(&r).unwrap();
+        assert_eq!(clean, vec![[0x3c00; 4]; 16]);
+        r.highlight = Some(80.);
+        let stripes = readback(&r).unwrap();
+        assert_ne!(stripes[0], clean[0]);
+        assert_eq!(stripes[8], [0, 0, 0, 0x3c00]);
+        let snapshot = finish(&r, r.capture(1., None).unwrap())
+            .measure(Default::default(), || false)
+            .unwrap();
+        assert_eq!(snapshot.mean, 80.);
+        assert_eq!(snapshot.peak, 80.);
+        assert_eq!(snapshot.sample(0.5, 0.5).unwrap().2, 80.);
+    }
+
+    #[test]
+    fn original_scope_ignores_pan_zoom_split_display_and_transparent_highlights() {
+        let mut r = Renderer::new(80, 60).unwrap();
+        let mut values = Vec::new();
+        for level in [0x3c00, 0x4200, 0x4500, 0x4a40, 0x4e40] {
+            // 80, 240, 400, 1000 and 2000 nits, including exact thresholds.
+            values.extend_from_slice(&[level, level, level, 0x3c00]);
+        }
+        values.extend_from_slice(&[0x5100, 0x5100, 0x5100, 0]); // Transparent 3200 nits.
+        r.load(&Image {
+            width: 6,
+            height: 1,
+            has_alpha: true,
+            pixels: Pixels::Half(values, 0.),
+        })
+        .unwrap();
+        for (zoom, white) in [(1., 1.), (5., 2.5)] {
+            r.controls.display.white = white;
+            r.controls.prefs.mode = crate::settings::Mode::Sdr;
+            r.set_pan((1.5, 0.));
+            r.split = Some(0.4);
+            let frame = finish(
+                &r,
+                r.capture_analyzed(zoom, None, true, Reduction::Histogram, None)
+                    .unwrap(),
+            );
+            let Measurement::Complete(s) = frame
+                .advance_scope(None, Default::default(), false, false, || false)
+                .unwrap()
+            else {
+                panic!("expected a full measurement");
+            };
+            assert_eq!(s.count, 6);
+            assert_eq!(s.peak_pixel, [4, 0]);
+            assert_eq!(s.highlights, [4, 3, 2, 1]);
+            assert!((s.peak - 2000.).abs() < 0.01);
+            assert!((s.mean - 620.).abs() < 0.01);
+            assert!(s.distribution.is_none() && s.gamut.is_empty());
+        }
+    }
+
+    #[test]
+    fn wide_source_ties_use_scanline_order_then_apply_orientation() {
+        let size = (20_003, 2);
+        let region = Region::visible(size, [1., 1., 0., 0.], size, 6);
+        let first = region.tile(0, 0).unwrap();
+        let second = region.tile(0, first.size.0).unwrap();
+        assert_eq!(first.size.0 + second.size.0, size.0);
+        assert_eq!(first.size.1, second.size.1);
+        let frame = |region: Region, index| {
+            let mut pixels = vec![[0x3c00; 4]; (region.size.0 * region.size.1) as usize];
+            pixels[index] = [0x5100, 0x5100, 0x5100, 0x3c00];
+            Frame {
+                gpu: None,
+                pixels,
+                region,
+                white: 1.,
+            }
+        };
+        let Measurement::More(part) = frame(first, first.size.0 as usize + 7)
+            .advance_scope(None, Default::default(), false, false, || false)
+            .unwrap()
+        else {
+            panic!("expected another tile");
+        };
+        assert!(part.scratch.is_empty());
+        assert!(part.scratch.capacity() >= (first.size.0 * first.size.1) as usize);
+        let Measurement::Complete(s) = frame(second, 27)
+            .advance_scope(Some(part), Default::default(), false, false, || false)
+            .unwrap()
+        else {
+            panic!("expected both tiles");
+        };
+        let x = first.size.0 + 27;
+        assert_eq!(s.count, size.0 * size.1);
+        assert_eq!(s.peak_view, [x, 0]);
+        assert_eq!(s.peak_pixel, [0, size.0 - 1 - x]);
+        assert_eq!(s.highlights, [2; 4]);
+        assert!(!s.has_samples());
     }
 
     #[test]
@@ -1366,6 +1957,8 @@ mod tests {
                             (full.count, full.mean, full.peak)
                         );
                         assert_eq!(s.channels, full.channels);
+                        assert_eq!(s.peak_pixel, [0, 256]);
+                        assert_eq!(s.highlights, [1; 4]);
                         assert!(s.histogram == full.histogram);
                         assert!(s.gamut == full.gamut);
                         assert!(!s.has_samples());
@@ -1582,6 +2175,7 @@ mod tests {
             [0x0800, 0x0800, 0x0800, 0x3c00],
         ];
         let frame = Frame {
+            gpu: None,
             pixels: palette
                 .into_iter()
                 .cycle()
@@ -1590,8 +2184,10 @@ mod tests {
             region: Region::visible(size, [1., 1., 0., 0.], size, 1),
             white: 2.,
         };
-        let mut serial = Accumulator::new(2., false);
-        serial.scan(&frame.pixels, &|| false).unwrap();
+        let mut serial = Accumulator::new(2., false, true);
+        serial
+            .scan(&frame.pixels, frame.region, 0, &|| false)
+            .unwrap();
         let stats = serial.stats.unwrap();
         let measured = frame.measure(Default::default(), || false).unwrap();
         assert_eq!(measured.count, stats.count);
@@ -1610,13 +2206,16 @@ mod tests {
             };
             redraw.set_layers(layers);
             assert_eq!(
-                redraw.distribution.counts(filter),
-                serial.distribution.counts(filter)
+                redraw.distribution.as_ref().unwrap().counts(filter),
+                serial.distribution.as_ref().unwrap().counts(filter)
             );
-            assert!(redraw.gamut == serial.distribution.draw(layers));
+            assert!(redraw.gamut == serial.distribution.as_ref().unwrap().draw(layers));
         }
         assert!(Arc::ptr_eq(&measured.frame, &redraw.frame));
-        assert!(Arc::ptr_eq(&measured.distribution, &redraw.distribution));
+        assert!(Arc::ptr_eq(
+            measured.distribution.as_ref().unwrap(),
+            redraw.distribution.as_ref().unwrap()
+        ));
         assert_ne!(measured.layers(), redraw.layers());
     }
 
@@ -1624,6 +2223,7 @@ mod tests {
     fn rgb_histogram_keeps_separate_channels_and_weighted_nits() {
         // scRGB primaries at the SDR white point, +1 EV and +2 EV.
         let frame = Frame {
+            gpu: None,
             pixels: vec![
                 [0x4000, 0, 0, 0x3c00],
                 [0, 0x4400, 0, 0x3c00],
@@ -1646,6 +2246,7 @@ mod tests {
     #[test]
     fn probe_and_histograms_only_include_image_pixels() {
         let frame = Frame {
+            gpu: None,
             pixels: vec![[0x4000; 4], [0; 4]],
             region: Region::visible((4, 1), [0.5, 1., 0.25, 0.], (2, 1), 1),
             white: 2.,
@@ -1663,7 +2264,7 @@ mod tests {
         });
         assert_ne!(before, result.histogram);
         assert!(result.histogram != empty_histogram(true));
-        assert_eq!(result.distribution.counts(0).physical, 1);
+        assert_eq!(result.distribution.as_ref().unwrap().counts(0).physical, 1);
         assert_eq!(result.mean, 80.);
         assert_eq!(result.peak, 160.);
         assert!(result.sample(0.0, 0.5).is_none());
@@ -1706,8 +2307,8 @@ mod tests {
         assert_eq!(with_split.peak, baseline.peak);
         assert_eq!(with_split.channels, baseline.channels);
         assert_eq!(
-            with_split.distribution.counts(0),
-            baseline.distribution.counts(0)
+            with_split.distribution.as_ref().unwrap().counts(0),
+            baseline.distribution.as_ref().unwrap().counts(0)
         );
         // Live pixel probe still samples SDR left of split and Adaptive HDR right of split.
         let left = probe(&r, 1., 2, 4).unwrap();
@@ -1719,6 +2320,7 @@ mod tests {
     #[test]
     fn non_finite_fp16_pixels_are_skipped_from_stats_histogram_and_gamut() {
         let frame = Frame {
+            gpu: None,
             pixels: vec![
                 [0x3c00, 0x3c00, 0x3c00, 0x3c00], // 80 nits
                 [0x7e00, 0x3c00, 0x3c00, 0x3c00], // NaN R
@@ -1736,8 +2338,8 @@ mod tests {
             assert_eq!(channel[0], 0);
             assert_eq!(channel.iter().sum::<u32>(), 1);
         }
-        assert_eq!(snap.distribution.counts(0).physical, 1);
-        assert_eq!(snap.distribution.counts(0).invalid, 0);
+        assert_eq!(snap.distribution.as_ref().unwrap().counts(0).physical, 1);
+        assert_eq!(snap.distribution.as_ref().unwrap().counts(0).invalid, 0);
     }
 
     #[test]

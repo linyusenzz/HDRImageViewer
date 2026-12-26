@@ -162,6 +162,69 @@ impl Viewer {
             ))
     }
 
+    pub(super) fn waveform_view(&self, snapshot: Option<&Snapshot>) -> View {
+        let rows = PERCENTILES
+            .into_iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let nits = snapshot
+                    .filter(|s| s.count > 0)
+                    .map_or_else(|| "—".into(), |s| format!("{:.2}", s.percentiles[i]));
+                View::from(
+                    caption(format!("{label}  {nits}"))
+                        .automation_id(["P90Text", "P95Text", "P99Text", "P999Text"][i])
+                        .opacity(1.)
+                        .grid_column((i % 2) as i32)
+                        .grid_row((i / 2) as i32),
+                )
+            })
+            .collect::<Vec<_>>();
+        let title = |label| {
+            TextBlock::new()
+                .text(label)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .text_wrapping(TextWrapping::Wrap)
+        };
+        let mut ticks = Vec::new();
+        for (y, value) in [(12., "4095"), (44., "255"), (76., "15"), (100., "0")] {
+            ticks.push(View::from(
+                caption(value)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Top)
+                    .margin(Thickness::new(0., y, 0., 0.)),
+            ));
+        }
+        StackPanel::new()
+            .spacing(8.)
+            .children((
+                title(tr!(AnalysisPercentiles)),
+                Grid::new()
+                    .automation_id("LuminancePercentiles")
+                    .columns([GridLength::STAR; 2])
+                    .rows([GridLength::Auto; 2])
+                    .column_spacing(6.)
+                    .row_spacing(4.)
+                    .children(rows),
+                caption(tr!(AnalysisPercentilePrecision)),
+                title(tr!(AnalysisWaveform)),
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::STAR])
+                    .column_spacing(6.)
+                    .height(118.)
+                    .children((
+                        Grid::new().children(ticks),
+                        plot_image(snapshot.map(|s| s.waveform.clone()))
+                            .automation_id("LuminanceWaveform")
+                            .automation_name(tr!(AnalysisWaveform))
+                            .stretch(Stretch::Fill)
+                            .height(112.)
+                            .grid_column(1),
+                    )),
+                caption(tr!(AnalysisWaveformHint)),
+            ))
+            .into()
+    }
+
     pub(super) fn histogram_about(&self) -> View {
         Button::new()
             .automation_id("AnalysisAboutValuesButton")
@@ -171,7 +234,11 @@ impl Viewer {
             .horizontal_alignment(HorizontalAlignment::Left)
             .flyout_with(Flyout::rich(
                 TextBlock::new()
-                    .text(tr!(AnalysisAboutValuesDescription_Text))
+                    .text(if self.tools.full {
+                        tr!(AnalysisSourceHelp)
+                    } else {
+                        tr!(AnalysisAboutValuesDescription_Text)
+                    })
                     .automation_id("AnalysisAboutValuesText")
                     .max_width(280.)
                     .text_wrapping(TextWrapping::Wrap),

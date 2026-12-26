@@ -5,12 +5,11 @@ use crate::{
     decode::{Image, Load, Pixels, Scratch, check_cancelled, pixel_count, plane_size},
     gain::Pair,
 };
-#[cfg(test)]
-use std::path::Path;
 use std::{
     ffi::c_void,
     fs::File,
     io::{BufReader, Read},
+    path::Path,
     ptr,
 };
 
@@ -409,6 +408,7 @@ fn refill(input: &mut impl Read, bytes: &mut Vec<u8>, keep: usize) -> Result<(),
 enum Request {
     Full,
     Preview(u32),
+    Embedded,
     Map,
 }
 
@@ -418,7 +418,11 @@ fn use_preview(info: &Info, request: Request) -> bool {
         && w.min(h) != 0
         && w <= info.width
         && h <= info.height
-        && matches!(request, Request::Preview(side) if w.max(h) >= side)
+        && match request {
+            Request::Preview(side) => w.max(h) >= side,
+            Request::Embedded => (240..=1024).contains(&w.max(h)),
+            _ => false,
+        }
         // Allow one pixel of rounding, but reject a differently cropped or
         // oriented preview. The strip derives its aspect from these dimensions.
         && (u64::from(w) * u64::from(info.height))
@@ -436,7 +440,8 @@ fn decode_stream(
     check_cancelled(cancelled)?;
     let api = Api::get()?;
     let map = matches!(request, Request::Map);
-    let preview = matches!(request, Request::Preview(_));
+    let preview = matches!(request, Request::Preview(_) | Request::Embedded);
+    let embedded = matches!(request, Request::Embedded);
     let mut info = Info::default();
     let mut color = Color::default();
     let mut format = Format {
@@ -499,6 +504,9 @@ fn decode_stream(
                 BASIC => {
                     check((api.JxlDecoderGetBasicInfo)(raw, &mut info))?;
                     pixel_count(info.width, info.height, 4)?;
+                    if embedded && !use_preview(&info, request) {
+                        return Err(tr!(MissingData).into());
+                    }
                 }
                 COLOR => {
                     if !map {
@@ -514,6 +522,9 @@ fn decode_stream(
                 }
                 status @ (NEED_OUTPUT | NEED_PREVIEW) if target.is_none() => {
                     check_cancelled(cancelled)?;
+                    if embedded && status != NEED_PREVIEW {
+                        return Err(tr!(MissingData).into());
+                    }
                     let (event, [width, height], get_size, set_output) = if status == NEED_PREVIEW {
                         (
                             PREVIEW,
@@ -604,6 +615,22 @@ fn decode_stream(
             container: info.container != 0,
         },
     )))
+}
+
+/// Limit both input and output. The foreground decoder handles all streams
+/// with an absent, mismatched, late or oversized embedded preview.
+pub(crate) fn opening_thumbnail(path: &Path, cancelled: &dyn Fn() -> bool) -> Option<Image> {
+    let input = File::open(path).ok()?.take(8 * 1024 * 1024);
+    let (image, _, _) = decode_stream(
+        input,
+        Request::Embedded,
+        &Scratch::default(),
+        None,
+        cancelled,
+    )
+    .ok()?
+    .ready()?;
+    Some(image)
 }
 
 #[cfg(test)]
@@ -934,6 +961,7 @@ mod tests {
             0xe3, 0x15, 0x24,
         ];
         for (request, side, expected) in [
+            (Request::Embedded, 256, [0, 0, 255, 255]),
             (Request::Preview(240), 256, [0, 0, 255, 255]),
             (Request::Preview(257), 512, [255, 0, 0, 255]),
             (Request::Full, 512, [255, 0, 0, 255]),
@@ -958,6 +986,16 @@ mod tests {
         let scratch = Scratch::default();
         let srgb = fallback_profile(&Info::default());
         let stream = encode_lossless_rgb8(&[13, 27, 51], Some(&srgb), None);
+        assert!(
+            decode_stream(
+                stream.as_slice(),
+                Request::Embedded,
+                &scratch,
+                None,
+                &|| false
+            )
+            .is_err()
+        );
         let mut padded = stream.clone();
         padded.resize(CHUNK * 3, 0);
         let mut file = Cursor::new(padded);

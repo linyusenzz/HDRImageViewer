@@ -53,7 +53,7 @@ pub(super) struct FileActions {
     crop_error: Option<String>,
     pub(super) modal_guard: std::rc::Rc<std::cell::Cell<bool>>,
     closing: Option<ComponentTimer>,
-    busy: bool,
+    pub(super) busy: bool,
     progress: Option<export::Progress>,
     readback: Option<Box<Readback>>,
     stream: Option<InMemoryRandomAccessStream>,
@@ -938,6 +938,8 @@ impl Viewer {
     }
 
     fn clear_deleted_image_state(&mut self) {
+        self.comparison = None;
+        self.locked_anchor = None;
         self.cancel_worker();
         if let Some(job) = self.neighbours.take() {
             job.cancel();
@@ -982,6 +984,7 @@ impl Viewer {
             .as_ref()
             .unwrap_or(&self.strip.album.paths);
         let (remaining, next) = remaining(paths, &key.path);
+        self.library.remove(&key.path);
         if self.active_explicit.is_some() {
             self.explicit = (!remaining.is_empty()).then(|| Arc::from(remaining));
             self.active_explicit = self.explicit.clone();

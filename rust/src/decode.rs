@@ -16,6 +16,7 @@ use windows::{
 };
 
 mod container;
+pub(crate) mod facts;
 pub use container::Container;
 
 #[path = "radiance.rs"]
@@ -118,7 +119,12 @@ impl Image {
             Pixels::ScRgb(_) => (16, true),
             Pixels::Encoded8(..) => (4, false),
             Pixels::Encoded16(..) | Pixels::Exr(_) | Pixels::Half(..) => (8, false),
-            Pixels::Heif(p) => (if p.bits == 8 { 4 } else { 8 }, false),
+            Pixels::Heif(p) => {
+                if let Some(yuv) = p.yuv() {
+                    return yuv.texture_bytes();
+                }
+                (if p.bits == 8 { 4 } else { 8 }, false)
+            }
         };
         plane_size(self.width, self.height, bpp, mips)
     }
@@ -355,7 +361,7 @@ fn read_image(
             let request = if max_side.is_some() {
                 crate::heif::Request::Filmstrip
             } else {
-                crate::heif::Request::Full(limit)
+                crate::heif::Request::Display(limit)
             };
             decode_heif_with_fallback(
                 origin,
@@ -503,6 +509,46 @@ fn wic_check(cancelled: &dyn Fn() -> bool) -> WinResult<()> {
         Err(windows::Win32::Foundation::E_ABORT.into())
     } else {
         Ok(())
+    }
+}
+
+/// Fast display-only stage for large JPEGs. Ask WIC to scale the decoder
+/// directly, before ICC conversion and orientation. Reject a misleading
+/// extension rather than accidentally starting a second full HEIF/PNG pass.
+pub(crate) fn opening_jpeg(path: &Path, cancelled: &dyn Fn() -> bool) -> WinResult<Option<Image>> {
+    wic_check(cancelled)?;
+    let worker = imaging()?;
+    let factory = &worker.factory;
+    // SAFETY: WIC interfaces are used and released on this imaging worker.
+    unsafe {
+        let decoder = factory.CreateDecoderFromFilename(
+            &HSTRING::from(path),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        if decoder.GetContainerFormat()? != GUID_ContainerFormatJpeg {
+            return Ok(None);
+        }
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        if u64::from(w) * u64::from(h) < 12_000_000 {
+            return Ok(None);
+        }
+        let (image, _) = copy_frame(
+            factory,
+            &frame,
+            false,
+            Output::Managed(embedded_profile(factory, &frame)),
+            transform(exif_orientation(&frame).unwrap_or(1)),
+            &Scratch::default(),
+            CopyOptions {
+                max_side: Some(1280),
+                cancelled,
+            },
+        )?;
+        Ok(Some(image))
     }
 }
 
@@ -1304,6 +1350,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_jpeg_checks_size_cancellation_and_scaled_pixels() -> Result<(), String> {
+        use crate::{
+            cache::Key,
+            files::actions::{Destination, save_new},
+            renderer::output::{Bitmap, ExportFormat},
+        };
+        let dir = std::env::temp_dir().join(format!("hdr-opening-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("source");
+        std::fs::write(&source, b"source").unwrap();
+        let key = Key::read(source.clone())?;
+        for (width, height) in [(64, 48), (4000, 3000)] {
+            let path = dir.join(format!("test-{width}.jpg"));
+            let image = Bitmap {
+                format: ExportFormat::Jpeg,
+                width,
+                height,
+                pixels: [20, 100, 210, 255].repeat((width * height) as usize),
+            };
+            save_new(
+                &key,
+                Destination {
+                    path: path.clone(),
+                    format: Some(image.format),
+                },
+                Some(image),
+                &|| false,
+            )?;
+            let _worker = wic_worker();
+            assert!(opening_jpeg(&path, &|| true).is_err());
+            let preview = opening_jpeg(&path, &|| false).unwrap();
+            if width == 64 {
+                assert!(preview.is_none());
+            } else {
+                let preview = preview.unwrap();
+                assert_eq!((preview.width, preview.height), (1280, 960));
+                let Pixels::Rgba8(rgba) = preview.pixels else {
+                    panic!("expected RGBA8")
+                };
+                assert_eq!(rgba.len(), 4 * 1280 * 960);
+                assert!(rgba[0] > 200 && rgba[2] < 30 && rgba[3] == 255);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn busy_imaging_worker_does_not_serialize_independent_decodes() {
         assert_eq!(on_imaging_worker(|| on_imaging_worker(|| 17)), 17);
     }
@@ -1556,9 +1652,10 @@ mod tests {
             };
             let reference = decode(None).ready().unwrap();
             let required = reference.texture_bytes();
+            assert!(matches!(&reference.pixels, Pixels::Heif(p) if p.yuv().is_some()));
             assert_eq!(
                 required,
-                plane_size(reference.width, reference.height, 8, false)
+                u64::from(reference.width) * u64::from(reference.height) * 3
             );
             drop(reference);
             assert_eq!(

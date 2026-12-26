@@ -1,5 +1,5 @@
-//! The active texture belongs to Renderer. Cached neighbours together may
-//! occupy up to 256 MiB of nominal pixel data, including mips and gain maps.
+//! The active texture belongs to Renderer. Neighbour admission counts
+//! nominal pixel data, including mips and gain maps, against a live budget.
 use crate::{
     decode::{self, Load},
     files,
@@ -98,7 +98,7 @@ fn read_stamp(path: &Path) -> Option<Stamp> {
     ))
 }
 
-struct Decoded {
+pub(crate) struct Decoded {
     image: Load<decode::Image>,
     origin: decode::Origin,
     kind: decode::Container,
@@ -248,7 +248,7 @@ impl Key {
         self.submit(device, decoded, None, false, cancelled)
     }
 
-    fn decode(
+    pub(crate) fn decode(
         &self,
         scratch: &decode::Scratch,
         budget: Option<u64>,
@@ -264,7 +264,7 @@ impl Key {
         })
     }
 
-    fn submit(
+    pub(crate) fn submit(
         &self,
         device: &Uploader,
         decoded: Decoded,
@@ -295,6 +295,11 @@ impl Key {
                 return Ok(Load::OverBudget(bytes));
             }
         }
+        // A network metadata read can outlive the request. Do not submit
+        // obsolete frames to D3D even if the file stamp still matches.
+        if cancelled() {
+            return Err(tr!(ChangedOrCancelled).into());
+        }
         let mut prepared = device.submit(image)?;
         prepared.set_origin(origin, kind);
         if fit_cache {
@@ -305,20 +310,24 @@ impl Key {
 
     // Called only by the loader. Do not rely on a network share, removable
     // drive or offline placeholder for on-demand recovery of source data.
-    fn on_fixed_disk(&self) -> bool {
+    pub(crate) fn on_fixed_disk(&self) -> bool {
+        self.local && Self::fixed_drive(&self.path)
+    }
+
+    pub(crate) fn fixed_drive(path: &Path) -> bool {
         use std::path::{Component, Prefix};
         use windows::{
             Win32::{Storage::FileSystem::GetDriveTypeW, System::WindowsProgramming::DRIVE_FIXED},
             core::HSTRING,
         };
-        let Some(Component::Prefix(prefix)) = self.path.components().next() else {
+        let Some(Component::Prefix(prefix)) = path.components().next() else {
             return false;
         };
         let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
             return false;
         };
         let root = HSTRING::from(format!("{}:\\", char::from(letter)));
-        unsafe { self.local && GetDriveTypeW(&root) == DRIVE_FIXED }
+        unsafe { GetDriveTypeW(&root) == DRIVE_FIXED }
     }
 
     pub fn restore(
@@ -341,24 +350,51 @@ impl Key {
     }
 }
 
-pub fn neighbours(album: &files::Album, direction: i32, loading: Loading) -> Vec<Key> {
+pub fn neighbours(
+    album: &files::Album,
+    direction: i32,
+    loading: Loading,
+    cancelled: impl Fn() -> bool,
+) -> Vec<Key> {
+    neighbour_range(album, direction, loading, 1, cancelled)
+}
+
+pub fn neighbour_range(
+    album: &files::Album,
+    direction: i32,
+    loading: Loading,
+    first: usize,
+    cancelled: impl Fn() -> bool,
+) -> Vec<Key> {
     if !loading.preload {
         return Vec::new();
     }
     // Pop nearest first, alternating sides with the travel direction first.
-    let sides: [isize; 2] = if direction < 0 { [1, -1] } else { [-1, 1] };
-    (1..=loading.radius.min(MAX_RADIUS))
-        .rev()
-        .flat_map(|distance| sides.map(|d| d * distance as isize))
+    let forward = if direction < 0 { -1 } else { 1 };
+    let mut offsets: Vec<isize> = (first as isize..=loading.radius.min(MAX_RADIUS) as isize)
+        .flat_map(|n| [n, -n])
+        .collect();
+    if direction.unsigned_abs() > 1 {
+        // Keep a one-step reversal fast, but while stepping continuously
+        // spend the remaining budget in the direction of travel first.
+        offsets.sort_by_key(|&n| n < -1);
+    }
+    let mut keys: Vec<_> = offsets
+        .into_iter()
+        .map(|n| n * forward)
         .filter_map(|offset| album.index.checked_add_signed(offset))
         .filter_map(|i| album.paths.get(i))
+        .take_while(|_| !cancelled())
         .filter_map(|p| Key::read(p.to_owned()).ok())
         .filter(|key| !loading.skip_cloud || key.local)
-        .collect()
+        .collect();
+    keys.reverse();
+    keys
 }
 
 #[derive(Default)]
 pub struct Cache {
+    budget: Option<u64>,
     textures: Vec<(Key, Texture)>,
     previous: Option<Key>,
     order: Vec<Key>,
@@ -377,13 +413,38 @@ impl Cache {
         pending
     }
 
+    pub fn used(&self) -> u64 {
+        self.textures
+            .iter()
+            .map(|(_, texture)| texture.cache_bytes())
+            .sum()
+    }
+
+    /// Estimate the prior view and the next two uploads, or up to four
+    /// ahead during continuous travel. Use real upload costs (including
+    /// mips and gain planes), not the compressed sizes of the files.
+    pub fn working_set(&self, source: u64, radius: usize, direction: i32) -> u64 {
+        let ahead = radius.min(if direction.unsigned_abs() > 1 { 4 } else { 2 });
+        let measured = self.sizes.iter().rev().take(4);
+        let count = measured.len() as u64;
+        let typical =
+            measured.fold(source, |sum, (_, size)| sum.saturating_add(*size)) / (count + 1);
+        source.saturating_add(typical.saturating_mul(ahead as u64))
+    }
+
+    fn budget(&self) -> u64 {
+        self.budget.unwrap_or(BUDGET)
+    }
+
     pub fn remaining(&self) -> u64 {
-        BUDGET.saturating_sub(
-            self.textures
-                .iter()
-                .map(|(_, texture)| texture.cache_bytes())
-                .sum::<u64>(),
-        )
+        self.budget().saturating_sub(self.used())
+    }
+
+    pub fn set_budget(&mut self, bytes: u64) {
+        self.budget = Some(bytes);
+        while self.used() > bytes {
+            self.evict_one();
+        }
     }
 
     // When jumping via the filmstrip, keep the previous view within the
@@ -429,7 +490,7 @@ impl Cache {
             keys.contains(k)
                 || (keep_last
                     && self.previous.as_ref() == Some(k)
-                    && texture.cache_bytes() <= BUDGET / 2)
+                    && texture.cache_bytes() <= self.budget.unwrap_or(BUDGET) / 2)
         });
         self.textures
             .sort_by_key(|(k, _)| keys.iter().position(|v| v == k).unwrap_or(keys.len()));
@@ -482,10 +543,21 @@ impl Cache {
         self.sizes.push((key.clone(), bytes));
     }
 
+    fn evict_one(&mut self) {
+        let victim = self
+            .textures
+            .iter()
+            .enumerate()
+            .min_by_key(|(index, (k, _))| (self.priority(k), *index))
+            .expect("eviction requires at least one cached neighbour")
+            .0;
+        self.textures.remove(victim);
+    }
+
     pub fn insert(&mut self, key: Key, texture: Texture) {
         self.remember_size(&key, texture.bytes);
         let bytes = texture.cache_bytes();
-        if bytes > BUDGET {
+        if bytes > self.budget() {
             return;
         }
         self.textures
@@ -493,16 +565,7 @@ impl Cache {
         while !self.textures.is_empty()
             && (self.textures.len() >= 2 * MAX_RADIUS || bytes > self.remaining())
         {
-            let Some(victim) = self
-                .textures
-                .iter()
-                .enumerate()
-                .min_by_key(|(index, (k, _))| (self.priority(k), *index))
-                .map(|(index, _)| index)
-            else {
-                break;
-            };
-            self.textures.remove(victim);
+            self.evict_one();
         }
         self.textures.push((key, texture));
     }
@@ -598,7 +661,7 @@ mod tests {
             index: 2,
         };
         let order = |direction, loading| {
-            neighbours(&album, direction, loading)
+            neighbours(&album, direction, loading, || false)
                 .into_iter()
                 .rev()
                 .map(|k| k.path)
@@ -608,6 +671,27 @@ mod tests {
             order(1, Loading::default()),
             [3, 1, 4, 0, 5, 6].map(|i| paths[i].clone())
         );
+        assert_eq!(
+            order(2, Loading::default()),
+            [3, 1, 4, 5, 6, 0].map(|i| paths[i].clone())
+        );
+        // Publishing the first two neighbours early must keep the complete
+        // queue identical, including the reversal slot on a fast sequence.
+        for dir in [-2, -1, 1, 2] {
+            let loading = Loading::default();
+            let mut staged = neighbour_range(&album, dir, loading, 2, || false);
+            staged.extend(neighbours(
+                &album,
+                dir,
+                Loading {
+                    radius: 1,
+                    ..loading
+                },
+                || false,
+            ));
+            assert_eq!(staged, neighbours(&album, dir, loading, || false));
+        }
+        assert!(neighbours(&album, 1, Loading::default(), || true).is_empty());
         assert_eq!(
             order(
                 -1,
@@ -783,6 +867,24 @@ mod tests {
     }
 
     #[test]
+    fn working_set_follows_measured_upload_sizes_direction_and_radius() {
+        let mut cache = Cache::default();
+        let mut key = Key::read(std::env::current_exe().unwrap()).unwrap();
+        let mib = 1024 * 1024;
+        assert_eq!(cache.working_set(100 * mib, 5, 1), 300 * mib);
+        cache.remember_size(&key, 200 * mib);
+        assert_eq!(cache.working_set(100 * mib, 5, 1), 400 * mib);
+        assert_eq!(cache.working_set(100 * mib, 5, -2), 700 * mib);
+        assert_eq!(cache.working_set(100 * mib, 1, 2), 250 * mib);
+        key.length += 1;
+        cache.remember_size(&key, 80 * mib);
+        assert_eq!(cache.working_set(100 * mib, 5, 2), 460 * mib);
+        cache.plan(&mut Vec::new(), None);
+        assert_eq!(cache.working_set(100 * mib, 5, 2), 500 * mib);
+        assert_eq!(cache.working_set(u64::MAX, 5, 2), u64::MAX);
+    }
+
+    #[test]
     fn stepping_forward_under_tight_budget_retains_next_image_over_farther_neighbours() {
         let renderer = Renderer::new(2, 2).unwrap();
         let sized = |bytes: u64| {
@@ -828,6 +930,14 @@ mod tests {
             !cache.contains(&key(3)),
             "farther neighbour must be evicted first"
         );
+        cache.set_budget(90 * mib);
+        assert_eq!(cache.used(), 90 * mib);
+        cache.set_budget(0);
+        assert!(cache.textures.is_empty());
+        assert_eq!(cache.remaining(), 0);
+        cache.set_budget(480 * mib);
+        cache.insert(key(4), sized(366 * mib));
+        assert_eq!(cache.remaining(), 114 * mib);
     }
 
     #[test]
@@ -876,6 +986,15 @@ mod tests {
         assert!(first.submit(&uploader, || false).is_ok());
         let cancelled = LaunchImage::begin(Some(&path)).take().unwrap();
         assert!(cancelled.submit(&uploader, || true).is_err());
+        // The second poll follows the last file stamp check. Simulate a
+        // new navigation while the underlying filesystem was responding.
+        let stale = LaunchImage::begin(Some(&path)).take().unwrap();
+        let (key, decoded) = stale.job.join().unwrap().unwrap();
+        let checked = std::cell::Cell::new(false);
+        assert!(matches!(
+            key.submit(&uploader, decoded, None, true, || checked.replace(true)),
+            Err(error) if error == tr!(ChangedOrCancelled)
+        ));
         let pending = LaunchImage::begin(Some(&path)).take().unwrap();
         let (key, decoded) = pending.job.join().unwrap().unwrap();
         std::fs::write(&path, b"changed").unwrap();

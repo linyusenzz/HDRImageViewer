@@ -5,7 +5,7 @@
 // light so changing display headroom doesn't require another reduction.
 float4 WideLinearSample(int2 texel)
 {
-    return LinearStorage(SanitizeFinite4(PrimaryTexture.Load(int3(texel, 0))));
+    return LinearStorage(ReadSourceTexel(texel));
 }
 
 // Express the source footprint in integer units of 1/dst to give both

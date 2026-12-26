@@ -185,6 +185,7 @@ impl Viewer {
         }
         self.page = page;
         if page != Page::Settings {
+            self.key_editor = Default::default();
             self.settings_switches = Switches::default();
             self.reset_restart_action();
         }
@@ -595,6 +596,7 @@ impl Viewer {
                     ),
                 ],
             ));
+            groups.push(self.key_settings(ctx));
             groups.push(section(
                 tr!(SettingsDisplayExpander_Header),
                 vec![

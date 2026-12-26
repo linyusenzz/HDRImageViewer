@@ -41,14 +41,14 @@ impl Preview {
             // Never open a cloud-only stream, even on a Shell cache miss.
             return cached(path).ok();
         }
+        if skip_cloud && !crate::files::can_read_background(path) {
+            return None;
+        }
         let result = decode::preview_checked(path, cancelled);
         if cancelled() {
             return None;
         }
-        result
-            .and_then(|image| Self::from_image(&image))
-            .ok()
-            .or_else(|| cached(path).ok())
+        result.and_then(|image| Self::from_image(&image)).ok()
     }
 
     fn size(w: u32, h: u32) -> (u32, u32) {
@@ -62,6 +62,11 @@ impl Preview {
     }
 
     pub(super) fn from_image(image: &Image) -> Result<Self, String> {
+        if let Pixels::Heif(p) = &image.pixels
+            && let Some(yuv) = p.yuv()
+        {
+            return Ok(Self::from_yuv(yuv, super::yuv::encoding(p)));
+        }
         // Gain-map thumbnails show the SDR rendition. Use the same oriented
         // base as the viewer rather than rendering the auxiliary map.
         let (image, meta) = match &image.pixels {
@@ -74,14 +79,41 @@ impl Preview {
             meta,
             true,
             associated_alpha,
+            Self::size(image.width, image.height),
         ))
+    }
+
+    pub(super) fn from_yuv(yuv: &crate::heif::Yuv, encoding: Encoding) -> Self {
+        let p = &yuv.channels()[0];
+        let lut = samples::CodeSampling::Filmstrip
+            .codes(encoding)
+            .expect("10-bit PQ or HLG");
+        let Encoding::Unorm { transfer, .. } = encoding else {
+            unreachable!()
+        };
+        Self::raster_hdr::<true>(
+            (p.width, p.height),
+            Self::size(p.width, p.height),
+            |x, y| {
+                let [r, g, b] = yuv.rgb(x, y).map(|v| lut[v as usize]);
+                [r, g, b, 1.]
+            },
+            |rgb| hdr_scene_linear(rgb, transfer, 2., 1.),
+            203. / 80.,
+        )
     }
 
     pub(super) fn from_plane(
         plane: super::PixelPlane<'_>,
         meta: Option<crate::gain::Metadata>,
     ) -> Self {
-        Self::render_with_alpha(plane, meta, true, plane.associated_alpha)
+        Self::render_with_alpha(
+            plane,
+            meta,
+            true,
+            plane.associated_alpha,
+            Self::size(plane.width, plane.height),
+        )
     }
 
     #[cfg(test)]
@@ -90,7 +122,13 @@ impl Preview {
         meta: Option<crate::gain::Metadata>,
         use_codes: bool,
     ) -> Self {
-        Self::render_with_alpha(plane, meta, use_codes, plane.associated_alpha)
+        Self::render_with_alpha(
+            plane,
+            meta,
+            use_codes,
+            plane.associated_alpha,
+            Self::size(plane.width, plane.height),
+        )
     }
 
     fn render_with_alpha(
@@ -98,10 +136,11 @@ impl Preview {
         meta: Option<crate::gain::Metadata>,
         use_codes: bool,
         associated_alpha: bool,
+        target: (u32, u32),
     ) -> Self {
         let (encoding, data) = (plane.encoding, plane.data());
         let narrow = encoding.narrow_scale();
-        let (width, height) = (plane.width, plane.height);
+        let source = (plane.width, plane.height);
         let (transfer, gamut, white) = match encoding {
             Encoding::Half { gamut, white } => (5., gamut, white),
             Encoding::ScRgb => (4., 0., 1.),
@@ -143,15 +182,15 @@ impl Preview {
                 }
             };
             return match (transfer, gamut) {
-                (0., 0.) => Self::raster::<true>(width, height, read, |rgb| rgb.map(byte)),
+                (0., 0.) => Self::raster::<true>(source, target, read, |rgb| rgb.map(byte)),
                 (0., 1.) => {
-                    let (w, h) = Self::size(width, height);
+                    let (w, h) = target;
                     // Avoid initializing a 4,084-value table for a tiny image.
                     if w * h * 3 < SrgbRow::COUNT * 4 {
-                        return Self::raster::<true>(width, height, read, color);
+                        return Self::raster::<true>(source, target, read, color);
                     }
                     let rows = SrgbRow::table();
-                    Self::raster::<true>(width, height, read, |rgb| {
+                    Self::raster::<true>(source, target, read, |rgb| {
                         let linear = rgb.map(|v| SrgbRow::decode(rows, v));
                         output_rgb(linear, 1., to_byte)
                     })
@@ -159,11 +198,11 @@ impl Preview {
                 (1., _) | (_, 3. | 4.) => {
                     let curve = SdrCurve::select(transfer, gamut);
                     let lut = curve.table();
-                    Self::raster::<true>(width, height, read, |rgb| {
+                    Self::raster::<true>(source, target, read, |rgb| {
                         output_rgb(rgb.map(|v| curve.lookup(lut, v)), gamut, to_byte)
                     })
                 }
-                _ => Self::raster::<true>(width, height, read, color),
+                _ => Self::raster::<true>(source, target, read, color),
             };
         }
         if use_codes
@@ -190,22 +229,22 @@ impl Preview {
             // the same matrix, HLG system gamma and 2-pass soft-knee curve.
             return match (transfer, gamut) {
                 (2., 2.) => Self::raster_hdr::<true>(
-                    width,
-                    height,
+                    source,
+                    target,
                     read,
                     |rgb| hdr_scene_linear(rgb, 2., 2., 1.),
                     white_scale,
                 ),
                 (3., 2.) => Self::raster_hdr::<true>(
-                    width,
-                    height,
+                    source,
+                    target,
                     read,
                     |rgb| hdr_scene_linear(rgb, 3., 2., 1.),
                     white_scale,
                 ),
                 _ => Self::raster_hdr::<true>(
-                    width,
-                    height,
+                    source,
+                    target,
                     read,
                     |rgb| hdr_scene_linear(rgb, transfer, gamut, white),
                     white_scale,
@@ -315,33 +354,32 @@ impl Preview {
             )
         {
             Self::raster_hdr::<true>(
-                width,
-                height,
+                source,
+                target,
                 decode_tap,
                 |rgb| hdr_scene_linear(rgb, transfer, gamut, white),
                 white_scale,
             )
         } else if hdr {
             Self::raster_hdr::<false>(
-                width,
-                height,
+                source,
+                target,
                 decode_tap,
                 |rgb| hdr_scene_linear(rgb, transfer, gamut, white),
                 white_scale,
             )
         } else {
-            Self::raster::<false>(width, height, decode_tap, color)
+            Self::raster::<false>(source, target, decode_tap, color)
         }
     }
 
     fn raster_hdr<const CODE_TABLE: bool>(
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        (w, h): (u32, u32),
         read: impl Fn(usize, usize) -> [f32; 4],
         to_scene_bt709: impl Fn([f32; 3]) -> [f32; 3],
         white_scale: f32,
     ) -> Self {
-        let (w, h) = Self::size(width, height);
         let taps = if width > w * 2 || height > h * 2 {
             2
         } else {
@@ -427,12 +465,11 @@ impl Preview {
     }
 
     fn raster<const CODE_TABLE: bool>(
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        (w, h): (u32, u32),
         read: impl Fn(usize, usize) -> [f32; 4],
         color: impl Fn([f32; 3]) -> [u8; 3],
     ) -> Self {
-        let (w, h) = Self::size(width, height);
         let mut bmp = header(w, h);
         // Integrate four sub-pixel locations for large frames. WIC's
         // independently loaded previews already pass through a box filter.
@@ -679,7 +716,58 @@ pub(super) fn header(w: u32, h: u32) -> Vec<u8> {
     bmp
 }
 
-fn cached(path: &Path) -> WinResult<Preview> {
+pub(crate) fn cached(path: &Path) -> WinResult<Preview> {
+    shell_bitmap(path, WIDTH)
+}
+
+pub(crate) fn opening(path: &Path, cancelled: &dyn Fn() -> bool) -> Option<Preview> {
+    if cancelled() {
+        return None;
+    }
+    if let Ok(preview) = shell_bitmap(path, 1024) {
+        return Some(preview);
+    }
+    if cancelled() || !crate::files::can_read_background(path) {
+        return None;
+    }
+    let image = match decode::Container::from_extension(path) {
+        decode::Container::Jpeg => decode::opening_jpeg(path, cancelled).ok()??,
+        decode::Container::Heif | decode::Container::Avif => {
+            crate::heif::opening_thumbnail(path, cancelled)?
+        }
+        decode::Container::Jxl => crate::jxl::opening_thumbnail(path, cancelled)?,
+        _ => return None,
+    };
+    if cancelled() {
+        return None;
+    }
+    let Pixels::Rgba8(mut rgba) = image.pixels else {
+        // Embedded previews are already small. Preserve their detail and
+        // use exactly the same colour handling as the filmstrip.
+        if image.width.max(image.height) > 1024 {
+            return None;
+        }
+        let plane = Uploader::plane_data(&image, false).ok()?;
+        return Some(Preview::render_with_alpha(
+            plane,
+            None,
+            true,
+            plane.associated_alpha,
+            (image.width, image.height),
+        ));
+    };
+    let mut bmp = header(image.width, image.height);
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    bmp.extend_from_slice(&rgba);
+    Some(Preview {
+        bmp: bmp.into(),
+        aspect: image.width as f64 / image.height as f64,
+    })
+}
+
+fn shell_bitmap(path: &Path, side: u32) -> WinResult<Preview> {
     // Only consult the Windows thumbnail cache. Keep ISharedBitmap alive
     // until WIC finishes copying its borrowed HBITMAP.
     let worker = decode::imaging()?;
@@ -690,7 +778,7 @@ fn cached(path: &Path) -> WinResult<Preview> {
         let mut shared = None;
         cache.GetThumbnail(
             &item,
-            WIDTH,
+            side,
             WTS_INCACHEONLY | WTS_SCALETOREQUESTEDSIZE,
             Some(&mut shared),
             None,
@@ -712,7 +800,11 @@ fn cached(path: &Path) -> WinResult<Preview> {
         if w == 0 || h == 0 || w.max(h) > 1024 {
             return Err(E_INVALIDARG.into());
         }
-        let (sw, sh) = Preview::size(w, h);
+        let (sw, sh) = if side > WIDTH {
+            (w, h)
+        } else {
+            Preview::size(w, h)
+        };
         let scaler = factory.CreateBitmapScaler()?;
         scaler.Initialize(&bitmap, sw, sh, WICBitmapInterpolationModeFant)?;
         let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &scaler)?;
@@ -746,8 +838,15 @@ mod tests {
         ] {
             let image = decode::load(&root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
             let actual = Preview::from_image(&image).unwrap();
+            // The float reference must read the independently converted
+            // interleaved plane even when the viewer chose native YUV.
+            let reference;
             let (base, meta) = match &image.pixels {
                 Pixels::Gain(pair) => (&pair.base, Some(pair.meta)),
+                Pixels::Heif(p) if p.yuv().is_some() => {
+                    reference = crate::heif::decode(&root.join(path)).unwrap();
+                    (&reference, None)
+                }
                 _ => (&image, None),
             };
             let plane = Uploader::plane_data(base, false).unwrap();

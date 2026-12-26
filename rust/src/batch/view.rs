@@ -18,6 +18,50 @@ fn heading(text: &'static str) -> TextBlock {
 }
 
 impl Batch {
+    fn toolbar(&self, ctx: &ViewContext<Self>) -> Grid {
+        let tab = |id: &'static str, label: &'static str, analysis: bool| {
+            Button::new()
+                .automation_id(id)
+                .automation_name(label)
+                .style(if self.queue.analyzing == analysis {
+                    ButtonStyle::Accent
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .is_enabled(!self.busy())
+                .content(label)
+                .on_click(ctx.callback(move |()| Message::Mode(analysis)))
+        };
+        Grid::new()
+            .grid_row(1)
+            .margin(Thickness::new(24., 8., 24., 8.))
+            .column_spacing(12.)
+            .columns([GridLength::Auto, GridLength::STAR])
+            .children((
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.)
+                    .children((
+                        tab("BatchExportMode", tr!(BatchExportTitle), false),
+                        tab("BatchAnalysisMode", tr!(BatchAnalysis), true),
+                    )),
+                CheckBox::new()
+                    .grid_column(1)
+                    .automation_id("BatchLocalOnly")
+                    .automation_name(tr!(BatchLocalOnly))
+                    .is_checked(self.local_only)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .is_enabled(!self.busy())
+                    .content(
+                        TextBlock::new()
+                            .text(tr!(BatchLocalOnly))
+                            .text_wrapping(TextWrapping::Wrap),
+                    )
+                    .on_is_checked_changed(ctx.callback(Message::LocalOnly))
+                    .tooltip(tr!(BatchOnlineWarning)),
+            ))
+    }
+
     fn light(&self) -> bool {
         self.theme == WindowTheme::Light
             || self.theme == WindowTheme::System && self.scheme == ColorScheme::Light
@@ -66,6 +110,10 @@ impl Batch {
                     )
                     .on_click(ctx.callback(|()| Message::Add))
                     .tooltip(tr!(BatchExportAddToolTip)),
+                icon("\u{e8b7}", "AddFolderButton", tr!(BatchAddFolder))
+                    .is_enabled(!self.busy())
+                    .on_click(ctx.callback(|()| Message::AddFolder))
+                    .tooltip(tr!(BatchAddFolder)),
                 icon("\u{e74d}", "RemoveButton", tr!(BatchExportRemoveToolTip))
                     .is_enabled(!self.busy() && !self.selected.is_empty())
                     .on_click(ctx.callback(|()| Message::Remove))
@@ -79,21 +127,94 @@ impl Batch {
             .columns([GridLength::STAR, GridLength::Auto])
             .children((
                 StackPanel::new().spacing(4.).children((
-                    heading(tr!(BatchExportPendingImages_Text)),
+                    heading(if self.queue.analyzing {
+                        tr!(AnalysisSourceScope)
+                    } else {
+                        tr!(BatchExportPendingImages_Text)
+                    })
+                    .text_trimming(TextTrimming::CharacterEllipsis),
                     caption(hint).automation_id("FileCountText"),
                 )),
                 actions,
             ))
     }
 
-    fn row(&self, index: usize, ctx: &ViewContext<Self>) -> View {
-        let item = &self.queue.items[index];
-        let name = item
-            .source
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let selected = self.selected.contains(&index);
+    fn analysis_cells(&self, index: Option<usize>) -> Grid {
+        let item = index.map(|i| &self.queue.items[i]);
+        let file = if let Some(item) = item {
+            let name = item
+                .source
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let detail = if item.state == queue::State::Failed {
+                format!("{} · {}", item.state.label(), item.detail)
+            } else {
+                item.detail.clone()
+            };
+            StackPanel::new()
+                .vertical_alignment(VerticalAlignment::Center)
+                .spacing(4.)
+                .children((
+                    strong(name).text_trimming(TextTrimming::CharacterEllipsis),
+                    TextBlock::new()
+                        .text(detail)
+                        .font_size(12.)
+                        .opacity(0.72)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                ))
+        } else {
+            StackPanel::new().children((caption(tr!(BatchSourceFile)),))
+        };
+        let values = match item {
+            None => [
+                format!("{} (nits)", tr!(BatchMean)),
+                format!("{} (nits)", tr!(BatchPeak)),
+                "P99 (nits)".into(),
+                "≥ 1000 nits".into(),
+            ],
+            Some(row) => row.measurement.map_or_else(
+                || std::array::from_fn(|_| "—".to_owned()),
+                |m| {
+                    let share = if m.highlights > 0 && m.percent() < 0.01 {
+                        "< 0.01%".into()
+                    } else {
+                        format!("{:.2}%", m.percent())
+                    };
+                    [
+                        format!("{:.2}", m.mean),
+                        format!("{:.2}", m.peak),
+                        format!("{:.2}", m.p99),
+                        share,
+                    ]
+                },
+            ),
+        };
+        let cell = |i: usize| {
+            TextBlock::new()
+                .grid_column((i + 1) as i32)
+                .text(&values[i])
+                .font_size(if item.is_none() { 12. } else { 14. })
+                .opacity(if item.is_none() { 0.72 } else { 1. })
+                .vertical_alignment(VerticalAlignment::Center)
+                .text_alignment(TextAlignment::Right)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .width(98.)
+                .tooltip(&values[i])
+        };
+        Grid::new()
+            .columns([
+                GridLength::STAR,
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::Auto,
+            ])
+            .margin(Thickness::xy(12., 0.))
+            .children((file, cell(0), cell(1), cell(2), cell(3)))
+    }
+
+    fn export_cells(&self, item: &queue::Item, name: &str) -> Grid {
         let label = item.state.label();
         let detail = if item.state == queue::State::Completed {
             std::path::Path::new(&item.detail)
@@ -115,7 +236,7 @@ impl Batch {
                 Color::argb(255, 255, 145, 150)
             });
         }
-        let grid = Grid::new()
+        Grid::new()
             .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
             .margin(Thickness::xy(9., 0.))
             .children((
@@ -136,7 +257,7 @@ impl Batch {
                     .spacing(4.)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
-                        strong(&name).text_trimming(TextTrimming::CharacterEllipsis),
+                        strong(name).text_trimming(TextTrimming::CharacterEllipsis),
                         TextBlock::new()
                             .text(detail)
                             .font_size(12.)
@@ -144,7 +265,31 @@ impl Batch {
                             .text_trimming(TextTrimming::CharacterEllipsis),
                     )),
                 state,
-            ));
+            ))
+    }
+
+    fn row(&self, index: usize, ctx: &ViewContext<Self>) -> View {
+        let item = &self.queue.items[index];
+        let name = item
+            .source
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let selected = self.selected.contains(&index);
+        let mut label = item.state.label().to_owned();
+        if self.queue.analyzing
+            && let Some(m) = item.measurement
+        {
+            label += &format!(
+                " · {} {:.2} nits · {} {:.2} nits · P99 {:.2} nits · ≥ 1000 nits {:.4}%",
+                tr!(BatchMean),
+                m.mean,
+                tr!(BatchPeak),
+                m.peak,
+                m.p99,
+                m.percent()
+            );
+        }
         Button::new()
             .style(ButtonStyle::Subtle)
             .height(ROW)
@@ -168,7 +313,11 @@ impl Batch {
                     } else {
                         self.ink(0).into()
                     })
-                    .content(grid),
+                    .content(if self.queue.analyzing {
+                        self.analysis_cells(Some(index))
+                    } else {
+                        self.export_cells(item, &name)
+                    }),
             )
             .on_click(ctx.callback(move |()| {
                 // Read the modifiers on the event thread before queueing the selection.
@@ -371,14 +520,25 @@ impl Batch {
     fn footer(&self, ctx: &ViewContext<Self>) -> Border {
         let total = self.queue.items.len();
         let counts = &self.queue.counts;
+        let analyze = self.queue.analyzing;
         let summary = if self.scan.is_some() {
-            tr!(Adding).into()
+            format!(
+                "{} · {}",
+                tr!(Adding),
+                self.scan_totals.summary(self.scan_added)
+            )
+        } else if self.saving {
+            tr!(AnalysisReportWorking).into()
         } else if let Some(error) = &self.notice {
             error.clone()
         } else if total == 0 {
             tr!(BatchExportReady).into()
         } else {
-            let mut progress = tr!(BatchExportProgressFormat, counts.completed, total);
+            let mut progress = if analyze {
+                tr!(BatchAnalyzed, counts.completed, total)
+            } else {
+                tr!(BatchExportProgressFormat, counts.completed, total)
+            };
             if counts.failed > 0 {
                 progress += &tr!(BatchExportFailedSuffix, counts.failed);
             }
@@ -389,8 +549,23 @@ impl Batch {
         };
         let mut buttons = Vec::<View>::new();
         let mut rows = Vec::<View>::new();
-        if let Some(run) = &self.run {
-            let canceling = run.cancel.load(Ordering::Acquire);
+        if self.scan_totals.skipped(self.scan_added) > 0 && self.run.is_none() {
+            let reasons = self.scan_totals.reasons(self.scan_added);
+            rows.push(
+                caption(&reasons)
+                    .automation_id("BatchScanSkipped")
+                    .tooltip(format!(
+                        "{}\n{}",
+                        self.scan_totals.summary(self.scan_added),
+                        tr!(BatchOnlineWarning)
+                    )),
+            );
+        }
+        if self.busy() {
+            let canceling = self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.cancel.load(Ordering::Acquire));
             buttons.push(
                 Button::new()
                     .automation_id("CancelButton")
@@ -406,7 +581,14 @@ impl Batch {
             rows.push(
                 ProgressBar::new()
                     .automation_id("QueueProgress")
-                    .automation_name(tr!(ExportProgress))
+                    .automation_name(if self.scan.is_some() {
+                        tr!(Adding)
+                    } else if analyze {
+                        tr!(BatchAnalysis)
+                    } else {
+                        tr!(ExportProgress)
+                    })
+                    .is_indeterminate(self.scan.is_some() || self.saving)
                     .minimum(0.)
                     .maximum(total.max(1) as f64)
                     .value(counts.finished() as f64)
@@ -414,24 +596,58 @@ impl Batch {
             );
         } else {
             rows.push(Border::new().height(0.).into());
+            if analyze {
+                for (id, label, kind) in [
+                    ("SaveBatchCsv", "CSV", report::Kind::Csv),
+                    ("SaveBatchHtml", "HTML", report::Kind::Html),
+                ] {
+                    let name = tr!(BatchSaveAs, label);
+                    buttons.push(
+                        Button::new()
+                            .automation_id(id)
+                            .automation_name(&name)
+                            .content(
+                                StackPanel::new()
+                                    .orientation(Orientation::Horizontal)
+                                    .spacing(6.)
+                                    .children((
+                                        FontIcon::new().glyph("\u{e74e}").font_size(12.),
+                                        TextBlock::new().text(label),
+                                    )),
+                            )
+                            .is_enabled(counts.completed > 0)
+                            .on_click(ctx.callback(move |()| Message::Save(kind)))
+                            .tooltip(name),
+                    );
+                }
+            }
             if counts.retryable() {
                 buttons.push(
                     Button::new()
                         .automation_id("RetryButton")
                         .content(tr!(BatchExportRetry_Content))
-                        .is_enabled(!self.busy() && self.directory.is_some())
+                        .is_enabled(analyze || self.directory.is_some())
                         .on_click(ctx.callback(|()| Message::Retry))
                         .into(),
                 );
             }
+            let repeat = analyze && total > 0 && !counts.retryable() && counts.pending == 0;
             buttons.push(
                 Button::new()
                     .style(ButtonStyle::Accent)
                     .automation_id("StartButton")
                     .min_width(112.)
-                    .content(tr!(BatchExportStart_Content))
+                    .content(if repeat {
+                        tr!(BatchReanalyze)
+                    } else if analyze {
+                        tr!(BatchAnalyze)
+                    } else {
+                        tr!(BatchExportStart_Content)
+                    })
                     .on_click(ctx.callback(|()| Message::Start))
-                    .is_enabled(!self.busy() && self.directory.is_some() && counts.pending > 0)
+                    .is_enabled(
+                        (analyze || self.directory.is_some()) && (counts.pending > 0 || repeat),
+                    )
                     .into(),
             );
         }
@@ -455,7 +671,7 @@ impl Batch {
                 .into(),
         );
         Border::new()
-            .grid_row(2)
+            .grid_row(3)
             .padding(Thickness::xy(24., 16.))
             .border_thickness(Thickness::new(0., 1., 0., 0.))
             .border_brush(self.ink(28))
@@ -465,19 +681,34 @@ impl Batch {
     pub(super) fn window(&self, ctx: &mut ViewContext<Self>) -> View {
         ctx.window_visuals(self.visuals.clone().theme(self.theme));
         ctx.on_color_scheme(ctx.callback(Message::Scheme));
-        ctx.window_title(tr!(BatchExportTitle));
+        ctx.window_title(tr!(BatchWorkspace));
+        let mut head = vec![View::from(self.queue_header(ctx))];
+        if self.queue.analyzing {
+            head.push(caption(tr!(BatchPercentile)).into());
+            head.push(
+                self.analysis_cells(None)
+                    .automation_id("BatchAnalysisHeaders")
+                    .into(),
+            );
+        }
         let list = Grid::new()
-            .margin(24.)
+            .margin(Thickness::new(24., 12., 24., 12.))
             .rows([GridLength::Auto, GridLength::STAR])
             .children((
-                self.queue_header(ctx)
-                    .margin(Thickness::new(0., 0., 0., 20.)),
+                StackPanel::new()
+                    .spacing(8.)
+                    .children(head)
+                    .margin(Thickness::new(0., 0., 0., 12.)),
                 self.list(ctx),
             ));
+        let mut columns = vec![View::from(list)];
+        if !self.queue.analyzing {
+            columns.push(self.settings(ctx).into());
+        }
         let content = Grid::new()
-            .grid_row(1)
+            .grid_row(2)
             .columns([GridLength::STAR, GridLength::Auto])
-            .children((list, self.settings(ctx)));
+            .children(columns);
         let mut body = Border::new().background(self.ink(0));
         if !self.busy() {
             body = body
@@ -495,11 +726,17 @@ impl Batch {
         }
         body.content(
             Grid::new()
-                .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                .rows([
+                    GridLength::Auto,
+                    GridLength::Auto,
+                    GridLength::STAR,
+                    GridLength::Auto,
+                ])
                 .children((
                     TitleBar::new()
-                        .title(tr!(BatchExportTitle))
+                        .title(tr!(BatchWorkspace))
                         .automation_id("BatchTitleBar"),
+                    self.toolbar(ctx),
                     content,
                     self.footer(ctx),
                 )),

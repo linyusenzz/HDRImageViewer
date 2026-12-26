@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.5.0 - 2026-12-26
+
+- **Compare two photos.** Press **C** to pin the left photo and browse on the right. Pan and zoom both together, drag the wipe divider, compare EXIF data or inspect luminance differences. Save, export and delete apply to the right photo.
+- **Organize a folder.** Press **1–5** to rate photos, mark favorites and rejects, then sort or filter by rating, flags, HDR, SDR or gain maps. Reopen a folder to resume browsing. Ratings and flags stay on this PC and leave the original files untouched.
+- **Analyze the original image.** Measure the full-resolution image or a selected region, locate the brightest pixel and check highlight percentages. Use adjustable zebra stripes on the preview and export an offline HTML report with the histogram, waveform and chromaticity plot.
+- **Compare luminance across a batch.** Open **Batch export and analysis → Luminance analysis** to compare mean, peak, estimated P99 and the share of pixels at or above 1,000 nits. Save results as CSV or HTML. Folder scans skip cloud-only files by default.
+- **Browse and customize.** Press **L** to keep the same zoom and position across photos or **Ctrl+Enter** to hide controls when the pointer rests. Customize shortcuts in Settings. The filmstrip reuses recent thumbnails, and large images may show a temporary SDR preview while loading.
+
+**Portable installation:** Extract `HdrImageViewer-2.0.5-win-x64-portable.zip` to a new folder and run `HdrImageViewer.exe`. Requires Windows 11 24H2 or later and Windows App Runtime 2.x (x64, 2.6.4 or later).
+
 ## 2.0.4.0 - 2026-12-25
 
 - **F11** now uses Windows' native fullscreen mode so the taskbar no longer covers the image and the canvas fills the display without a one-pixel gap at the top.

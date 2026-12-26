@@ -49,7 +49,7 @@ impl Prepared {
 }
 
 impl Texture {
-    pub(super) fn cached_frame(&self) -> bool {
+    pub(crate) fn cached_frame(&self) -> bool {
         matches!(self.fit, State::Cached(_))
     }
 
@@ -148,7 +148,7 @@ impl Renderer {
     }
 
     pub fn cache_fit(&self, texture: &mut Texture) -> bool {
-        if !texture.can_cache_fit() || !self.fit_saves_memory(texture) {
+        if self.pair.is_some() || !texture.can_cache_fit() || !self.fit_saves_memory(texture) {
             return false;
         }
         let layout = self.layout(texture, 1.);
@@ -158,6 +158,7 @@ impl Renderer {
         };
         texture.strips = None;
         texture.samples = None;
+        texture.chroma = None;
         texture.view = view;
         texture.fit = State::Cached(Box::new(frame));
         true

@@ -1,16 +1,20 @@
 mod actions;
 mod analysis;
 mod chrome;
+mod compare;
 mod crop;
 mod filmstrip;
 mod fit;
 mod gesture;
 use gesture::Contact;
 mod inspector;
+mod library;
 mod live;
+mod loading;
 mod navigation;
 mod pages;
 mod panels;
+mod shortcuts;
 use pages::Page;
 mod zoom;
 use crate::{
@@ -68,6 +72,9 @@ impl FocusKind {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Action {
+    Library,
+    Rate(u8),
+    Clean,
     Page(Page),
     Open,
     PlayMotion,
@@ -79,6 +86,8 @@ pub enum Action {
     Zoom(i32),
     Scale(Zoom),
     GainMode,
+    ComparePhotos,
+    LockView,
     Inspector,
     CloseInspector,
     Analysis,
@@ -94,6 +103,8 @@ pub enum Action {
 }
 
 pub enum Message {
+    Library(library::Update),
+    KeyEdit(shortcuts::Edit),
     Shortcut(Action, Arc<AtomicBool>),
     ZoomSliderStep(i32),
     ZoomSlider(f32),
@@ -121,6 +132,9 @@ pub enum Message {
     ExifExpanded(bool),
     DetailExpanded(&'static str, bool),
     Exif(Key, String),
+    CompareExif(bool),
+    Pair(compare::Update),
+    ReferenceExif(Key, String),
     Wheel(wheel::WheelEvent),
     Display(Option<Display>),
     Surface(SwapChainPanelEvent),
@@ -130,8 +144,11 @@ pub enum Message {
     DropFiles(Vec<PathBuf>),
     DropReady(Vec<PathBuf>),
     Located(Result<Option<Key>, String>, Vec<PathBuf>),
-    Neighbours((files::Album, Vec<Key>)),
+    Album(files::Album, u64, bool),
+    Neighbours(Vec<Key>, Option<PathBuf>, loading::Scan),
+    BeginDecode(Key),
     Strip(filmstrip::Update),
+    Opening(loading::Update),
     Tools(analysis::Update),
     ShowArrows,
     HideArrows,
@@ -141,7 +158,7 @@ pub enum Message {
     ReleasePrefetch,
     ReleaseScratch,
     Restored(u64, Key, Result<Box<Prepared>, String>),
-    ResumePreload(Key),
+    ResumePreload(Key, Option<Vec<Key>>, Option<PathBuf>),
     First(Result<(Key, Box<Prepared>), String>),
     Ready(Key, Result<Load<Box<Prepared>>, String>),
     Drag(Contact),
@@ -156,8 +173,14 @@ enum SurfaceBinding {
 
 #[derive(Default)]
 pub struct Viewer {
+    library: library::Library,
+    clean_view: bool,
     pending_key: ShortcutScope,
+    key_editor: shortcuts::Editor,
     live: live::Live,
+    comparison: Option<compare::Comparison>,
+    lock_view: bool,
+    locked_anchor: Option<(f32, f32)>,
     batch: crate::batch::Handle,
     renderer: Option<Renderer>,
     panel: ElementRef<SwapChainPanel>,
@@ -178,8 +201,13 @@ pub struct Viewer {
     current: Option<Key>,
     cache: Cache,
     direction: i32,
+    last_step: Option<std::time::Instant>,
     queue: Vec<Key>,
     neighbours: Option<ComponentTask>,
+    checking_neighbours: bool,
+    pace: loading::Pace,
+    scrub_since: Option<std::time::Instant>,
+    decode_delay: Option<ComponentTimer>,
     catalog: files::Catalog,
     strip: filmstrip::Strip,
     explicit: Option<Arc<[PathBuf]>>,
@@ -215,6 +243,10 @@ pub struct Viewer {
     settle_jump: Option<ComponentTimer>,
     predecode: Option<cache::Predecode>,
     first_worker: Option<(PathBuf, ComponentTask)>,
+    // Each decoder holds one reference until its last native call returns.
+    // Cancellation stops message delivery, not necessarily native work.
+    decoders: Arc<()>,
+    locator: Option<ComponentTask>,
     worker: Option<(Key, ComponentTask)>,
     requested: Option<Key>,
     controls: Controls,
@@ -244,6 +276,7 @@ pub struct Viewer {
     file_actions: actions::FileActions,
     error: Option<String>,
     loading: bool,
+    opening: loading::Opening,
     opening_at_launch: bool,
     pending: Option<PathBuf>,
     steps: i32,
@@ -282,7 +315,12 @@ const MAX_RESTART_ACTION_ATTEMPTS: u8 = 2;
 const MAX_RENDER_STATUS_STYLE_ATTEMPTS: u8 = 2;
 
 #[derive(Clone, Default)]
-struct ShortcutScope(Rc<Cell<Option<Arc<AtomicBool>>>>);
+struct ShortcutScope(Rc<Cell<Option<PendingKey>>>);
+
+struct PendingKey {
+    action: Action,
+    allowed: Arc<AtomicBool>,
+}
 
 impl PartialEq for ShortcutScope {
     fn eq(&self, other: &Self) -> bool {
@@ -294,11 +332,11 @@ impl ShortcutScope {
     fn wrap(&self, kind: FocusKind, control: impl Into<View>) -> Border {
         let pending = self.0.clone();
         Border::new()
-            .on_preview_key_down(RoutedCallback::new(move |key| {
-                if let Some(allowed) = pending.take()
-                    && shortcut(key).is_some_and(|a| !kind.allows(a, true))
+            .on_preview_key_down(RoutedCallback::new(move |_| {
+                if let Some(decision) = pending.take()
+                    && !kind.allows(decision.action, true)
                 {
-                    allowed.store(false, Ordering::Relaxed);
+                    decision.allowed.store(false, Ordering::Relaxed);
                 }
                 false // let the focused control handle its own editing keys
             }))
@@ -375,15 +413,25 @@ impl Viewer {
         if let Some(value) = self.moves.split.take() {
             self.handle(Message::Tools(analysis::Update::Position(value)), ctx)?;
         }
+        if let Some(value) = self.moves.pair_divider.take() {
+            self.update_pair(ctx, compare::Update::Divider(value))?;
+        }
         Ok(())
     }
 
     fn draw_inner(&mut self, mark_analysis_dirty: bool) -> Result<(), String> {
+        self.invalidate_pair_probe();
         let zoom = self.zoom();
         if let Some(renderer) = &mut self.renderer {
+            renderer.set_compare_scale(match self.magnification {
+                Zoom::Fit => crate::renderer::CompareScale::Fit,
+                Zoom::Fill => crate::renderer::CompareScale::Fill,
+                _ => crate::renderer::CompareScale::Pixels,
+            });
             renderer.controls = self.controls;
             renderer.cropping = self.crop.is_some();
             renderer.set_heatmap(self.tools.heatmap && self.crop.is_none());
+            renderer.highlight = self.tools.highlight();
             renderer.split = if self.crop.is_none() {
                 self.tools.split
             } else {
@@ -397,14 +445,17 @@ impl Viewer {
             }
             self.last_draw = Some(std::time::Instant::now());
             if mark_analysis_dirty {
-                self.tools.dirty = true;
+                self.tools.view_changed();
             }
         }
         Ok(())
     }
 
     fn draw(&mut self) -> Result<(), String> {
-        self.draw_inner(true)
+        match self.draw_inner(true) {
+            Err(_) if self.can_fallback_from_difference() => self.fallback_from_difference(),
+            result => result,
+        }
     }
 
     pub(super) fn draw_preserving_analysis(&mut self) -> Result<(), String> {
@@ -413,6 +464,10 @@ impl Viewer {
 
     fn reset_for_device_lost(&mut self) -> (Option<SurfaceBinding>, Option<PathBuf>) {
         self.cancel_worker();
+        self.comparison = None;
+        if let Some(job) = self.locator.take() {
+            job.cancel();
+        }
         if let Some(job) = self.neighbours.take() {
             job.cancel();
         }
@@ -421,6 +476,8 @@ impl Viewer {
         self.strip.stop();
         self.queue.clear();
         self.settle_jump = None;
+        self.decode_delay = None;
+        self.checking_neighbours = false;
         self.idle = None;
         self.zoom_motion = None;
         self.crop = None;
@@ -733,6 +790,9 @@ impl Viewer {
         rebuild: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Option<PathBuf> {
         let path = paths.first().cloned()?;
+        // Preserve the source album until the new selection has actually
+        // opened. On a decode error the active filtered list is restored.
+        self.library.stop();
         // An explicit open can target the current image again.
         // Reload it and reset zoom even when its file key matches.
         self.reload = true;
@@ -768,6 +828,8 @@ impl Viewer {
             self.apply_open_files(paths, has_renderer, |viewer| viewer.rebuild_renderer(ctx))
         {
             self.start(ctx, path, 0);
+        } else if self.loading && self.pending.is_some() {
+            self.interrupt_decode(ctx);
         }
     }
 
@@ -780,7 +842,11 @@ impl Viewer {
     }
 
     fn start(&mut self, ctx: &ComponentContext<Self>, path: PathBuf, steps: i32) {
+        self.library.stop();
         self.loading = true;
+        self.opening.clear();
+        self.decode_delay = None;
+        self.checking_neighbours = false;
         self.settle_jump = None;
         self.strip.stop();
         self.error = None;
@@ -788,7 +854,23 @@ impl Viewer {
         if let Some(job) = self.neighbours.take() {
             job.cancel();
         }
-        self.direction = if steps < 0 { -1 } else { 1 };
+        let now = self.frame_now();
+        self.pace = loading::Pace::for_step(
+            steps,
+            self.last_step
+                .map(|last| now.saturating_duration_since(last)),
+        );
+        if self.pace != loading::Pace::Scrub {
+            self.scrub_since = None;
+        }
+        self.direction = preload_direction(
+            self.direction,
+            steps,
+            self.last_step.is_some_and(|last| {
+                now.saturating_duration_since(last) < std::time::Duration::from_millis(650)
+            }),
+        );
+        self.last_step = (steps != 0).then_some(now);
         self.failed_file = None;
         if steps != 0 {
             self.opening_file = None;
@@ -801,15 +883,18 @@ impl Viewer {
             && let Some(renderer) = self.renderer.as_ref()
         {
             let device = renderer.uploader();
+            let active = self.decoders.clone();
             let worker = ctx.spawn_background(move |cancel| {
+                let _active = active;
                 Message::First(first.submit(&device, move || cancel.is_cancelled()))
             });
             self.first_worker = Some((path, worker));
+            self.opening.schedule(ctx, self.pace);
             return;
         }
         let catalog = self.catalog.clone();
         let explicit = self.explicit.clone();
-        ctx.spawn_background(move |cancel| {
+        self.locator = Some(ctx.spawn_background(move |cancel| {
             let mut skipped = Vec::new();
             let key = Key::locate(
                 &catalog,
@@ -820,7 +905,7 @@ impl Viewer {
                 &mut skipped,
             );
             Message::Located(key, skipped)
-        });
+        }));
     }
 
     fn cancel_worker(&mut self) {
@@ -861,7 +946,9 @@ impl Viewer {
             return Ok(());
         }
         let target = key.clone();
+        let active = self.decoders.clone();
         let task = ctx.spawn_background(move |cancel| {
+            let _active = active;
             use crate::decode::Container;
             let kind = Container::from_extension(&target.path);
             let prepare = move || {
@@ -885,11 +972,13 @@ impl Viewer {
         if self.page == Page::Image
             && !self.loading
             && self.worker.is_none()
-            && self.settle_jump.is_none()
             && self.controls.prefs.loading.preload
         {
             while let Some(key) = self.queue.pop() {
-                if !self.cache.contains(&key) && self.cache.fits(&key, &self.queue) {
+                if !self.is_reference_key(&key)
+                    && !self.cache.contains(&key)
+                    && self.cache.fits(&key, &self.queue)
+                {
                     return Some(key);
                 }
             }
@@ -920,13 +1009,53 @@ impl Viewer {
     fn load_strip(&mut self, ctx: &ComponentContext<Self>) {
         if self.page == Page::Image
             && !self.loading
-            && self.neighbours.is_none()
-            && self.settle_jump.is_none()
-            && self.worker.is_none()
+            && (self.neighbours.is_none() || self.checking_neighbours)
             && self.strip_visible()
         {
-            self.strip.load(ctx, self.controls.prefs.loading.skip_cloud);
+            self.strip.load(
+                ctx,
+                self.controls.prefs.loading.skip_cloud,
+                &self.queue,
+                self.worker.as_ref().map(|(key, _)| key),
+                self.settle_jump.is_some() || self.checking_neighbours,
+            );
         }
+    }
+
+    // Don't wait for obsolete texture uploads on a burst. Once two native
+    // decoders overlap, coalesce further requests until one returns. Location
+    // is deliberately allowed to finish so steps use the resolved target.
+    fn interrupt_decode(&mut self, ctx: &ComponentContext<Self>) {
+        if !self.loading || (self.steps == 0 && self.pending.is_none()) || self.binding.is_none() {
+            return;
+        }
+        // Absolute destinations do not need the previous metadata lookup.
+        // Relative steps still need its result as their starting point.
+        if self.pending.is_some()
+            && let Some(job) = self.locator.take()
+        {
+            job.cancel();
+            self.redirect(ctx, None);
+            return;
+        }
+        if self.decode_delay.take().is_some() {
+            let key = self.requested.take();
+            self.redirect(ctx, key.as_ref().map(|k| &k.path));
+            return;
+        }
+        if Arc::strong_count(&self.decoders) > 2 {
+            return;
+        }
+        let path = if let Some(key) = self.requested.take() {
+            self.cancel_worker();
+            key.path
+        } else if let Some((path, job)) = self.first_worker.take() {
+            job.cancel();
+            path
+        } else {
+            return;
+        };
+        self.redirect(ctx, Some(&path));
     }
 
     // Input bursts advance from the last resolved target, including requests
@@ -946,6 +1075,40 @@ impl Viewer {
         }
     }
 
+    fn present_target(&mut self, ctx: &ComponentContext<Self>, key: Key) -> Result<(), String> {
+        self.restore.cancel();
+        _ = self.stop_live();
+        let cached = self.cache.take(&key);
+        let cached = if !self.reload && self.is_reference_key(&key) {
+            self.renderer
+                .as_mut()
+                .and_then(Renderer::take_reference)
+                .or(cached)
+        } else {
+            cached
+        };
+        if self.reload {
+            self.cancel_worker();
+        }
+        if let Some(texture) =
+            cached.filter(|t| !(self.reload || self.comparing() && t.cached_frame()))
+        {
+            if self
+                .worker
+                .as_ref()
+                .is_some_and(|(active, _)| !self.ahead_of_hit(&key, active))
+            {
+                self.cancel_worker();
+            }
+            self.show(ctx, key, texture)?;
+        } else {
+            self.requested = Some(key.clone());
+            self.upload(ctx, key, false)?;
+            self.opening.schedule(ctx, self.pace);
+        }
+        Ok(())
+    }
+
     fn show(
         &mut self,
         ctx: &ComponentContext<Self>,
@@ -953,7 +1116,9 @@ impl Viewer {
         texture: Texture,
     ) -> Result<(), String> {
         self.loading = false;
-        self.opening_file = None;
+        if self.opening_file.take().is_some() {
+            self.library.reset();
+        }
         self.live.reset();
         self.moves.split.take();
         self.moves.crop.take();
@@ -976,12 +1141,22 @@ impl Viewer {
             format!("{:.1} KB", key.length as f64 / 1024.)
         };
         let (width, height) = texture.dimensions();
+        self.library.remember(ctx, &key, &texture);
+        if let Some(preview) = &texture.thumbnail {
+            self.strip.remember(&key, preview);
+        }
         self.status = format!("{} · {width} × {height} · {size}", self.format);
+        let anchor = self.switch_anchor();
+        let shared_reference = !self.reload && self.is_reference_key(&key);
         let renderer = self
             .renderer
             .as_mut()
             .ok_or(tr!(ExceptionImageDisplayAreaNotReady))?;
-        let last = renderer.select(texture);
+        let last = if shared_reference {
+            renderer.select_shared_reference(texture)
+        } else {
+            renderer.select(texture)
+        };
         if let Some(crop) = &mut self.crop {
             crop.change_source((width, height));
         }
@@ -989,9 +1164,13 @@ impl Viewer {
         let compact = self.can_cache_current();
         let old = self.current.replace(key);
         self.validate_crop_mode();
-        self.tools.clear_probe();
+        self.tools.new_image();
         self.zoom_motion = None;
-        self.magnification = Zoom::Fit;
+        if let Some(anchor) = anchor {
+            self.restore_view_anchor(anchor);
+        } else {
+            self.magnification = Zoom::Fit;
+        }
         self.contacts = Default::default();
         _ = self.canvas.request_focus();
         self.draw()?;
@@ -1037,7 +1216,9 @@ impl Viewer {
     }
 
     fn schedule_neighbours(&mut self, ctx: &ComponentContext<Self>, path: PathBuf) {
-        let direction = self.direction;
+        self.checking_neighbours = false;
+        self.settle_jump = None;
+        self.queue.clear();
         let loading = self.controls.prefs.loading;
         let explicit = self.explicit.clone();
         if let Some(previous) = self.neighbours.take() {
@@ -1045,12 +1226,20 @@ impl Viewer {
         }
         let catalog = self.catalog.clone();
         let force = std::mem::take(&mut self.reload);
+        let budget = self
+            .renderer
+            .as_ref()
+            .filter(|_| loading.preload)
+            .map(|r| r.budget_query(&self.cache, loading.radius, self.direction));
+        let current = self.current.clone();
         self.neighbours = Some(ctx.spawn_background(move |cancel| {
             let album = catalog
                 .album(&path, &explicit, force, || cancel.is_cancelled())
                 .unwrap_or_default();
-            let keys = cache::neighbours(&album, direction, loading);
-            Message::Neighbours((album, keys))
+            let budget = budget.map_or(0, |query| query());
+            let fixed =
+                budget > 0 && !cancel.is_cancelled() && current.is_some_and(|k| k.on_fixed_disk());
+            Message::Album(album, budget, fixed)
         }));
         self.active_explicit = self.explicit.clone();
     }
@@ -1098,6 +1287,17 @@ impl Viewer {
     }
 
     fn handle(&mut self, message: Message, ctx: &ComponentContext<Self>) -> Result<(), String> {
+        if self.peeking()
+            && matches!(
+                message,
+                Message::Action(_)
+                    | Message::Selected(_)
+                    | Message::DropFiles(_)
+                    | Message::Strip(filmstrip::Update::Jump(_))
+            )
+        {
+            self.update_pair(ctx, compare::Update::Peek(false))?;
+        }
         if matches!(message, Message::Crop(crop::Update::End))
             && let Some(point) = self.moves.crop.take()
         {
@@ -1115,6 +1315,7 @@ impl Viewer {
             message,
             Message::DropFiles(_)
                 | Message::Selected(_)
+                | Message::Library(library::Update::Open | library::Update::Apply)
                 | Message::Action(
                     Action::Open | Action::Step(_) | Action::Reload | Action::Page(_)
                 )
@@ -1146,6 +1347,31 @@ impl Viewer {
         {
             return Ok(());
         }
+        // Analysis, motion and crop tools all depend on one full-width
+        // source projection. Return to B before entering those workspaces.
+        if matches!(
+            message,
+            Message::Action(
+                Action::ComparePhotos
+                    | Action::Analysis
+                    | Action::Inspector
+                    | Action::Crop
+                    | Action::PlayMotion
+                    | Action::Page(_)
+            )
+        ) {
+            self.library.open = false;
+            self.clean_view = false;
+        }
+        if self.comparing()
+            && matches!(
+                message,
+                Message::Action(Action::Analysis | Action::Tab(1..) | Action::Crop)
+            )
+            && self.page == Page::Image
+        {
+            self.exit_comparison()?;
+        }
         match message {
             Message::RequestFrame => {}
             Message::Frame => {
@@ -1160,6 +1386,33 @@ impl Viewer {
                 }
             }
             Message::SettingsError(error) => return Err(error),
+            Message::Library(event) => self.library_event(ctx, event)?,
+            Message::Action(Action::Rate(n)) => {
+                self.library_event(ctx, library::Update::Rating(n))?
+            }
+            Message::Action(Action::Library)
+                if self.crop.is_none() && !self.chrome.fullscreen() =>
+            {
+                self.library.open = !self.library.open;
+                _ = self.canvas.request_focus();
+            }
+            Message::Action(Action::Library) => {}
+            Message::Action(Action::Clean) if self.current.is_some() && self.crop.is_none() => {
+                self.library.open = false;
+                if self.comparing() {
+                    self.exit_comparison()?;
+                }
+                self.stop_live()?;
+                if self.tools.heatmap || self.tools.split.is_some() {
+                    self.update_analysis(ctx, analysis::Update::ResetAssist)?;
+                }
+                let leave = self.clean_view && self.chrome.target_fullscreen();
+                self.clean_view = !leave;
+                self.request_fullscreen(ctx, !leave)?;
+                self.navigation.show(ctx);
+            }
+            Message::Action(Action::Clean) => {}
+            Message::KeyEdit(edit) => self.edit_key(edit, ctx)?,
             Message::ZoomSlider(_) | Message::ZoomSliderStep(_)
                 if self.page != Page::Image || self.file_actions.modal() => {}
             Message::ZoomSlider(value) => {
@@ -1213,6 +1466,9 @@ impl Viewer {
                         .overflow
                         .as_ref()
                         .is_some_and(|menu| menu.close_if_open()) => {}
+            Message::Action(Action::Escape) if self.library.open => {
+                self.library_event(ctx, library::Update::Close)?;
+            }
             // Escape closes crop tools first. A second press leaves fullscreen.
             Message::Action(Action::Crop | Action::Escape)
                 if self.page == Page::Image && self.crop.is_some() =>
@@ -1224,6 +1480,7 @@ impl Viewer {
             }
             Message::Action(
                 a @ (Action::Crop
+                | Action::ComparePhotos
                 | Action::PlayMotion
                 | Action::File(
                     actions::Command::Copy
@@ -1310,6 +1567,11 @@ impl Viewer {
             }
             Message::Action(_) | Message::Drag(_) | Message::Wheel(..) | Message::Selected(_)
                 if self.page != Page::Image => {}
+            Message::Pair(update) => self.update_pair(ctx, update)?,
+            Message::Action(Action::ComparePhotos) => self.toggle_comparison(ctx)?,
+            Message::Action(Action::LockView) => self.toggle_view_lock(ctx),
+            Message::CompareExif(enabled) => self.set_comparison_exif(ctx, enabled),
+            Message::ReferenceExif(key, text) => self.reference_exif(key, text),
             Message::File(update) => self.update_file(ctx, update)?,
             Message::Action(Action::File(command)) => self.command(ctx, command)?,
             Message::Tools(update) => self.update_analysis(ctx, update)?,
@@ -1348,6 +1610,7 @@ impl Viewer {
             }
             Message::Wheel(event) => {
                 if self.file_actions.modal()
+                    || (self.library.open && self.library.hover.get())
                     || self.overflow.as_ref().is_some_and(|menu| menu.is_open())
                 {
                     return Ok(());
@@ -1376,7 +1639,10 @@ impl Viewer {
                 if self.current.is_none() {
                     return Ok(());
                 }
-                match gesture::classify_wheel(event, self.controls.prefs.pinch, self.zoom() > 1.) {
+                if self.comparison_exif_open() && point.1 < self.comparison_panel_height() + 80. {
+                    return Ok(());
+                }
+                match gesture::classify_wheel(event, self.controls.prefs.pinch, self.can_pan()) {
                     gesture::TouchpadAction::Ignore => {}
                     gesture::TouchpadAction::Pinch(delta) => {
                         self.navigation.show(ctx);
@@ -1384,7 +1650,7 @@ impl Viewer {
                     }
                     gesture::TouchpadAction::Pan(dx, dy) => {
                         self.navigation.show(ctx);
-                        self.pan_touchpad(dx, dy)?;
+                        self.pan_touchpad(dx, dy, point.0)?;
                     }
                     gesture::TouchpadAction::RightWheelZoom(delta) => {
                         self.navigation.show(ctx);
@@ -1538,7 +1804,12 @@ impl Viewer {
                     self.draw()?;
                 }
             }
-            Message::Action(Action::PlayMotion) => self.toggle_live(ctx)?,
+            Message::Action(Action::PlayMotion) => {
+                if self.comparing() && self.live.clip.is_some() {
+                    self.exit_comparison()?;
+                }
+                self.toggle_live(ctx)?
+            }
             Message::Action(Action::Escape) if self.live.active() && !self.chrome.fullscreen() => {
                 self.stop_live()?
             }
@@ -1554,6 +1825,9 @@ impl Viewer {
                     _ = self.canvas.request_focus();
                 }
             }
+            Message::Action(Action::Escape) if self.comparing() && !self.file_actions.modal() => {
+                self.exit_comparison()?;
+            }
             Message::Action(Action::Batch) => self.batch.open(ctx)?,
             Message::Action(Action::Open) => {
                 self.stop_live()?;
@@ -1565,7 +1839,16 @@ impl Viewer {
             }
             Message::Selected(result) => self.open_files(ctx, files::selection(result?)),
             Message::DropFiles(paths) => {
+                self.library.stop();
                 self.drop_task = Some(ctx.spawn_background(move |cancel| {
+                    if let [dir] = paths.as_slice()
+                        && dir.is_dir()
+                    {
+                        return Message::Library(library::Update::Folder(library::folder_start(
+                            dir,
+                            || cancel.is_cancelled(),
+                        )));
+                    }
                     Message::DropReady(files::dropped(paths, || cancel.is_cancelled()))
                 }));
             }
@@ -1604,11 +1887,20 @@ impl Viewer {
             Message::Action(Action::Step(direction)) => {
                 if self.loading {
                     self.steps = queued_step(self.steps, direction);
+                    self.interrupt_decode(ctx);
                 } else if let Some(path) = self.current.as_ref() {
                     self.start(ctx, path.path.clone(), direction);
                 }
             }
+            Message::BeginDecode(key) => {
+                if self.requested.as_ref() == Some(&key) && self.decode_delay.take().is_some() {
+                    self.scrub_since = None;
+                    self.requested = None;
+                    self.present_target(ctx, key)?;
+                }
+            }
             Message::Located(result, skipped) => {
+                self.locator = None;
                 if self.redirect(
                     ctx,
                     result
@@ -1654,18 +1946,15 @@ impl Viewer {
                     }
                     return Ok(());
                 }
-                self.restore.cancel();
-                _ = self.stop_live();
-                let cached = self.cache.take(&key);
-                if self.reload {
+                if self.defer_miss(&key, self.frame_now()) {
                     self.cancel_worker();
-                }
-                if let Some(texture) = cached.filter(|_| !self.reload) {
-                    self.cancel_worker();
-                    self.show(ctx, key, texture)?;
-                } else {
                     self.requested = Some(key.clone());
-                    self.upload(ctx, key, false)?;
+                    self.decode_delay = Some(ctx.set_timeout(
+                        std::time::Duration::from_millis(20),
+                        Message::BeginDecode(key),
+                    ));
+                } else {
+                    self.present_target(ctx, key)?;
                 }
             }
             Message::ChromeHover(v) => {
@@ -1683,6 +1972,7 @@ impl Viewer {
             Message::ShowArrows => self.navigation.show(ctx),
             Message::HideArrows => self.navigation.expire(ctx),
             Message::ArrowFocus(keyboard) => self.navigation.focus(ctx, keyboard),
+            Message::Opening(update) => self.update_opening(ctx, update),
             Message::Strip(update) => {
                 match update {
                     filmstrip::Update::Recenter => {
@@ -1704,17 +1994,22 @@ impl Viewer {
                         self.steps = 0;
                         if self.loading {
                             self.pending = Some(path);
+                            self.interrupt_decode(ctx);
                         } else {
                             self.start(ctx, path, 0);
                         }
                     }
-                    filmstrip::Update::Metrics(metrics) => self.strip.moved(metrics),
+                    filmstrip::Update::Metrics(metrics) => {
+                        self.strip.moved(metrics);
+                        self.strip.wait_for_idle(ctx);
+                    }
+                    filmstrip::Update::Idle => self.strip.idle(),
                     filmstrip::Update::Ready(batch) => self.strip.ready(batch),
                 }
                 self.strip.settle(ctx);
                 self.load_strip(ctx);
             }
-            Message::Neighbours((album, mut keys)) => {
+            Message::Album(album, budget, fixed) => {
                 self.neighbours = None;
                 if !self.loading {
                     // After a non-adjacent jump in the same album, let the user
@@ -1724,22 +2019,47 @@ impl Viewer {
                     let jump = Arc::ptr_eq(&album.paths, &self.strip.album.paths) && distance > 1;
                     let loading = self.controls.prefs.loading;
                     let jump_from = if jump && loading.preload && distance > loading.radius {
-                        self.strip.album.target(0)
+                        self.strip.album.target(0).map(PathBuf::from)
                     } else {
                         None
                     };
-                    self.cache.plan(&mut keys, jump_from);
-                    if jump && let Some(key) = &self.current {
-                        self.settle_jump = Some(ctx.set_timeout(
-                            std::time::Duration::from_millis(500),
-                            Message::ResumePreload(key.clone()),
-                        ));
-                    }
+                    self.cache.set_budget(budget);
                     self.navigation.update(ctx, album.available());
                     let preview = self.renderer.as_ref().and_then(Renderer::thumbnail);
                     self.strip.estimate_width(self.chrome.width);
                     self.strip
                         .select(album, preview, self.controls.prefs.filmstrip);
+                    // Publish the directory before any neighbour file opens.
+                    // Nearby network files can return well before the rest.
+                    if budget > 0 && loading.preload && loading.radius > 0 {
+                        if self.pace.pause_near(jump, fixed) {
+                            self.pause_scan(ctx, None, jump_from);
+                        } else {
+                            self.scan_neighbours(ctx, None, jump_from, !fixed);
+                        }
+                    } else {
+                        self.cache.plan(&mut Vec::new(), None);
+                    }
+                    if self.strip_visible() {
+                        self.strip.settle(ctx);
+                        self.strip.wait_for_idle(ctx);
+                        self.load_strip(ctx);
+                    }
+                }
+            }
+            Message::Neighbours(mut keys, jump_from, more) => {
+                self.neighbours = None;
+                self.checking_neighbours = more != loading::Scan::Done;
+                if !self.loading {
+                    match more {
+                        loading::Scan::Now => {
+                            self.scan_neighbours(ctx, Some(keys.clone()), jump_from, false);
+                        }
+                        loading::Scan::Later => {
+                            self.pause_scan(ctx, Some(keys.clone()), jump_from);
+                        }
+                        loading::Scan::Done => self.cache.plan(&mut keys, jump_from.as_deref()),
+                    }
                     if self.strip_visible() {
                         for key in &keys {
                             if let Some(preview) = self.cache.thumbnail(key) {
@@ -1747,16 +2067,13 @@ impl Viewer {
                             }
                         }
                     }
-                    if self.strip_visible() {
-                        self.strip.settle(ctx);
-                    }
                     self.queue = keys;
                     self.prefetch(ctx);
                 }
             }
-            Message::ResumePreload(key) => {
+            Message::ResumePreload(key, near, jump_from) => {
                 if self.current.as_ref() == Some(&key) && self.settle_jump.take().is_some() {
-                    self.prefetch(ctx);
+                    self.scan_neighbours(ctx, near, jump_from, false);
                 }
             }
             Message::ReleasePrefetch => {
@@ -1871,6 +2188,7 @@ impl Viewer {
                         self.record_prefetch_over_budget(&key, bytes);
                     }
                     if let Ok(Load::Ready(prepared)) = result
+                        && !self.is_reference_key(&key)
                         && let Some(renderer) = self.renderer.as_ref()
                     {
                         let mut texture = renderer.finish(*prepared);
@@ -1882,10 +2200,11 @@ impl Viewer {
                         {
                             renderer.trim_allocations();
                         }
-                        if self.strip_visible()
-                            && let Some(preview) = &texture.thumbnail
-                        {
-                            self.strip.seed(&key.path, preview);
+                        if let Some(preview) = &texture.thumbnail {
+                            self.strip.remember(&key, preview);
+                            if self.strip_visible() {
+                                self.strip.seed(&key.path, preview);
+                            }
                         }
                         self.cache.insert(key, texture);
                     }
@@ -1994,6 +2313,27 @@ impl Viewer {
     }
 }
 
+fn preload_direction(previous: i32, steps: i32, recent: bool) -> i32 {
+    let sign = if steps < 0 { -1 } else { 1 };
+    if matches!(steps, 0 | i32::MIN | i32::MAX) {
+        sign
+    } else if steps.unsigned_abs() > 1 || (recent && previous.signum() == sign) {
+        2 * sign
+    } else {
+        sign
+    }
+}
+
+#[test]
+fn direction_bias_follows_bursts_and_resets_after_reversal_or_pause() {
+    assert_eq!(preload_direction(1, 1, true), 2);
+    assert_eq!(preload_direction(2, -1, true), -1);
+    assert_eq!(preload_direction(-1, -1, true), -2);
+    assert_eq!(preload_direction(-2, -1, false), -1);
+    assert_eq!(preload_direction(2, 0, true), 1);
+    assert_eq!(preload_direction(-2, i32::MIN, true), -1);
+}
+
 fn queued_step(previous: i32, next: i32) -> i32 {
     // Home/End are absolute destinations, not offsets to add to a pending step.
     if matches!(next, i32::MIN | i32::MAX) {
@@ -2005,9 +2345,15 @@ fn queued_step(previous: i32, next: i32) -> i32 {
     }
 }
 
-fn shortcut(info: KeyEventInfo) -> Option<Action> {
+fn fixed_shortcut(info: KeyEventInfo) -> Option<Action> {
     match (info.key, info.modifiers) {
-        (VirtualKey::F | VirtualKey(0x7a), InputModifiers::NONE) if !info.status.was_down => {
+        (VirtualKey::ENTER, InputModifiers::CONTROL) if !info.status.was_down => {
+            Some(Action::Clean)
+        }
+        (VirtualKey(v @ 0x31..=0x35), InputModifiers::NONE) if !info.status.was_down => {
+            Some(Action::Rate((v - 0x30) as u8))
+        }
+        (VirtualKey(0x7a), InputModifiers::NONE) if !info.status.was_down => {
             Some(Action::Fullscreen)
         }
         (VirtualKey(0x1b), InputModifiers::NONE) if !info.status.was_down => Some(Action::Escape),
@@ -2044,11 +2390,6 @@ fn shortcut(info: KeyEventInfo) -> Option<Action> {
         (VirtualKey(0x20), InputModifiers::NONE) if !info.status.was_down => {
             Some(Action::PlayMotion)
         }
-        (VirtualKey::B, InputModifiers::NONE) if !info.status.was_down => {
-            Some(Action::Filmstrip(None))
-        }
-        (VirtualKey::I, InputModifiers::NONE) if !info.status.was_down => Some(Action::Inspector),
-        (VirtualKey::G, InputModifiers::NONE) if !info.status.was_down => Some(Action::GainMode),
         (VirtualKey::O, InputModifiers::CONTROL) if !info.status.was_down => Some(Action::Open),
         (VirtualKey::HOME, InputModifiers::NONE) => Some(Action::Step(i32::MIN)),
         (VirtualKey::END, InputModifiers::NONE) => Some(Action::Step(i32::MAX)),
@@ -2532,6 +2873,7 @@ impl Component for Viewer {
             _ = sender.send(Message::Surface(event));
         });
         Self {
+            library: library::Library::init(ctx),
             file_actions,
             panel,
             chrome: chrome::Chrome {
@@ -2571,6 +2913,9 @@ impl Component for Viewer {
             }
             self.error = Some(message);
         }
+        if !self.loading {
+            self.opening.clear();
+        }
         let has_root = self.overflow.as_ref().is_some_and(|m| m.has_root());
         if self.next_restart_action_attempt(has_root)
             && !ctx.run_window(|_| Message::AttachRestartAction)
@@ -2596,9 +2941,9 @@ impl Component for Viewer {
         self.queue_commands(ctx);
         self.sync_fit(ctx);
         self.sync_analysis(ctx);
-        if self.inspector_visible()
-            && self.tab == 0
-            && self.exif_open
+        self.sync_pair_probe(ctx);
+        if ((self.inspector_visible() && self.tab == 0 && self.exif_open)
+            || self.comparison_exif_open())
             && !self.loading
             && self.exif.is_none()
             && self.exif_job.is_none()
@@ -2633,6 +2978,9 @@ impl Component for Viewer {
 
         let loaded = self.current.is_some();
         let mut surface = vec![View::from(SwapChainPanel::new().element_ref(&self.panel))];
+        if let Some(preview) = self.opening_overlay() {
+            surface.push(preview);
+        }
         if viewing && !loaded && !self.loading && !self.opening_at_launch {
             if let (Some(path), Some(error)) = (&self.failed_file, &self.error) {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -2752,13 +3100,16 @@ impl Component for Viewer {
         let sampler = self
             .tools
             .sampler(loaded && self.inspector_visible() && self.tab != 0, ctx);
+        let pair_sample = self.pair_sampler(ctx);
+        let pair_exit = self.pair_leave(ctx);
         let modal = self.file_actions.modal_guard.clone();
+        let bindings = self.controls.prefs.shortcuts;
         let canvas = Border::new()
             .on_preview_key_down(RoutedCallback::new(move |key| {
                 if modal.get() || !viewing {
                     return false;
                 }
-                shortcut(key).is_some() // already queued by the window
+                shortcuts::resolve(bindings, key).is_some() // already queued by the window
             }))
             .element_ref(&self.canvas)
             .is_tab_stop(viewing)
@@ -2783,6 +3134,14 @@ impl Component for Viewer {
                 }
                 if let Some(sample) = &sampler {
                     sample(p.x, p.y);
+                }
+                if let Some(sample) = &pair_sample {
+                    sample(p.x, p.y);
+                }
+            })
+            .on_pointer_exited(move |_: PointerEventInfo| {
+                if let Some(leave) = &pair_exit {
+                    leave();
                 }
             })
             .on_pointer_released(RoutedCallback::new(move |p: PointerEventInfo| {
@@ -2835,7 +3194,11 @@ impl Component for Viewer {
             ));
         } else {
             if loaded {
-                if let Some(overlay) = self.live_overlay(ctx) {
+                if let Some(overlay) = self.comparison_overlay(ctx) {
+                    content.push(keyed("photo-comparison", overlay));
+                } else if !self.clean_view
+                    && let Some(overlay) = self.live_overlay(ctx)
+                {
                     content.push(keyed("live", overlay));
                 }
                 if !self.live.active()
@@ -2843,10 +3206,21 @@ impl Component for Viewer {
                 {
                     content.push(keyed("divider", self.divider(ctx, position)));
                 }
+                if !self.clean_view
+                    && let Some(overlay) = self.measurement_overlay(ctx)
+                {
+                    content.push(keyed("measure-region", overlay));
+                }
+                if !self.clean_view
+                    && let Some(marker) = self.peak_marker()
+                {
+                    content.push(keyed("peak-marker", marker));
+                }
                 if self.strip_visible() {
                     content.push(keyed(
                         "filmstrip",
-                        self.strip.view(ctx, self.panels.filmstrip, self.light()),
+                        self.strip
+                            .view(ctx, self.panels.filmstrip, self.light(), &self.library),
                     ));
                 }
             }
@@ -2857,24 +3231,47 @@ impl Component for Viewer {
                 content.push(keyed("toolbar", self.toolbar(ctx)));
             }
         }
+        if self.library.open && viewing && self.crop.is_none() && !self.chrome.fullscreen() {
+            content.push(keyed("organizer", self.organizer(ctx)));
+        } else {
+            self.library.hover.set(false);
+        }
         if let Some(overlay) = self.export_overlay(ctx) {
             content.push(keyed("export", overlay));
         }
         let key_sender = ctx.sender();
         let modal = self.file_actions.modal_guard.clone();
         let pending = self.pending_key.0.clone();
+        let recording = self.key_editor.recording;
         let cropping = self.crop.is_some();
-        let keys = RoutedCallback::new(move |key| {
+        let comparing = viewing && self.comparing();
+        let release = key_sender.clone();
+        let keys = RoutedCallback::new(move |key: KeyEventInfo| {
             pending.take();
+            if comparing && !modal.get() && compare::peek_key(key) {
+                if !key.status.was_down {
+                    _ = key_sender.send(Message::Pair(compare::Update::Peek(true)));
+                }
+                return true;
+            }
+            if let Some(index) = recording {
+                if !key.status.was_down && !matches!(key.key.0, 0x10..=0x12 | 0xa0..=0xa5) {
+                    _ = key_sender.send(Message::KeyEdit(shortcuts::Edit::Press(index, key)));
+                }
+                return key.key != VirtualKey(9) && !key.modifiers.contains(InputModifiers::ALT);
+            }
             if !modal.get()
-                && let Some(a) = shortcut(key)
+                && let Some(a) = shortcuts::resolve(bindings, key)
                 && (!cropping || a.allowed_while_cropping())
                 && FocusKind::Ordinary.allows(a, viewing)
             {
                 // Queue one decision per key, so a later key or focus change
                 // cannot overwrite an earlier event's routing result.
                 let allowed = Arc::new(AtomicBool::new(true));
-                pending.set(Some(allowed.clone()));
+                pending.set(Some(PendingKey {
+                    action: a,
+                    allowed: allowed.clone(),
+                }));
                 _ = key_sender.send(Message::Shortcut(a, allowed));
             }
             false
@@ -2901,6 +3298,13 @@ impl Component for Viewer {
             );
         Border::new()
             .on_preview_key_down(keys)
+            .on_key_up(RoutedCallback::new(move |key: KeyEventInfo| {
+                if comparing && key.key.0 == compare::PEEK_KEY {
+                    _ = release.send(Message::Pair(compare::Update::Peek(false)));
+                    return true;
+                }
+                false
+            }))
             .content(
                 Grid::new()
                     .rows([GridLength::Auto, GridLength::STAR])

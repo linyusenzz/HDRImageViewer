@@ -60,6 +60,9 @@ impl Texture {
 
     pub fn color_description(&self) -> String {
         let mut color = format!("{} · {}", self.info(), self.signal().0);
+        if let Some(chroma) = &self.chroma {
+            write!(color, " · YUV {} → GPU", chroma.sampling.label()).unwrap();
+        }
         if let Origin::Jxl { bits, .. } = self.origin {
             // libjxl may expand a 10/12-bit stream into a 16-bit upload plane.
             color = format!(
@@ -209,7 +212,7 @@ impl Renderer {
         }
         StatusKey {
             controls: self.controls,
-            size: self.size,
+            size: self.view_size(),
             layout,
             video: self.video_surface(),
             scrgb: self.scrgb_supported,
@@ -228,8 +231,8 @@ impl Renderer {
         let Some(t) = self.still() else {
             return tr!(WorkspaceWaiting).into();
         };
-        let (w, h) = self.size;
-        let layout = self.layout(t, zoom);
+        let (w, h) = self.view_size();
+        let layout = self.image_layout(zoom).unwrap();
         let [x, y, ..] = layout;
         let scrgb = if self.scrgb_supported {
             "scRGB"

@@ -1090,7 +1090,7 @@ pub struct Button {
     pub name: &'static str,
     pub label: &'static str,
     pub glyph: &'static str,
-    pub help: &'static str,
+    pub help: String,
     pub checked: Option<bool>,
     pub enabled: bool,
     pub click: Box<dyn Fn() + Send + Sync>,
@@ -1114,7 +1114,7 @@ impl Button {
         } else {
             ("AppBarButton", String::new())
         };
-        let (label, name, help) = (escape_xml(label), escape_xml(name), escape_xml(help));
+        let (label, name, help) = (escape_xml(label), escape_xml(name), escape_xml(&help));
         let control = load_xaml(&format!(
             r#"<{tag} xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
             AutomationProperties.AutomationId="{id}" AutomationProperties.Name="{name}"

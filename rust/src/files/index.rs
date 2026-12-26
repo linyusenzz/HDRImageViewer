@@ -204,6 +204,10 @@ type Directory = Arc<Mutex<Option<Snapshot>>>;
 pub struct Catalog(Arc<Mutex<VecDeque<(PathBuf, Directory)>>>);
 
 impl Catalog {
+    pub fn folder(dir: &Path, cancelled: impl Fn() -> bool) -> Result<Arc<[PathBuf]>, String> {
+        scan(dir, cancelled)
+    }
+
     fn directory(&self, dir: &Path) -> Directory {
         let mut lru = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = lru

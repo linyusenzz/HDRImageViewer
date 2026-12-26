@@ -153,6 +153,9 @@ impl Linear {
             if !current && r.wide.cached_bytes() + region.bytes() > PREVIEW_BUDGET {
                 r.wide.clear();
             }
+            if current {
+                r.reserve_pair_preview(std::ptr::eq(self, &r.linear), region.bytes());
+            }
             let view = shaders.convert(r, texture, region).ok()?;
             if current {
                 *cache = Some(Entry {
@@ -239,9 +242,10 @@ impl Shaders {
                 ..Default::default()
             }]));
             ctx.PSSetShader(shader, None);
+            texture.bind_chroma(ctx, false);
             ctx.PSSetShaderResources(0, Some(&[Some(texture.view.clone()), None]));
             ctx.Draw(3, 0);
-            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
             ctx.OMSetRenderTargets(None, None);
             if region.mips {
                 ctx.GenerateMips(&view);

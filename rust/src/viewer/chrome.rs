@@ -160,6 +160,18 @@ struct TitleCommand {
     active: bool,
     enabled: bool,
 }
+impl TitleCommand {
+    fn help(self, keys: crate::settings::Shortcuts) -> String {
+        let index = match self.action {
+            Action::Inspector => 3,
+            Action::Analysis => 6,
+            Action::Crop if !self.active => 7,
+            Action::File(actions::Command::Export) => 8,
+            _ => return self.tip.into(),
+        };
+        shortcuts::hint(keys, index, self.tip)
+    }
+}
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub(super) struct CommandState {
@@ -247,6 +259,10 @@ impl Viewer {
         presenter::set_fullscreen(self.window, fullscreen)
             .map_err(|e| format!("{} · {e}", tr!(ToolbarFullScreen)))?;
         self.chrome.fullscreen = fullscreen;
+        self.library.open = false;
+        if !fullscreen {
+            self.clean_view = false;
+        }
         if self.crop.is_some() && matches!(self.magnification, Zoom::Pixels(_)) {
             self.finish_zoom();
             self.magnification = Zoom::Relative(self.zoom());
@@ -422,7 +438,7 @@ impl Viewer {
                 name: cmd.name,
                 label: cmd.label,
                 glyph: cmd.glyph,
-                help: cmd.tip,
+                help: cmd.help(self.controls.prefs.shortcuts),
                 checked: matches!(action, Action::Inspector).then_some(cmd.active),
                 enabled: cmd.enabled,
                 click: Box::new(move || {
@@ -455,6 +471,10 @@ impl Viewer {
             "title-commands",
             CommandInput {
                 loaded,
+                can_compare: self.crop.is_none() && !self.file_actions.exporting(),
+                comparing: self.comparing(),
+                locked: self.view_locked(),
+                keys: self.controls.prefs.shortcuts,
                 commands,
                 layout,
                 native: self.native_commands && self.command_state.is_some(),
@@ -580,6 +600,7 @@ impl Viewer {
         let left = component::<NavigationButtons>(
             "navigation",
             NavigationInput {
+                keys: self.controls.prefs.shortcuts,
                 count: self.strip.album.paths.len(),
                 index: self.strip.album.index,
                 arrows: self.chrome.width >= 480.,
@@ -650,6 +671,10 @@ struct TitleCommands;
 #[derive(Clone, PartialEq)]
 struct CommandInput {
     loaded: bool,
+    can_compare: bool,
+    comparing: bool,
+    locked: bool,
+    keys: crate::settings::Shortcuts,
     commands: [TitleCommand; 5],
     layout: TitleLayout,
     native: bool,
@@ -685,7 +710,8 @@ impl Component for TitleCommands {
                 .is_enabled(enabled)
                 .on_click(click(&input.action, action));
             if let Some(cmd) = commands.iter().find(|cmd| cmd.id == id) {
-                keyed(id, button.automation_help_text(cmd.tip).tooltip(cmd.tip))
+                let tip = cmd.help(input.keys);
+                keyed(id, button.automation_help_text(tip.clone()).tooltip(tip))
             } else {
                 keyed(id, button)
             }
@@ -743,7 +769,7 @@ impl Component for TitleCommands {
                                 action.call(Action::Inspector);
                             }
                         }))
-                        .tooltip(cmd.tip),
+                        .tooltip(cmd.help(input.keys)),
                 );
                 continue;
             }
@@ -759,7 +785,7 @@ impl Component for TitleCommands {
                     .automation_name(cmd.name)
                     .is_enabled(cmd.enabled)
                     .on_click(click(&input.action, cmd.action))
-                    .tooltip(cmd.tip),
+                    .tooltip(cmd.help(input.keys)),
             );
         }
         // As in the release, crop mode disables Info and Analysis only.
@@ -767,14 +793,55 @@ impl Component for TitleCommands {
         if !overflow.is_empty() {
             overflow.push(keyed("before-batch", AppBarSeparator::new()));
         }
+        let compare = if input.comparing {
+            tr!(ExitComparePhotos)
+        } else {
+            tr!(ComparePhotos)
+        };
+        let lock = if input.locked {
+            tr!(UnlockView)
+        } else {
+            tr!(LockView)
+        };
+        let tool =
+            |id: &'static str, title: &'static str, index, glyph: &'static str, action, enabled| {
+                let text = shortcuts::hint(input.keys, index, title);
+                keyed(
+                    id,
+                    AppBarButton::new()
+                        .automation_id(id)
+                        .automation_name(title)
+                        .label(text.clone())
+                        .icon(Icon::font(glyph))
+                        .is_enabled(enabled)
+                        .on_click(click(&input.action, action))
+                        .tooltip(text),
+                )
+            };
         overflow.extend([
             item(
                 "BatchExportButton",
-                tr!(ViewerCommandBatch),
-                tr!(TopToolbarBatchExport),
+                tr!(BatchWorkspace),
+                tr!(BatchWorkspace),
                 "\u{e8b7}",
                 Action::Batch,
                 true,
+            ),
+            item(
+                "OrganizeButton",
+                tr!(LibraryTitle),
+                tr!(LibraryTitle),
+                "\u{e8f1}",
+                Action::Library,
+                input.can_compare,
+            ),
+            item(
+                "CleanViewButton",
+                tr!(CleanView),
+                tr!(CleanView),
+                "\u{e740}",
+                Action::Clean,
+                loaded && input.can_compare,
             ),
             item(
                 "ReloadImageButton",
@@ -783,6 +850,22 @@ impl Component for TitleCommands {
                 "\u{e72c}",
                 Action::Reload,
                 loaded,
+            ),
+            tool(
+                "ComparePhotosButton",
+                compare,
+                0,
+                "\u{e8a9}",
+                Action::ComparePhotos,
+                loaded && input.can_compare,
+            ),
+            tool(
+                "LockViewButton",
+                lock,
+                1,
+                if input.locked { "\u{e785}" } else { "\u{e72e}" },
+                Action::LockView,
+                loaded && input.can_compare && !input.comparing,
             ),
             keyed("before-settings", AppBarSeparator::new()),
             item(
@@ -834,6 +917,7 @@ impl Component for TitleCommands {
 struct NavigationButtons;
 #[derive(Clone, PartialEq)]
 struct NavigationInput {
+    keys: crate::settings::Shortcuts,
     count: usize,
     index: usize,
     arrows: bool,
@@ -860,7 +944,7 @@ impl Component for NavigationButtons {
         let mut tools = vec![
             ToggleButton::new()
                 .automation_id("FilmstripToggleButton")
-                .automation_name(tr!(ViewerFilmstripToggle))
+                .automation_name(shortcuts::hint(input.keys, 2, tr!(ViewerFilmstripToggle)))
                 .width(32.)
                 .min_width(32.)
                 .height(32.)
@@ -873,7 +957,7 @@ impl Component for NavigationButtons {
                 .is_enabled(input.enabled)
                 .is_checked(input.checked)
                 .on_is_checked_changed(input.toggle.clone())
-                .tooltip(tr!(ViewerFilmstripToggle)),
+                .tooltip(shortcuts::hint(input.keys, 2, tr!(ViewerFilmstripToggle))),
         ];
         if arrows {
             tools.push(

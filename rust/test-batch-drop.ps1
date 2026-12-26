@@ -99,7 +99,7 @@ function Send-BatchDrop([string[]]$Paths) {
     }
     $window = [Windows.Automation.AutomationElement]::FromHandle($batch)
     $bounds = $window.Current.BoundingRectangle
-    if ($window.Current.ProcessId -ne $process.Id -or $window.Current.Name -ne '批量导出' -or
+    if ($window.Current.ProcessId -ne $process.Id -or $window.Current.Name -notin '批量导出','批量导出与分析' -or
         $window.Current.IsOffscreen -or $bounds.Width -lt 600 -or $bounds.Height -lt 350) {
         throw "Invalid $Child batch drop target"
     }

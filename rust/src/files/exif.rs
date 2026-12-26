@@ -37,6 +37,13 @@ struct Snapshot {
     orientation: u32,
 }
 
+pub(super) fn date_taken(path: &Path) -> Option<String> {
+    let attrs =
+        unsafe { windows::Win32::Storage::FileSystem::GetFileAttributesW(&HSTRING::from(path)) };
+    let taken = read_local(path, attrs)?.taken;
+    (!taken.is_empty()).then_some(taken)
+}
+
 pub fn summary(path: &Path) -> windows::core::Result<String> {
     let mut attrs = WIN32_FILE_ATTRIBUTE_DATA::default();
     // SAFETY: GetFileExInfoStandard writes exactly one WIN32_FILE_ATTRIBUTE_DATA.

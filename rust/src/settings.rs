@@ -1,5 +1,7 @@
 use crate::display::Display;
 use windows_reactor::WindowTheme;
+mod keys;
+pub use keys::Shortcuts;
 
 pub const THEMES: [WindowTheme; 3] = [WindowTheme::System, WindowTheme::Light, WindowTheme::Dark];
 pub const MAX_RADIUS: usize = 12;
@@ -83,6 +85,7 @@ pub enum Headroom {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preferences {
+    pub shortcuts: Shortcuts,
     pub language: crate::i18n::Language,
     pub theme: WindowTheme,
     pub loading: Loading,
@@ -130,6 +133,7 @@ impl Controls {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            shortcuts: Shortcuts::default(),
             language: Default::default(),
             theme: WindowTheme::System,
             loading: Loading::default(),
@@ -163,6 +167,7 @@ impl Preferences {
         let mut result = Self::default();
         for (key, value) in s.lines().filter_map(|line| line.split_once('=')) {
             match key {
+                "shortcuts" => result.shortcuts = Shortcuts::parse(value).unwrap_or_default(),
                 "language" => result.language = crate::i18n::Language::parse(value),
                 "theme" => {
                     result.theme = match value {
@@ -217,14 +222,15 @@ impl Preferences {
         fs::write(
             &temp,
             format!(
-                "theme={theme}\npreload={preload}\nradius={radius}\nskip_cloud={skip_cloud}\nmode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\npinch={}\nlanguage={}\n",
+                "theme={theme}\npreload={preload}\nradius={radius}\nskip_cloud={skip_cloud}\nmode={}\nclip={}\ninspector={}\nwheel_zoom={}\nfilmstrip={}\npinch={}\nlanguage={}\nshortcuts={}\n",
                 self.mode as u8,
                 self.clip,
                 self.inspector,
                 self.wheel_zoom,
                 self.filmstrip,
                 self.pinch,
-                self.language.tag()
+                self.language.tag(),
+                self.shortcuts.encode()
             ),
         )
         .and_then(|()| fs::rename(&temp, path))
@@ -392,6 +398,7 @@ mod tests {
     fn settings_round_trip_and_corrupt_values() {
         let path = std::env::temp_dir().join(format!("hdr-viewer-{}-test.ini", std::process::id()));
         let prefs = Preferences {
+            shortcuts: Shortcuts::parse("67,76,66,73,71,70,65,0,0,0,0,0").unwrap(),
             language: crate::i18n::Language::parse("ja-JP"),
             theme: WindowTheme::Light,
             loading: Loading {

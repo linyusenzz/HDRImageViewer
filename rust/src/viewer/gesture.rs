@@ -16,12 +16,14 @@ pub(super) struct Moves {
     pub sampled: Cell<bool>,
     pub crop: Cell<Option<Point>>,
     pub split: Cell<Option<f32>>,
+    pub pair_divider: Cell<Option<f32>>,
 }
 
 impl Moves {
     pub fn pending(&self) -> bool {
         self.crop.get().is_some()
             || self.split.get().is_some()
+            || self.pair_divider.get().is_some()
             || self.contacts.iter().any(|p| p.get().is_some())
     }
 
@@ -76,6 +78,8 @@ pub enum Contact {
 pub(super) struct Contacts {
     points: Vec<(u32, Point)>,
     pan_origin: Option<Point>,
+    // Keep a drag/pinch in its starting pane if it crosses the divider.
+    origin_x: f64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -99,6 +103,7 @@ impl Contacts {
                 self.points.retain(|v| v.0 != id);
                 if self.points.len() < 2 {
                     self.pan_origin = self.points.is_empty().then_some(p);
+                    self.origin_x = self.points.first().map_or(p.0, |&(_, q)| midpoint(p, q).0);
                     self.points.push((id, p));
                 }
             }
@@ -139,8 +144,10 @@ impl Contacts {
             }
             Contact::Up(id) => {
                 self.points.retain(|v| v.0 != id);
-                if self.points.is_empty() {
-                    self.pan_origin = None;
+                match self.points.as_slice() {
+                    [] => self.pan_origin = None,
+                    [(_, p)] => self.origin_x = p.0,
+                    _ => {}
                 }
             }
             Contact::Cancel => {
@@ -205,15 +212,17 @@ pub(super) fn classify_wheel(
 }
 
 impl Viewer {
-    pub(super) fn pan_touchpad(&mut self, dx: f64, dy: f64) -> Result<(), String> {
+    pub(super) fn pan_touchpad(&mut self, dx: f64, dy: f64, x: f64) -> Result<(), String> {
         if self.current.is_none() || self.viewport.0 <= 0. || self.viewport.1 <= 0. {
             return Ok(());
         }
         self.interrupt_zoom();
-        if self.zoom() > 1.
+        let (dx, dy) = self.drag_delta(dx, dy, x < self.viewport.0 / 2.);
+        if self.can_pan()
             && let Some(renderer) = &mut self.renderer
         {
-            renderer.pan_by((dx / self.viewport.0) as f32, (dy / self.viewport.1) as f32);
+            self.locked_anchor = None;
+            renderer.pan_by(dx, dy);
             self.draw()?;
         }
         Ok(())
@@ -234,15 +243,19 @@ impl Viewer {
             return Ok(());
         }
         self.interrupt_zoom();
+        let left = self.contacts.origin_x < self.viewport.0 / 2.;
         if let Some(scale) = motion.scale {
-            self.zoom_around(scale as f32, motion.from, motion.to)?;
-        } else if self.zoom() > 1.
-            && let Some(renderer) = &mut self.renderer
-        {
-            renderer.pan_by(
-                ((motion.to.0 - motion.from.0) / self.viewport.0) as f32,
-                ((motion.to.1 - motion.from.1) / self.viewport.1) as f32,
+            self.zoom_around(scale as f32, motion.from, motion.to, left)?;
+        } else if self.can_pan() {
+            let (dx, dy) = self.drag_delta(
+                motion.to.0 - motion.from.0,
+                motion.to.1 - motion.from.1,
+                left,
             );
+            if let Some(renderer) = &mut self.renderer {
+                self.locked_anchor = None;
+                renderer.pan_by(dx, dy);
+            }
             self.draw()?;
         }
         Ok(())
@@ -253,6 +266,19 @@ impl Viewer {
 mod tests {
     use super::*;
     use Contact::*;
+
+    #[test]
+    fn compare_drag_and_pinch_stay_in_the_starting_pane() {
+        let mut c = Contacts::default();
+        c.update(Down(1, (30., 50.)), true);
+        c.update(Move(1, (80., 50.)), true);
+        assert_eq!(c.origin_x, 30.);
+        c.update(Down(2, (70., 50.)), true);
+        c.update(Move(1, (10., 50.)), true);
+        assert_eq!(c.origin_x, 75.);
+        c.update(Up(2), true);
+        assert_eq!(c.origin_x, 10.);
+    }
 
     #[test]
     fn high_rate_moves_keep_both_contacts_and_wake_only_once() {

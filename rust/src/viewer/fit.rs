@@ -44,6 +44,7 @@ impl Viewer {
 
     pub(super) fn can_cache_current(&self) -> bool {
         self.page == Page::Image
+            && !self.comparing()
             && self.magnification == Zoom::Fit
             && self.zoom_motion.is_none()
             && self.crop.is_none()

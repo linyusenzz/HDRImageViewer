@@ -287,8 +287,36 @@ pub struct Bitmap {
 }
 
 impl Renderer {
+    // Analysis uses the same source-pixel reconstruction as a full-headroom
+    // linear export, without allocating a bitmap the size of the document.
+    pub(super) fn source_analysis_pass(&self) -> WinResult<Pass> {
+        self.ensure_export_shader()?;
+        Ok(Pass {
+            shader: self.export_shader.get().ok_or(E_POINTER)?.clone(),
+            format: ExportFormat::Exr,
+            gain: None,
+        })
+    }
+
+    fn ensure_export_shader(&self) -> WinResult<()> {
+        if self.export_shader.get().is_none() {
+            let shader = unsafe {
+                created(|out| {
+                    self.device.CreatePixelShader(
+                        include_bytes!("../../shaders/Export.PS.cso"),
+                        None,
+                        Some(out),
+                    )
+                })?
+            };
+            _ = self.export_shader.set(shader);
+        }
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
         self.clear_previews();
+        self.pair = None;
         self.texture = None;
         self.center();
     }
@@ -467,18 +495,7 @@ impl Renderer {
         if !format.supports_size(width, height) {
             return Err(Error::new(E_INVALIDARG, tr!(InvalidSize)));
         }
-        if self.export_shader.get().is_none() {
-            let shader = unsafe {
-                created(|out| {
-                    self.device.CreatePixelShader(
-                        include_bytes!("../../shaders/Export.PS.cso"),
-                        None,
-                        Some(out),
-                    )
-                })?
-            };
-            _ = self.export_shader.set(shader);
-        }
+        self.ensure_export_shader()?;
         let mut controls = Controls::default();
         controls.prefs.mode = if format.hdr() {
             Mode::Alternate

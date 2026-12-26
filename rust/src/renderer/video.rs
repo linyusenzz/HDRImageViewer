@@ -52,6 +52,7 @@ impl Frame {
                     kind: Default::default(),
                     origin: Default::default(),
                     view,
+                    chroma: None,
                     fit: fit::State::Source,
                     strips: None,
                     width: width as f32,

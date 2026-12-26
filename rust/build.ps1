@@ -114,6 +114,22 @@ if ($CompileShader) {
         & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E LinearViewPS /Fo $shader /D "STEP=$factor" $source | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Linear shader $factor compilation failed." }
     }
+    $source = Join-Path $PSScriptRoot 'shaders\Compare.hlsl'
+    $shader = Join-Path $PSScriptRoot 'shaders\Compare.PS.cso'
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E DifferencePS /Fo $shader $source | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Comparison shader compilation failed.' }
+    $source = Join-Path $PSScriptRoot 'shaders\Histogram.hlsl'
+    $shader = Join-Path $PSScriptRoot 'shaders\Histogram.CS.cso'
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T cs_5_0 /E HistogramCS /Fo $shader $source | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Histogram shader compilation failed.' }
+    $source = Join-Path $PSScriptRoot 'shaders\Highlight.hlsl'
+    $shader = Join-Path $PSScriptRoot 'shaders\Highlight.PS.cso'
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T ps_5_0 /E HighlightPS /Fo $shader $source | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Highlight shader compilation failed.' }
+    $source = Join-Path $PSScriptRoot 'shaders\Gamut.hlsl'
+    $shader = Join-Path $PSScriptRoot 'shaders\Gamut.CS.cso'
+    & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T cs_5_0 /E GamutCS /Fo $shader $source | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Gamut shader compilation failed.' }
     $source = Join-Path $PSScriptRoot 'shaders\Wide.hlsl'
     $shader = Join-Path $PSScriptRoot 'shaders\Wide.CS.cso'
     & $fxc.FullName /nologo /WX /O3 /Qstrip_debug /Qstrip_reflect /T cs_5_0 /E WideCS /Fo $shader $source | Out-Host

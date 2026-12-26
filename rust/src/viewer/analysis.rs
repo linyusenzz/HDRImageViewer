@@ -1,8 +1,12 @@
 mod diagram;
+mod region;
+mod report;
 use super::*;
 use crate::i18n::count;
 use crate::renderer::analysis::gamut::{self, Layers, PRIMARIES, THRESHOLDS};
-use crate::renderer::analysis::{Accumulator, BANDS, Measurement, Pending, Snapshot};
+use crate::renderer::analysis::{
+    Accumulator, BANDS, HIGHLIGHTS, Measurement, Pending, Reduction, Snapshot,
+};
 use inspector::caption;
 use std::{
     cell::Cell,
@@ -19,6 +23,19 @@ pub(super) struct Tools {
     pub dirty: bool,
     active: bool,
     opening: bool,
+    full: bool,
+    need_gamut: bool,
+    gpu_failed: bool,
+    report_path: Option<PathBuf>,
+    immediate: bool,
+    poll_delay: u64,
+    zebra: bool,
+    threshold: Option<f32>,
+    area: Option<[u32; 4]>,
+    selecting: bool,
+    rect_drag: Option<region::Drag>,
+    marker: Option<[u32; 2]>,
+    marker_timer: Option<ComponentTimer>,
     compare_requested: bool,
     comparing: bool,
     base: Option<Box<gamut::Distribution>>,
@@ -67,6 +84,21 @@ struct GamutPair {
 }
 
 pub enum Update {
+    Scope(bool),
+    Jump,
+    ClearMarker,
+    Report,
+    ReportPicked(u64, Result<Option<PathBuf>, String>),
+    WriteReport,
+    Zebra(bool),
+    Threshold(Option<f64>),
+    SelectArea(bool),
+    AreaStart(u32, (f64, f64)),
+    AreaMove(u32, (f64, f64)),
+    AreaEnd(u32, (f64, f64)),
+    AreaCancel,
+    ClearArea,
+    ReportSaved(Result<PathBuf, String>),
     ResetAssist,
     Overlay(bool),
     Continue(u64, Box<Accumulator>),
@@ -85,6 +117,9 @@ pub enum Update {
 }
 
 impl Tools {
+    pub(super) fn highlight(&self) -> Option<f32> {
+        (self.heatmap && self.zebra).then_some(self.threshold.unwrap_or(1000.))
+    }
     fn analyzing(&self) -> bool {
         self.timer.is_some()
             || self.job.is_some()
@@ -127,6 +162,14 @@ impl Tools {
         if let Some(job) = self.plot_job.take() {
             job.cancel();
         }
+        if self.report_path.is_some()
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.distribution.is_none())
+        {
+            return;
+        }
         let v = self.version;
         let layers = self.layers;
         if let Some(pair) = &self.pair {
@@ -146,7 +189,25 @@ impl Tools {
             }));
         }
     }
+    pub(super) fn view_changed(&mut self) {
+        if self.full && !self.comparing {
+            // Panning changes the probe under the pointer, but not the original.
+            self.clear_probe();
+        } else {
+            self.dirty = true;
+        }
+    }
+    pub(super) fn new_image(&mut self) {
+        self.dirty = true;
+        self.marker = None;
+        self.marker_timer = None;
+        self.area = None;
+        self.selecting = false;
+        self.rect_drag = None;
+        self.clear_probe();
+    }
     pub(super) fn clear(&mut self) {
+        self.report_path = None;
         self.version = self.version.wrapping_add(1);
         self.timer = None;
         if let Some(job) = self.job.take() {
@@ -187,10 +248,11 @@ impl Tools {
         let poll = Duration::from_millis(12);
         // An exact CPU frame supersedes any pending single-pixel copy, except
         // during split comparison where the cached snapshot is unsplit Adaptive HDR.
-        let cached = Self::allows_snapshot_cache(
-            self.split,
-            self.snapshot.as_deref().is_some_and(Snapshot::has_samples),
-        );
+        let cached = !self.full
+            && Self::allows_snapshot_cache(
+                self.split,
+                self.snapshot.as_deref().is_some_and(Snapshot::has_samples),
+            );
         if cached {
             self.readback = None;
         }
@@ -268,6 +330,24 @@ impl Tools {
     }
 }
 
+fn percentage(pixels: u32, total: u32) -> String {
+    if total == 0 {
+        return "—".into();
+    }
+    let value = 100. * f64::from(pixels) / f64::from(total);
+    if value > 0. && value < 0.01 {
+        "<0.01%".into()
+    } else {
+        format!("{value:.2}%")
+    }
+}
+
+const PERCENTILES: [&str; 4] = ["P90", "P95", "P99", "P99.9"];
+fn gamut_shares(c: gamut::Counts) -> String {
+    let [srgb, p3, bt] = c.inside.map(|n| percentage(n, c.physical));
+    format!("sRGB  {srgb}    P3  {p3}    BT.2020  {bt}")
+}
+
 fn classification(c: gamut::Counts) -> String {
     let pct = 100. * f64::from(c.non_physical) / f64::from((c.non_physical + c.physical).max(1));
     let mut summary = tr!(
@@ -293,9 +373,20 @@ impl Viewer {
         let light = self.light();
         let show_axes = self.tab != 0 && self.inspector_mounted();
         let t = &mut self.tools;
+        let mut start = None;
+        if !active || self.tab != 1 {
+            t.selecting = false;
+            t.rect_drag = None;
+        }
         t.set_layers(Layers { light, ..t.layers }, ctx);
-        if show_axes {
+        if show_axes && self.tab == 2 {
             t.prepare_axes(ctx);
+            if !t.need_gamut {
+                t.dirty = true;
+                t.immediate = t.active;
+            }
+        } else if show_axes && t.empty_histogram.is_none() {
+            t.empty_histogram = Some(crate::renderer::analysis::empty_histogram(light));
         }
         // A document without a gain map clears the request even when the
         // gamut tab is hidden. Switching tabs alone must keep it.
@@ -306,6 +397,9 @@ impl Viewer {
         if comparing != t.comparing {
             t.dirty = true;
             t.comparing = comparing;
+        }
+        if (!active || t.dirty) && t.report_path.is_some() {
+            self.file_actions.notify(ctx, tr!(AnalysisReportStopped));
         }
         if !active {
             if t.active {
@@ -326,19 +420,30 @@ impl Viewer {
             let point = t.pointer.take();
             let last = t.last;
             t.clear();
+            t.need_gamut = self.tab == 2;
             if t.active && !t.comparing && point.is_some() {
                 t.last = last;
                 t.pointer.set(point);
                 t.probe_timer =
                     Some(ctx.set_timeout(Duration::from_millis(1), Message::Tools(Update::Probe)));
             }
-            t.timer = Some(ctx.set_timeout(
-                Duration::from_millis(if t.opening { 32 } else { 160 }),
-                Message::Tools(Update::Capture(t.version)),
-            ));
+            if t.immediate {
+                start = Some(t.version);
+            } else {
+                t.timer = Some(ctx.set_timeout(
+                    Duration::from_millis(if t.opening { 32 } else { 160 }),
+                    Message::Tools(Update::Capture(t.version)),
+                ));
+            }
         }
         t.active = active;
         t.dirty = false;
+        t.immediate = false;
+        if let Some(v) = start
+            && let Err(error) = self.update_analysis(ctx, Update::Capture(v))
+        {
+            self.tools.error = Some(error);
+        }
     }
     pub(super) fn update_analysis(
         &mut self,
@@ -348,18 +453,175 @@ impl Viewer {
         let zoom = self.zoom();
         let t = &mut self.tools;
         match update {
+            Update::Scope(full) if full != t.full && !t.comparing => {
+                t.full = full;
+                t.area = None;
+                t.selecting = false;
+                t.rect_drag = None;
+                t.dirty = true;
+                t.immediate = true;
+            }
+            Update::SelectArea(enabled) => {
+                t.selecting = enabled;
+                t.rect_drag = None;
+            }
+            Update::ClearArea => {
+                t.selecting = false;
+                t.rect_drag = None;
+                t.area = None;
+                t.dirty = true;
+                t.immediate = true;
+            }
+            Update::AreaStart(id, point) if t.selecting => {
+                t.rect_drag = Some(region::Drag::new(id, point))
+            }
+            Update::AreaMove(id, point) if t.selecting => {
+                if let Some(drag) = &mut t.rect_drag {
+                    drag.update(id, point);
+                }
+            }
+            Update::AreaCancel => t.rect_drag = None,
+            Update::AreaEnd(id, point) if t.selecting => {
+                if let Some(mut drag) = t.rect_drag.take()
+                    && drag.update(id, point)
+                    && let Some(renderer) = &self.renderer
+                    && let (Some(size), Some(layout)) =
+                        (renderer.image_size(), renderer.image_layout(zoom))
+                    && let Some(area) = drag.area(self.viewport, size, layout)
+                {
+                    t.area = Some(area);
+                    t.full = true;
+                    t.selecting = false;
+                    t.dirty = true;
+                    t.immediate = true;
+                }
+            }
+            Update::Jump => {
+                let Some(s) = t.snapshot.as_ref().filter(|s| s.count > 0) else {
+                    return Ok(());
+                };
+                let [x, y] = s.peak_view;
+                let Some(r) = &mut self.renderer else {
+                    return Ok(());
+                };
+                let (Some((width, height)), Some((fit, _))) = (r.image_size(), r.scales()) else {
+                    return Ok(());
+                };
+                self.zoom_motion = None;
+                let scale = (zoom * fit).max(2.);
+                self.magnification = if scale <= 8. {
+                    Zoom::Pixels(scale)
+                } else {
+                    Zoom::Relative(zoom)
+                };
+                if let Some([w, h, _, _]) = r.image_layout(scale / fit) {
+                    r.set_pan((
+                        (0.5 - (x as f32 + 0.5) / width as f32) * w,
+                        (0.5 - (y as f32 + 0.5) / height as f32) * h,
+                    ));
+                }
+                t.marker = Some([x, y]);
+                t.marker_timer = Some(
+                    ctx.set_timeout(Duration::from_secs(4), Message::Tools(Update::ClearMarker)),
+                );
+                if !self.chrome.wide() {
+                    self.chrome.narrow_inspector_requested = false;
+                }
+                _ = self.canvas.request_focus();
+                self.draw()?;
+            }
+            Update::ClearMarker => {
+                t.marker = None;
+                t.marker_timer = None;
+            }
+            Update::Report
+                if !self.file_actions.busy()
+                    && !self.file_actions.modal()
+                    && t.report_path.is_none() =>
+            {
+                let (Some(key), Some(_)) = (&self.current, &t.snapshot) else {
+                    return Ok(());
+                };
+                let path = key.path.clone();
+                let v = t.version;
+                self.file_actions.busy = ctx.run_window(move |window| {
+                    let result =
+                        files::actions::choose_analysis_report(window.as_raw() as isize, &path)
+                            .map_err(|e| tr!(StatusSaveAsFailedFormat, path.display(), e));
+                    Message::Tools(Update::ReportPicked(v, result))
+                });
+            }
+            Update::ReportPicked(v, result) => {
+                self.file_actions.busy = false;
+                let Some(path) = result? else { return Ok(()) };
+                if t.version != v || !t.active || t.snapshot.is_none() {
+                    self.file_actions.notify(ctx, tr!(AnalysisReportStopped));
+                    return Ok(());
+                }
+                t.report_path = Some(path);
+                if t.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.distribution.is_none())
+                {
+                    // Preserve the luminance results; reduce only the missing density.
+                    t.need_gamut = true;
+                    if let Some(job) = t.plot_job.take() {
+                        job.cancel();
+                    }
+                    t.version = t.version.wrapping_add(1);
+                    let v = t.version;
+                    return self.update_analysis(ctx, Update::Capture(v));
+                }
+                return self.update_analysis(ctx, Update::WriteReport);
+            }
+            Update::WriteReport => {
+                let (Some(path), Some(key), Some(snapshot)) =
+                    (t.report_path.take(), &self.current, &t.snapshot)
+                else {
+                    return Ok(());
+                };
+                let snapshot = snapshot.clone();
+                let source = key.path.clone();
+                let full = t.full;
+                self.file_actions.busy = true;
+                ctx.spawn_background(move |_| {
+                    let result = report::write(&source, &path, full, &snapshot)
+                        .map_err(|e| tr!(StatusSaveAsFailedFormat, path.display(), e))
+                        .map(|()| path);
+                    Message::Tools(Update::ReportSaved(result))
+                });
+            }
+            Update::ReportSaved(result) => {
+                self.file_actions.busy = false;
+                let path = result?;
+                self.file_actions
+                    .notify(ctx, &tr!(AnalysisHtmlSaved, path.display()));
+            }
             Update::ResetAssist => {
                 self.moves.split.take();
                 t.divider_drag.take();
                 t.heatmap = false;
+                t.zebra = false;
                 t.split = None;
                 t.hidden_split = None;
                 self.draw()?;
             }
-            Update::Compare(true) | Update::Heat(true) | Update::Refresh
+            Update::Compare(true) | Update::Heat(true) | Update::Zebra(true) | Update::Refresh
                 if self.current.is_none() => {}
-            Update::Heat(v) if t.heatmap != v => {
+            Update::Zebra(v) if (t.heatmap && t.zebra) != v => {
                 t.heatmap = v;
+                t.zebra = v;
+                self.draw_preserving_analysis()?;
+            }
+            Update::Threshold(Some(n)) if n.is_finite() => {
+                t.threshold = Some(n.clamp(0.01, 10000.) as f32);
+                if t.highlight().is_some() {
+                    self.draw_preserving_analysis()?;
+                }
+            }
+            Update::Heat(v) if (t.heatmap && !t.zebra) != v => {
+                t.heatmap = v;
+                t.zebra = false;
                 self.draw_preserving_analysis()?;
             }
             Update::Compare(v) if v != t.split.is_some() => {
@@ -382,10 +644,12 @@ impl Viewer {
                 }
             }
             Update::Overlay(enabled) => {
+                t.immediate = true;
                 t.compare_requested = enabled && self.current.is_some() && self.has_gain
             }
             Update::Layers(layers) if layers.filter < THRESHOLDS.len() => t.set_layers(layers, ctx),
             Update::Refresh => {
+                t.immediate = true;
                 t.error = None;
                 t.dirty = true;
             }
@@ -400,20 +664,37 @@ impl Viewer {
                 } else {
                     Mode::Alternate
                 });
-                let capture = match &t.partial {
-                    Some(previous) => r.capture_next(zoom, mode, previous),
-                    None => r.capture(zoom, mode),
-                };
+                let capture = r.capture_area(
+                    zoom,
+                    mode,
+                    t.full && !t.comparing,
+                    if t.gpu_failed {
+                        Reduction::Cpu
+                    } else if t.comparing || t.report_path.is_some() {
+                        Reduction::GamutOnly
+                    } else if t.need_gamut {
+                        Reduction::WithGamut
+                    } else {
+                        Reduction::Histogram
+                    },
+                    t.partial.as_deref(),
+                    t.area,
+                );
                 match capture {
                     Ok(pending) => {
                         t.pending = Some(pending);
-                        t.timer = Some(ctx.set_timeout(
-                            Duration::from_millis(8),
-                            Message::Tools(Update::Poll(v)),
-                        ));
+                        // Map(DO_NOT_WAIT) can finish immediately, especially
+                        // for the final small tile. Back off only when busy.
+                        t.poll_delay = 1;
+                        return self.update_analysis(ctx, Update::Poll(v));
                     }
                     Err(e) => {
                         t.partial = None;
+                        t.pending = None;
+                        if t.report_path.take().is_some() {
+                            t.need_gamut = false;
+                            return Err(format!("{} · {e}", tr!(AnalysisError)));
+                        }
                         t.error = Some(format!("{} {e}", tr!(PreviewError)));
                     }
                 }
@@ -423,34 +704,61 @@ impl Viewer {
                 let (Some(r), Some(request)) = (&self.renderer, &t.pending) else {
                     return Ok(());
                 };
-                match r.poll_analysis(request) {
+                match r.poll_reusing(request, t.partial.as_deref_mut()) {
                     Ok(None) => {
                         t.timer = Some(ctx.set_timeout(
-                            Duration::from_millis(8),
+                            Duration::from_millis(t.poll_delay),
                             Message::Tools(Update::Poll(v)),
                         ));
+                        t.poll_delay = (t.poll_delay * 2).min(8);
                     }
                     Ok(Some(frame)) => {
                         t.pending = None;
                         let layers = t.layers;
                         let comparing = t.comparing;
+                        let supplement = if t.report_path.is_some() {
+                            t.snapshot.clone()
+                        } else {
+                            None
+                        };
+                        let need_gamut = t.need_gamut;
                         let partial = t.partial.take();
                         t.job = Some(ctx.spawn_background(move |cancel| {
                             Message::Tools(
-                                match frame
-                                    .advance(partial, layers, comparing, || cancel.is_cancelled())
-                                {
+                                match frame.advance_scope(
+                                    partial,
+                                    layers,
+                                    comparing || supplement.is_some(),
+                                    need_gamut,
+                                    || cancel.is_cancelled(),
+                                ) {
                                     Some(Measurement::More(next)) => Update::Continue(v, next),
-                                    Some(Measurement::Density(d)) => Update::Density(v, d),
+                                    Some(Measurement::Density(d)) => {
+                                        if let Some(mut s) = supplement {
+                                            s.attach_gamut(*d);
+                                            Update::Done(v, Some(s))
+                                        } else {
+                                            Update::Density(v, d)
+                                        }
+                                    }
                                     Some(Measurement::Complete(s)) => Update::Done(v, Some(s)),
                                     None => Update::Done(v, None),
                                 },
                             )
                         }));
                     }
+                    Err(_) if request.reduced() && !t.gpu_failed => {
+                        t.pending = None;
+                        t.gpu_failed = true;
+                        return self.update_analysis(ctx, Update::Capture(v));
+                    }
                     Err(e) => {
                         t.partial = None;
                         t.pending = None;
+                        if t.report_path.take().is_some() {
+                            t.need_gamut = false;
+                            return Err(format!("{} · {e}", tr!(AnalysisError)));
+                        }
                         t.error = Some(format!("{} · {e}", tr!(AnalysisError)));
                     }
                 }
@@ -486,6 +794,14 @@ impl Viewer {
                 t.snapshot = snapshot;
                 if t.snapshot.is_some() {
                     t.redraw_plots(ctx);
+                    if t.report_path.is_some()
+                        && t.plot_job.is_none()
+                        && t.snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.distribution.is_some())
+                    {
+                        return self.update_analysis(ctx, Update::WriteReport);
+                    }
                     if t.pointer.get().is_some() {
                         return self.update_analysis(ctx, Update::Probe);
                     }
@@ -515,6 +831,40 @@ impl Viewer {
             _ => {}
         }
         Ok(())
+    }
+
+    pub(super) fn peak_marker(&self) -> Option<View> {
+        let [x, y] = self.tools.marker?;
+        let r = self.renderer.as_ref()?;
+        let (width, height) = r.image_size()?;
+        let [w, h, left, top] = r.image_layout(self.zoom())?;
+        let u = left + w * (x as f32 + 0.5) / width as f32;
+        let v = top + h * (y as f32 + 0.5) / height as f32;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        let dx = f64::from(u) * self.viewport.0;
+        let dy = f64::from(v) * self.viewport.1;
+        Some(
+            Border::new()
+                .automation_id("PeakPixelMarker")
+                .is_hit_test_visible(false)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .vertical_alignment(VerticalAlignment::Top)
+                .margin(Thickness::new(dx - 12., dy - 12., 0., 0.))
+                .width(24.)
+                .height(24.)
+                .corner_radius(12.)
+                .border_thickness(2.)
+                .border_brush(Color::argb(255, 0, 0, 0))
+                .content(
+                    Border::new()
+                        .corner_radius(10.)
+                        .border_thickness(2.)
+                        .border_brush(Color::argb(255, 255, 255, 255)),
+                )
+                .into(),
+        )
     }
 
     pub(super) fn divider(&self, ctx: &ViewContext<Self>, position: f32) -> View {
@@ -798,6 +1148,12 @@ impl Viewer {
         );
     }
     fn analysis_status(&self) -> &str {
+        if self.tools.report_path.is_some() {
+            return tr!(AnalysisReportWorking);
+        }
+        if self.tools.full && !self.tools.comparing && self.tools.analyzing() {
+            return tr!(AnalysisWorking);
+        }
         status_message(
             self.tab,
             self.current.is_some(),
@@ -819,11 +1175,11 @@ impl Viewer {
                     (pair.bitmap.clone(), format!("SDR: {sdr}\nHDR: {hdr}"))
                 })
         } else {
-            t.snapshot.as_ref().map(|snapshot| {
-                (
+            t.snapshot.as_ref().and_then(|snapshot| {
+                Some((
                     Some(snapshot.gamut.clone()),
-                    classification(snapshot.distribution.counts(layers.filter)),
-                )
+                    classification(snapshot.distribution.as_ref()?.counts(layers.filter)),
+                ))
             })
         }
         .unwrap_or_else(|| (t.empty_gamut.clone(), self.analysis_status().into()));
@@ -854,6 +1210,33 @@ impl Viewer {
         }
         self.gamut_boundaries(ctx, items);
         items.push(caption(summary).automation_id("GamutSummaryText").into());
+        let shares = if let Some(pair) = &t.pair {
+            Some(format!(
+                "SDR  {}\nHDR  {}",
+                gamut_shares(pair.sdr.counts(layers.filter)),
+                gamut_shares(pair.hdr.counts(layers.filter))
+            ))
+        } else {
+            t.snapshot
+                .as_ref()
+                .and_then(|s| s.distribution.as_ref())
+                .map(|d| gamut_shares(d.counts(layers.filter)))
+        };
+        if let Some(text) = shares {
+            items.push(
+                StackPanel::new()
+                    .spacing(4.)
+                    .children((
+                        TextBlock::new()
+                            .text(tr!(AnalysisGamutShare))
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .text_wrapping(TextWrapping::Wrap),
+                        caption(text).opacity(1.).automation_id("GamutPixelShares"),
+                        caption(tr!(AnalysisGamutHelp)),
+                    ))
+                    .into(),
+            );
+        }
         if t.comparing {
             return;
         }
@@ -940,7 +1323,11 @@ impl Viewer {
         } else {
             tr!(HistogramTitle_Text)
         };
-        let subtitle = if !gamut {
+        let subtitle = if !t.comparing && t.area.is_some() {
+            tr!(AnalysisArea)
+        } else if t.full && !t.comparing {
+            tr!(AnalysisSourceScope)
+        } else if !gamut {
             tr!(HistogramSubtitle_Text)
         } else if t.comparing {
             tr!(GamutComparisonSubtitle)
@@ -988,6 +1375,39 @@ impl Viewer {
                     }),
                 )),
         )];
+        let scope_label = if !t.comparing && t.area.is_some() {
+            tr!(AnalysisSourceScope)
+        } else {
+            tr!(AnalysisOriginal)
+        };
+        items.push(
+            CheckBox::new()
+                .automation_id("FullResolutionAnalysis")
+                .automation_name(scope_label)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .content(
+                    TextBlock::new()
+                        .text(scope_label)
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+                .is_checked(t.full && !t.comparing)
+                .is_enabled(!t.comparing && t.report_path.is_none())
+                .on_is_checked_changed(
+                    ctx.callback(|v: Option<bool>| {
+                        Message::Tools(Update::Scope(v.unwrap_or(false)))
+                    }),
+                )
+                .tooltip(tr!(AnalysisSourceHelp)),
+        );
+        if !t.comparing
+            && let Some(area) = t.area
+        {
+            items.push(
+                caption(region::label(area))
+                    .automation_id("AnalysisAreaText")
+                    .into(),
+            );
+        }
         if gamut {
             self.gamut_options(ctx, &mut items);
             self.gamut_view(ctx, &mut items);
@@ -998,10 +1418,83 @@ impl Viewer {
         let summary = t
             .snapshot
             .as_ref()
-            .map(|s| tr!(AnalysisPixelCountFormat, count(s.count)))
+            .map(|s| {
+                if t.full {
+                    tr!(AnalysisSourcePixels, count(s.count))
+                } else {
+                    tr!(AnalysisPixelCountFormat, count(s.count))
+                }
+            })
             .unwrap_or_else(|| self.analysis_status().into());
         items.push(caption(summary).automation_id("AnalysisSummary").into());
+        self.region_controls(ctx, &mut items);
+        if t.report_path.is_some() {
+            items.push(
+                caption(tr!(AnalysisReportWorking))
+                    .automation_id("AnalysisReportStatus")
+                    .into(),
+            );
+        }
         let histogram = StackPanel::new().spacing(12.).children(items);
+        let valid = t.snapshot.as_ref().filter(|s| s.count > 0);
+        let rows = HIGHLIGHTS
+            .into_iter()
+            .enumerate()
+            .map(|(index, nits)| {
+                let share =
+                    valid.map_or_else(|| "—".into(), |s| percentage(s.highlights[index], s.count));
+                View::from(
+                    caption(format!("≥{nits} nits   {share}"))
+                        .opacity(1.)
+                        .grid_row((index / 2) as i32)
+                        .grid_column((index % 2) as i32),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut jump = tr!(AnalysisPeakJump).to_string();
+        if let Some(s) = valid {
+            let [x, y] = s.peak_pixel;
+            jump.push_str(&format!("  ({x}, {y})"));
+        }
+        let highlights = StackPanel::new().spacing(8.).children((
+            TextBlock::new()
+                .text(tr!(AnalysisHighlightShare))
+                .font_weight(FontWeight::SEMI_BOLD),
+            Grid::new()
+                .automation_id("AnalysisHighlights")
+                .columns([GridLength::STAR; 2])
+                .rows([GridLength::Auto; 2])
+                .column_spacing(6.)
+                .row_spacing(4.)
+                .children(rows),
+            Button::new()
+                .automation_id("FindPeakPixelButton")
+                .automation_name(jump.clone())
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .is_enabled(valid.is_some())
+                .content(
+                    TextBlock::new()
+                        .text(jump)
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+                .on_click(ctx.callback(|()| Message::Tools(Update::Jump))),
+            Button::new()
+                .automation_id("ExportAnalysisReportButton")
+                .automation_name(tr!(AnalysisSaveHtml))
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .is_enabled(
+                    valid.is_some()
+                        && t.report_path.is_none()
+                        && !self.file_actions.busy()
+                        && !self.file_actions.modal(),
+                )
+                .content(
+                    TextBlock::new()
+                        .text(tr!(AnalysisSaveHtml))
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+                .on_click(ctx.callback(|()| Message::Tools(Update::Report))),
+        ));
         let mut items = Vec::new();
         items.push(
             Grid::new()
@@ -1039,13 +1532,41 @@ impl Viewer {
             toggle(
                 "LuminanceHeatmapToggle",
                 tr!(AnalysisLuminanceHeatmap),
-                t.heatmap,
+                t.heatmap && !t.zebra,
                 Update::Heat,
             )
             .content(tr!(AnalysisLuminanceHeatmap))
             .is_enabled(t.heatmap || (self.current.is_some() && t.split.is_none()))
             .into(),
         );
+        items.push(
+            toggle(
+                "HighlightZebraToggle",
+                tr!(AnalysisZebra),
+                t.highlight().is_some(),
+                Update::Zebra,
+            )
+            .content(
+                TextBlock::new()
+                    .text(tr!(AnalysisZebra))
+                    .text_wrapping(TextWrapping::Wrap),
+            )
+            .is_enabled(t.highlight().is_some() || t.split.is_none())
+            .into(),
+        );
+        if let Some(nits) = t.highlight() {
+            let field = NumberBox::new()
+                .automation_id("HighlightThresholdBox")
+                .automation_name(tr!(AnalysisThreshold))
+                .header(tr!(AnalysisThreshold))
+                .minimum(0.01)
+                .maximum(10000.)
+                .small_change(50.)
+                .value(f64::from(nits))
+                .spin_button_placement_mode(NumberBoxSpinButtonPlacementMode::Inline)
+                .on_value_changed(ctx.callback(|n| Message::Tools(Update::Threshold(n))));
+            items.push(self.shortcut_scope(FocusKind::Text, field).into());
+        }
         let heatmap_unavailable = self
             .renderer
             .as_ref()
@@ -1056,7 +1577,7 @@ impl Viewer {
                     .automation_id("LuminanceHeatmapSuspendedText")
                     .into(),
             );
-        } else if t.heatmap {
+        } else if t.heatmap && !t.zebra {
             let entries = BANDS
                 .iter()
                 .enumerate()
@@ -1186,6 +1707,8 @@ impl Viewer {
                     .corner_radius(4.),
                 ))
                 .into(),
+            highlights.into(),
+            self.waveform_view(t.snapshot.as_deref()),
             self.histogram_about(),
         ]
     }

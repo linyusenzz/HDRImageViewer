@@ -10,7 +10,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
@@ -42,12 +42,15 @@ pub struct Item {
     pub source: PathBuf,
     pub state: State,
     pub detail: String,
+    pub measurement: Option<super::analysis::Metrics>,
+    other: Option<(State, String)>,
 }
 
 pub struct Change {
     pub index: usize,
     pub state: State,
     pub detail: String,
+    pub measurement: Option<super::analysis::Metrics>,
 }
 
 #[derive(Default)]
@@ -80,9 +83,45 @@ pub struct Queue {
     pub items: Vec<Item>,
     pub counts: Counts,
     seen: HashSet<String>,
+    pub analyzing: bool,
 }
 
 impl Queue {
+    // Share paths, selection and order. Export completion and analysis results
+    // are independent, so switching never repeats an already committed export.
+    pub fn set_analysis(&mut self, enabled: bool) {
+        if self.analyzing == enabled {
+            return;
+        }
+        self.analyzing = enabled;
+        self.counts = Counts::default();
+        for item in &mut self.items {
+            let (next, detail) = item
+                .other
+                .take()
+                .unwrap_or_else(|| (State::Pending, pending_text(enabled)));
+            item.other = Some((item.state, std::mem::replace(&mut item.detail, detail)));
+            item.state = next;
+            self.counts.adjust(next, 1);
+        }
+    }
+
+    pub fn reset_analysis(&mut self) {
+        if !self.analyzing {
+            return;
+        }
+        self.counts = Counts {
+            pending: self.items.len(),
+            ..Counts::default()
+        };
+        for item in &mut self.items {
+            item.state = State::Pending;
+            item.detail = pending_text(true);
+            item.measurement = None;
+        }
+    }
+
+    #[cfg(test)]
     pub fn add_drop(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
         if paths.is_empty() {
             return Err(tr!(StatusDragDropNoSupportedFiles).into());
@@ -96,7 +135,9 @@ impl Queue {
             self.items.push(Item {
                 source,
                 state: State::Pending,
-                detail: tr!(WaitExport).into(),
+                detail: pending_text(self.analyzing),
+                measurement: None,
+                other: None,
             });
             self.counts.pending += 1;
         }
@@ -138,6 +179,9 @@ impl Queue {
         self.counts.adjust(value.state, 1);
         item.state = value.state;
         item.detail = value.detail;
+        if self.analyzing {
+            item.measurement = value.measurement;
+        }
     }
     pub fn finish(&mut self, canceled: bool) {
         for item in &mut self.items {
@@ -148,7 +192,9 @@ impl Queue {
                 } else {
                     State::Failed
                 };
-                item.detail = if canceled {
+                item.detail = if canceled && self.analyzing {
+                    tr!(BatchStateCanceled)
+                } else if canceled {
                     tr!(CancelWrite)
                 } else {
                     tr!(BatchStateFailed)
@@ -160,61 +206,26 @@ impl Queue {
     }
 }
 
-/// Walk dropped folders off the UI thread. Skip nested directory reparse
-/// points, hidden and system entries so a junction cannot create a cycle.
-pub fn collect(paths: Vec<PathBuf>, canceled: impl Fn() -> bool) -> Vec<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
-    use windows::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+fn pending_text(analyzing: bool) -> String {
+    if analyzing {
+        tr!(BatchStateWaiting)
+    } else {
+        tr!(WaitExport)
+    }
+    .into()
+}
+
+#[cfg(test)]
+fn collect(paths: Vec<PathBuf>, canceled: impl Fn() -> bool) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    let Some(tail) = super::scan::walk(paths, true, canceled, |c| {
+        all.extend(c.paths);
+        true
+    }) else {
+        return Vec::new();
     };
-    let mut found = Vec::new();
-    let mut roots = Vec::new();
-    for path in paths {
-        if canceled() {
-            return Vec::new();
-        }
-        if path.is_dir() {
-            roots.push(path);
-        } else if files::supported(&path) {
-            found.push(path);
-        }
-    }
-    // Match Directory.EnumerateFiles: breadth first in filesystem order,
-    // finishing each root before the next. This also determines name suffixes.
-    let mut roots = roots.into_iter();
-    let mut dirs = VecDeque::new();
-    let mut seen = HashSet::new();
-    while let Some(dir) = dirs.pop_front().or_else(|| roots.next()) {
-        if canceled() {
-            return Vec::new();
-        }
-        if !seen.insert(dir.to_string_lossy().to_lowercase()) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if canceled() {
-                return Vec::new();
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let attr = meta.file_attributes();
-            if attr & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).0 != 0 {
-                continue;
-            }
-            if meta.is_dir() {
-                if attr & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
-                    dirs.push_back(entry.path());
-                }
-            } else if meta.is_file() && files::supported(Path::new(&entry.file_name())) {
-                found.push(entry.path());
-            }
-        }
-    }
-    found
+    all.extend(tail.paths);
+    all
 }
 
 // Hand out tickets in input order, but serialize disk probes only for
@@ -307,9 +318,50 @@ impl Name<'_> {
 }
 
 #[derive(Default)]
-struct Encoder(Option<Renderer>);
+pub(super) struct Encoder(Option<Renderer>);
 
 impl Encoder {
+    pub(super) fn prepare(
+        &mut self,
+        key: &Key,
+        format: Option<ExportFormat>,
+        staged: Option<(crate::cache::Decoded, u64)>,
+        canceled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(&mut Renderer, bool), String> {
+        if self.0.is_none() {
+            let mut renderer = Renderer::new(1, 1)?;
+            renderer.controls.prefs.filmstrip = false;
+            self.0 = Some(renderer);
+        }
+        let r = self.0.as_mut().unwrap();
+        let uploader = r.uploader();
+        let prepared = match staged {
+            Some((pixels, limit)) => key
+                .submit(&uploader, pixels, Some(limit), false, canceled)?
+                .ready(),
+            None => None,
+        };
+        // A rejected speculative allocation is not an export failure. The
+        // previous image is gone now, so a lone large source can be admitted.
+        let used_stage = prepared.is_some();
+        let prepared = match prepared {
+            Some(prepared) => prepared,
+            None => key
+                .prepare_batch(&uploader, canceled)?
+                .ready()
+                .ok_or(tr!(BatchStateFailed))?,
+        };
+        let texture = r.finish(*prepared);
+        if format.is_some_and(|kind| !kind.accepts_source(&texture)) {
+            return Err(tr!(NoHdr).into());
+        }
+        if canceled() {
+            return Err(tr!(BatchStateCanceled).into());
+        }
+        r.select(texture);
+        Ok((r, used_stage))
+    }
+
     fn export(
         &mut self,
         source: PathBuf,
@@ -319,24 +371,7 @@ impl Encoder {
     ) -> Result<(), String> {
         let key = Key::read(source)?;
         let bitmap = if let Some(format) = format {
-            if self.0.is_none() {
-                let mut renderer = Renderer::new(1, 1)?;
-                renderer.controls.prefs.filmstrip = false;
-                self.0 = Some(renderer);
-            }
-            let r = self.0.as_mut().unwrap();
-            let prepared = key
-                .prepare_batch(&r.uploader(), canceled)?
-                .ready()
-                .ok_or(tr!(BatchStateFailed))?;
-            let texture = r.finish(*prepared);
-            if !format.accepts_source(&texture) {
-                return Err(tr!(NoHdr).into());
-            }
-            if canceled() {
-                return Err(tr!(BatchStateCanceled).into());
-            }
-            r.select(texture);
+            let (r, _) = self.prepare(&key, Some(format), None, canceled)?;
             let result = r.batch_output(format);
             r.clear();
             // Offscreen contexts never Present. Submit after releasing the
@@ -381,21 +416,26 @@ fn worker_count(format: Option<ExportFormat>, jobs: usize, cores: usize, availab
     jobs.min(cores).min(limit)
 }
 
-pub fn run(
-    jobs: Vec<(usize, PathBuf)>,
-    dir: &Path,
-    format: Option<ExportFormat>,
-    canceled: impl Fn() -> bool + Sync,
-    report: impl Fn(Change) + Sync,
-) {
+pub(super) fn available_memory() -> u64 {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut memory = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
     // SAFETY: the writable buffer has the requested structure size.
-    let available = unsafe { GlobalMemoryStatusEx(&mut memory) }
-        .map_or(0, |_| memory.ullAvailPhys.min(memory.ullAvailPageFile));
+    unsafe { GlobalMemoryStatusEx(&mut memory) }
+        .map_or(0, |_| memory.ullAvailPhys.min(memory.ullAvailPageFile))
+}
+
+pub fn run(
+    jobs: Vec<(usize, PathBuf)>,
+    dir: &Path,
+    format: Option<ExportFormat>,
+    local_only: bool,
+    canceled: impl Fn() -> bool + Sync,
+    report: impl Fn(Change) + Sync,
+) {
+    let available = available_memory();
     let cores = thread::available_parallelism().map_or(1, usize::from);
     let workers = worker_count(format, jobs.len(), cores, available);
     let pending = Mutex::new((jobs.into_iter(), Names::default()));
@@ -420,6 +460,7 @@ pub fn run(
             report(Change {
                 index,
                 state: State::Running,
+                measurement: None,
                 detail: if format.is_some() {
                     tr!(Decoding)
                 } else {
@@ -427,8 +468,10 @@ pub fn run(
                 }
                 .into(),
             });
-            let result =
-                path.and_then(|p| encoder.export(source, &p, format, &canceled).map(|_| p));
+            let result = path.and_then(|p| {
+                check_local(&source, local_only)?;
+                encoder.export(source, &p, format, &canceled).map(|_| p)
+            });
             let (state, detail) = match result {
                 Ok(path) => (State::Completed, path.display().to_string()),
                 Err(_) if canceled() => (State::Canceled, tr!(CancelWrite).to_owned()),
@@ -438,6 +481,7 @@ pub fn run(
                 index,
                 state,
                 detail,
+                measurement: None,
             });
         }
     };
@@ -453,6 +497,16 @@ pub fn run(
         }
         worker();
     });
+}
+
+pub(super) fn check_local(path: &Path, local_only: bool) -> Result<(), String> {
+    // A file can be evicted from this machine while it waits in the queue.
+    if local_only && !files::can_read_background(path) {
+        // Missing files and permission failures should still report the OS error.
+        fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+        return Err(tr!(BatchCloudSkipped).into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

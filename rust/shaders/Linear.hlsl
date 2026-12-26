@@ -2,7 +2,7 @@
 
 float4 ReadLinear(int2 coord)
 {
-    float4 value = SanitizeFinite4(PrimaryTexture.Load(int3(coord, 0)));
+    float4 value = ReadSourceTexel(coord);
     return LinearStorage(value);
 }
 

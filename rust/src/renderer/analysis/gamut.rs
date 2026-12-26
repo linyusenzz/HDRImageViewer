@@ -3,8 +3,8 @@
 use super::{bgra, bitmap_pixels, plot};
 use std::sync::{Arc, OnceLock};
 
-const W: usize = 320;
-const H: usize = 360;
+pub(super) const W: usize = 320;
+pub(super) const H: usize = 360;
 const MAX: [f32; 2] = [0.8, 0.9];
 const STEP: f32 = MAX[0] / W as f32;
 const TOLERANCE: f32 = STEP / 2.;
@@ -39,6 +39,40 @@ fn bin([x, y]: Point) -> Option<usize> {
     let bx = ((x / MAX[0] * W as f32) as usize).min(W - 1);
     let by = ((y / MAX[1] * H as f32) as usize).min(H - 1);
     Some(by * W + bx)
+}
+
+// Gamut.hlsl reads a row per scanline: stable cells, edge count and
+// candidate segments. The first row holds exact FP32 bin boundaries.
+pub(super) const TABLE_WIDTH: usize = 2048;
+pub(super) fn compute_table() -> Vec<u32> {
+    let mut table = vec![0; TABLE_WIDTH * (H + 1)];
+    for (offset, n, max) in [(0, W, MAX[0]), (W, H, MAX[1])] {
+        for i in 1..n {
+            let (mut low, mut high) = (0, max.to_bits());
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if (f32::from_bits(mid) / max * n as f32) < i as f32 {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            table[offset + i] = low;
+        }
+    }
+    let d = diagram();
+    for (y, edges) in d.rows.iter().enumerate() {
+        let start = TABLE_WIDTH * (y + 1);
+        let row = &mut table[start..start + TABLE_WIDTH];
+        for (dst, &src) in row[..W].iter_mut().zip(&d.cells[y * W..]) {
+            *dst = src as u32;
+        }
+        row[W] = edges.len() as u32;
+        for (i, &v) in edges.as_flattened().as_flattened().iter().enumerate() {
+            row[W + 1 + i] = v.to_bits();
+        }
+    }
+    table
 }
 
 fn edges(points: &[Point]) -> impl Iterator<Item = Edge> + '_ {
@@ -221,6 +255,8 @@ fn illustration(x: f32, y: f32) -> [u8; 3] {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Counts {
     pub physical: u32,
+    /// Independent membership among physical pixels, in PRIMARIES order.
+    pub inside: [u32; 3],
     pub non_physical: u32,
     pub outside: u32,
     pub invalid: u32,
@@ -274,6 +310,32 @@ pub struct Distribution {
 }
 
 impl Distribution {
+    pub(super) fn from_gpu(head: &[u32], data: &[u32]) -> Self {
+        let mut density = Self::new();
+        for (c, src) in density.counts.iter_mut().zip(head.as_chunks::<4>().0) {
+            c.invalid = src[0];
+            c.physical = src[1];
+            c.non_physical = src[2] + src[3];
+            c.outside = src[3];
+        }
+        for (c, src) in density.counts.iter_mut().zip(head[16..].as_chunks::<3>().0) {
+            c.inside = *src;
+        }
+        for (i, src) in data.as_chunks::<5>().0.iter().take(W * H).enumerate() {
+            density.bins[i].copy_from_slice(&src[..4]);
+            density.crosses[i] = src[4] as u8;
+        }
+        density
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_same(&self, other: &Self) {
+        assert_eq!(self.counts, other.counts);
+        for (i, (a, b)) in self.bins.iter().zip(&other.bins).enumerate() {
+            assert_eq!(a, b, "gamut cell {i}");
+        }
+        assert!(self.crosses == other.crosses);
+    }
     pub(super) fn new() -> Self {
         Self {
             bins: vec![[0; 4]; W * H],
@@ -296,6 +358,9 @@ impl Distribution {
             *dst |= src;
         }
         for (dst, src) in self.counts.iter_mut().zip(other.counts) {
+            for (n, add) in dst.inside.iter_mut().zip(src.inside) {
+                *n += add;
+            }
             dst.invalid += src.invalid;
             dst.physical += src.physical;
             dst.non_physical += src.non_physical;
@@ -322,6 +387,9 @@ impl Distribution {
             if self.diagram.physical(p, i) {
                 self.bins[i][band] += 1;
                 counts.physical += 1;
+                for (n, triangle) in counts.inside.iter_mut().zip(&PRIMARIES) {
+                    *n += u32::from(contains(p, triangle));
+                }
                 return;
             }
             self.crosses[i] |= 1 << band;
@@ -342,6 +410,9 @@ impl Distribution {
             }
             c.invalid += b.invalid;
             c.physical += b.physical;
+            for (n, add) in c.inside.iter_mut().zip(b.inside) {
+                *n += add;
+            }
             c.non_physical += b.non_physical;
             c.outside += b.outside;
         }
@@ -620,6 +691,7 @@ mod tests {
             d.counts(0),
             Counts {
                 physical: 3,
+                inside: [3; 3],
                 non_physical: 2,
                 outside: 1,
                 dark: 0,

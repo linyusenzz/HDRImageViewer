@@ -514,6 +514,28 @@ pub fn choose_destination(
         .collect();
     let default = filters.iter().position(|f| f.format == format).unwrap_or(0);
     let name = suggested_name(path, filters[default].format, cropped, source_hdr);
+    let Some((target, index)) = choose_path(owner, &specs, default, name)? else {
+        return Ok(None);
+    };
+    selected_destination(path, target, &filters, index).map(Some)
+}
+
+pub fn choose_analysis_report(owner: isize, path: &Path) -> WinResult<Option<PathBuf>> {
+    let spec = COMDLG_FILTERSPEC {
+        pszName: windows::core::w!("HTML (*.html)"),
+        pszSpec: windows::core::w!("*.html"),
+    };
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push("-analysis.html");
+    Ok(choose_path(owner, &[spec], 0, name)?.map(|(path, _)| path))
+}
+
+fn choose_path(
+    owner: isize,
+    specs: &[COMDLG_FILTERSPEC],
+    default: usize,
+    name: OsString,
+) -> WinResult<Option<(PathBuf, u32)>> {
     let ending = Path::new(&name).extension().unwrap_or_default();
     unsafe {
         let dialog: IFileSaveDialog =
@@ -525,7 +547,7 @@ pub fn choose_destination(
                 | FOS_NOCHANGEDIR
                 | FOS_STRICTFILETYPES,
         )?;
-        dialog.SetFileTypes(&specs)?;
+        dialog.SetFileTypes(specs)?;
         dialog.SetFileTypeIndex(default as u32 + 1)?;
         dialog.SetDefaultExtension(&HSTRING::from(ending))?;
         dialog.SetFileName(&HSTRING::from(name.as_os_str()))?;
@@ -540,7 +562,7 @@ pub fn choose_destination(
         let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let target = PathBuf::from(OsString::from_wide(name.as_wide()));
         CoTaskMemFree(Some(name.as_ptr().cast()));
-        selected_destination(path, target, &filters, index).map(Some)
+        Ok(Some((target, index)))
     }
 }
 
